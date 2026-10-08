@@ -88,6 +88,8 @@ type MsgAuthCodeHandler interface {
 	// Sign generates an authentication code for the data.
 	Sign(context string, data []byte) (mac []byte)
 	// Verify checks that the MAC is valid for the data.
+	// Invalid MACs return ErrAuthCodeInvalid, which also matches
+	// ErrChecksumMismatch if the checksum is wrong.
 	Verify(context string, data []byte, mac []byte) error
 	// Burn securely erases key material from memory.
 	Burn()
@@ -115,7 +117,7 @@ func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte) {
 	defer hbm.signer.Reset()
 
 	// Create slice for the new MAC.
-	mac = make([]byte, 9+macNonceSize+hbm.signer.Size())
+	mac = make([]byte, binary.MaxVarintLen64+macNonceSize+hbm.signer.Size())
 
 	// Create value hasher with signer.
 	vh := NewValueHasher(hbm.signer)
@@ -127,18 +129,18 @@ func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte) {
 	size := binary.PutUvarint(mac, sequence)
 
 	// Add nonce to prevent MAC reuse.
-	//nolint:errcheck,gosec // crypto/rand.Read cannot fail
+	// crypto/rand.Read never returns an error.
 	rand.Read(mac[size : size+macNonceSize])
 	vh.Add(mac[size : size+macNonceSize])
 	size += macNonceSize
 
-	// Add data and generate checksum.
+	// Add data and append the checksum after the sequence number and nonce.
+	// Sum appends, and mac has capacity for the checksum, so this writes in place.
 	vh.Add(data)
-	vh.Sum(mac[size:])
-	size += hbm.signer.Size()
+	mac = vh.Sum(mac[:size])
 
 	// Return full MAC without extra bytes.
-	return mac[:size]
+	return mac
 }
 
 func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
@@ -155,6 +157,11 @@ func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
 	if seqSize <= 0 {
 		return fmt.Errorf("%w: too short", ErrAuthCodeInvalid)
 	}
+	// Reject overlong encodings, so that a valid MAC cannot be re-encoded.
+	var seqBuf [binary.MaxVarintLen64]byte
+	if binary.PutUvarint(seqBuf[:], seqNum) != seqSize {
+		return fmt.Errorf("%w: non-canonical sequence number", ErrAuthCodeInvalid)
+	}
 	vh.AddUint(seqNum)
 
 	// Check nonce size.
@@ -166,13 +173,12 @@ func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
 
 	// Generate checksum.
 	vh.Add(data)
-	var compareChecksumBuf [64]byte
-	compareChecksum := compareChecksumBuf[:hbm.verifier.Size()]
-	vh.Sum(compareChecksum)
+	compareChecksum := vh.Sum(nil)
 
-	// Compare checksum.
+	// Compare checksum before checking the sequence number, so that forged
+	// MACs cannot change the sequence state.
 	if subtle.ConstantTimeCompare(mac[seqSize+nonceSize:], compareChecksum) != 1 {
-		return ErrAuthCodeInvalid
+		return fmt.Errorf("%w: %w", ErrAuthCodeInvalid, ErrChecksumMismatch)
 	}
 
 	// Check sequence number.

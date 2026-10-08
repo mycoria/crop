@@ -3,20 +3,18 @@ package crop
 // Note: Partly LLM-Generated.
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"math"
 	mathRand "math/rand"
 	"strconv"
 	"testing"
 )
 
 func TestAuthCode_SignVerify_Simple(t *testing.T) {
-	acts := []MsgAuthCodeType{
-		MsgAuthCodeTypeHMACBlake3,
-	}
-
-	for _, act := range acts {
+	for _, act := range allAuthCodeTypes {
 		t.Run(string(act), func(t *testing.T) {
 			// Generate random 32-byte key.
 			aKey := make([]byte, 32)
@@ -48,9 +46,9 @@ func TestAuthCode_SignVerify_Simple(t *testing.T) {
 				t.Fatalf("verify failed for B->A: %v (mac: %x)", err, mac2)
 			}
 
-			// Cross-check that wrong message fails.
-			if err := a.Verify("msg2", []byte("tampered"), mac2); err == nil {
-				t.Fatalf("expected verify to fail for tampered message but it succeeded")
+			// Cross-check that wrong message fails, on the checksum and not only as a replay.
+			if err := a.Verify("msg2", []byte("tampered"), mac2); !errors.Is(err, ErrChecksumMismatch) {
+				t.Fatalf("expected checksum mismatch for tampered message, got: %v", err)
 			}
 		})
 	}
@@ -59,6 +57,7 @@ func TestAuthCode_SignVerify_Simple(t *testing.T) {
 func TestAuthCode_SignVerify_Randomized_BothDirections(t *testing.T) {
 	acts := []MsgAuthCodeType{
 		MsgAuthCodeTypeHMACBlake3,
+		MsgAuthCodeTypeBlake3,
 	}
 
 	type entry struct {
@@ -132,11 +131,7 @@ func TestAuthCode_SignVerify_Randomized_BothDirections(t *testing.T) {
 func TestAuthCode_ErrorCases(t *testing.T) {
 	t.Parallel()
 
-	acts := []MsgAuthCodeType{
-		MsgAuthCodeTypeHMACBlake3,
-	}
-
-	for _, act := range acts {
+	for _, act := range allAuthCodeTypes {
 		t.Run(string(act), func(t *testing.T) {
 			// invalid auth code type
 			if _, err := NewAuthCodeHandler(MsgAuthCodeType("INVALID"), []byte{1}, []byte{1}, NewStrictSequenceChecker()); err == nil {
@@ -237,5 +232,251 @@ func TestAuthCode_ErrorCases(t *testing.T) {
 				t.Fatalf("expected verification failure for wrong data but got nil")
 			}
 		})
+	}
+}
+
+// TestAuthCode_BindsKeyContextAndData checks that a MAC binds the signing key, the context, the
+// data, the sequence number and the nonce: a verifier must reject a MAC when any of them differs,
+// and must reject a MAC whose checksum is all zeros. Every case verifies on a fresh verifier, so a rejection can only come from the
+// checksum, never from the sequence checker, which would otherwise hide a checksum that accepts
+// anything.
+func TestAuthCode_BindsKeyContextAndData(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		t.Run(string(act), func(t *testing.T) {
+			t.Parallel()
+
+			// Generate random 32-byte keys: the signer's, the verifier's, and a stranger's.
+			signKey := make([]byte, 32)
+			verifyKey := make([]byte, 32)
+			strangerKey := make([]byte, 32)
+			rand.Read(signKey)
+			rand.Read(verifyKey)
+			rand.Read(strangerKey)
+
+			// Every case is verified against this context and data.
+			const verifyContext, verifyData = "verify-context", "verify-data"
+			testCases := []struct {
+				name        string
+				signKey     []byte
+				signContext string
+				signData    string
+				tamper      func(t *testing.T, mac []byte)
+				wantValid   bool
+			}{
+				{name: "valid", signKey: signKey, signContext: verifyContext, signData: verifyData, wantValid: true},
+				{name: "wrong data", signKey: signKey, signContext: verifyContext, signData: "tampered"},
+				{name: "wrong context", signKey: signKey, signContext: "other", signData: verifyData},
+				{name: "wrong key", signKey: strangerKey, signContext: verifyContext, signData: verifyData},
+				{name: "zero checksum", signKey: signKey, signContext: verifyContext, signData: verifyData, tamper: zeroChecksum},
+				{name: "rewritten sequence", signKey: signKey, signContext: verifyContext, signData: verifyData, tamper: rewriteFirstSequence},
+				{name: "flipped nonce byte", signKey: signKey, signContext: verifyContext, signData: verifyData, tamper: flipFirstNonceByte},
+			}
+			for _, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					signer, err := NewAuthCodeHandler(act, tc.signKey, verifyKey, NewLooseSequenceChecker())
+					if err != nil {
+						t.Fatalf("create signer: %v", err)
+					}
+					verifier, err := NewAuthCodeHandler(act, verifyKey, signKey, NewLooseSequenceChecker())
+					if err != nil {
+						t.Fatalf("create verifier: %v", err)
+					}
+
+					// Sign, and optionally tamper with the MAC.
+					mac := signer.Sign(tc.signContext, []byte(tc.signData))
+					if tc.tamper != nil {
+						tc.tamper(t, mac)
+					}
+
+					// Verify and check the result.
+					err = verifier.Verify(verifyContext, []byte(verifyData), mac)
+					switch {
+					case tc.wantValid && err != nil:
+						t.Fatalf("expected valid mac, got: %v", err)
+					case !tc.wantValid && (!errors.Is(err, ErrAuthCodeInvalid) || !errors.Is(err, ErrChecksumMismatch)):
+						t.Fatalf("expected ErrAuthCodeInvalid from a checksum mismatch, got: %v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// rewriteFirstSequence changes the sequence number of the first MAC of a
+// signer from 1 to 5, keeping its one byte encoding.
+func rewriteFirstSequence(t *testing.T, mac []byte) {
+	t.Helper()
+
+	if mac[0] != 1 {
+		t.Fatalf("unexpected first sequence number byte %#x", mac[0])
+	}
+	mac[0] = 5
+}
+
+// flipFirstNonceByte flips a bit in the first nonce byte of a MAC with a one
+// byte sequence number.
+func flipFirstNonceByte(t *testing.T, mac []byte) {
+	t.Helper()
+
+	if _, seqSize := binary.Uvarint(mac); seqSize != 1 {
+		t.Fatalf("unexpected sequence number size %d", seqSize)
+	}
+	mac[1] ^= 1
+}
+
+// zeroChecksum overwrites the checksum of mac, the tail after the sequence number and the nonce,
+// with zeros.
+func zeroChecksum(t *testing.T, mac []byte) {
+	t.Helper()
+
+	_, seqSize := binary.Uvarint(mac)
+	if seqSize <= 0 {
+		t.Fatalf("failed to decode uvarint from mac")
+	}
+	clear(mac[seqSize+macNonceSize:])
+}
+
+// testSignKey and testVerifyKey are distinct keys for tests.
+var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]byte{0xB}, 32)
+
+// allAuthCodeTypes lists every MAC type, for tests that cover them all.
+var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3}
+
+// newMACPair creates a signer and a matching verifier with the test keys swapped.
+func newMACPair(t *testing.T, act MsgAuthCodeType, signerSeq, verifierSeq SequenceChecker) (signer, verifier MsgAuthCodeHandler) {
+	t.Helper()
+
+	signer, err := NewAuthCodeHandler(act, testSignKey, testVerifyKey, signerSeq)
+	if err != nil {
+		t.Fatalf("%s: create signer: %v", act, err)
+	}
+	verifier, err = NewAuthCodeHandler(act, testVerifyKey, testSignKey, verifierSeq)
+	if err != nil {
+		t.Fatalf("%s: create verifier: %v", act, err)
+	}
+	return signer, verifier
+}
+
+// TestAuthCode_RejectsNonCanonicalSequence checks that a valid MAC cannot be
+// re-encoded with an overlong sequence number.
+func TestAuthCode_RejectsNonCanonicalSequence(t *testing.T) {
+	t.Parallel()
+
+	signer, verifier := newMACPair(t, MsgAuthCodeTypeBlake3, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+
+	mac := signer.Sign("ctx", []byte("data"))
+	seq, seqSize := binary.Uvarint(mac)
+	if seq != 1 || seqSize != 1 {
+		t.Fatalf("unexpected sequence number %d of size %d", seq, seqSize)
+	}
+	overlong := append([]byte{0x81, 0x00}, mac[seqSize:]...)
+	if err := verifier.Verify("ctx", []byte("data"), overlong); !errors.Is(err, ErrAuthCodeInvalid) {
+		t.Fatalf("expected ErrAuthCodeInvalid for overlong sequence number, got: %v", err)
+	}
+	if err := verifier.Verify("ctx", []byte("data"), mac); err != nil {
+		t.Fatalf("expected original mac to verify, got: %v", err)
+	}
+}
+
+// fixedSequenceChecker always uses the same sequence number and accepts everything.
+type fixedSequenceChecker uint64
+
+func (f fixedSequenceChecker) NextOutSequence() uint64       { return uint64(f) }
+func (f fixedSequenceChecker) CheckInSequence(n uint64) bool { return n == uint64(f) }
+
+func TestAuthCode_MaxSequenceNumber(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		signer, verifier := newMACPair(t, act, fixedSequenceChecker(math.MaxUint64), fixedSequenceChecker(math.MaxUint64))
+		mac := signer.Sign("ctx", []byte("data"))
+		if want := binary.MaxVarintLen64 + macNonceSize + 32; len(mac) != want {
+			t.Fatalf("%s: mac len %d, want %d", act, len(mac), want)
+		}
+		if err := verifier.Verify("ctx", []byte("data"), mac); err != nil {
+			t.Fatalf("%s: verify: %v", act, err)
+		}
+	}
+}
+
+// TestAuthCode_RejectsShortMACs checks that Verify rejects MACs that are too
+// short to hold a checksum without panicking, and MACs with a nonce below the
+// minimum size even when their checksum is valid.
+func TestAuthCode_RejectsShortMACs(t *testing.T) {
+	t.Parallel()
+
+	data := []byte("data")
+	for _, act := range allAuthCodeTypes {
+		handler, _ := newMACPair(t, act, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+		hbm := handler.(*HashBasedMAC)
+
+		// makeMAC builds a MAC with a valid checksum from the given parts.
+		makeMAC := func(seq uint64, nonce []byte) []byte {
+			vh := NewValueHasher(hbm.verifier)
+			defer hbm.verifier.Reset()
+			vh.AddString("ctx")
+			vh.AddUint(seq)
+			vh.Add(nonce)
+			vh.Add(data)
+			return vh.Sum(append(binary.AppendUvarint(nil, seq), nonce...))
+		}
+
+		for _, mac := range [][]byte{
+			{1},
+			{1, 2, 3},
+			make([]byte, 1+hbm.verifier.Size()),
+			makeMAC(1, make([]byte, macMinNonceSize-1)),
+		} {
+			err := handler.Verify("ctx", data, mac)
+			if !errors.Is(err, ErrAuthCodeInvalid) || errors.Is(err, ErrChecksumMismatch) {
+				t.Fatalf("%s: Verify(len=%d): expected structural rejection, got: %v", act, len(mac), err)
+			}
+		}
+
+		// A MAC with the minimum nonce size verifies.
+		if err := handler.Verify("ctx", data, makeMAC(1, make([]byte, macMinNonceSize))); err != nil {
+			t.Fatalf("%s: Verify with minimum nonce size: %v", act, err)
+		}
+	}
+}
+
+// TestAuthCode_RejectsReflectedMAC checks that a handler does not accept its
+// own MAC sent back to it.
+func TestAuthCode_RejectsReflectedMAC(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		handler, _ := newMACPair(t, act, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+		mac := handler.Sign("ctx", []byte("data"))
+		if err := handler.Verify("ctx", []byte("data"), mac); !errors.Is(err, ErrChecksumMismatch) {
+			t.Fatalf("%s: expected checksum mismatch for reflected mac, got: %v", act, err)
+		}
+	}
+}
+
+// TestAuthCode_ChecksumBeforeSequence checks that a MAC with a wrong checksum
+// does not change the sequence state: a forged MAC with the highest sequence
+// number would otherwise block all later messages.
+func TestAuthCode_ChecksumBeforeSequence(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		for name, newChecker := range map[string]func() SequenceChecker{
+			"strict": func() SequenceChecker { return NewStrictSequenceChecker() },
+			"loose":  func() SequenceChecker { return NewLooseSequenceChecker() },
+		} {
+			signer, verifier := newMACPair(t, act, newChecker(), newChecker())
+
+			// A forged MAC with the highest sequence number and a zero nonce and checksum.
+			forged := append(binary.AppendUvarint(nil, math.MaxUint64), make([]byte, macNonceSize+32)...)
+			if err := verifier.Verify("ctx", []byte("data"), forged); !errors.Is(err, ErrChecksumMismatch) {
+				t.Fatalf("%s/%s: expected checksum mismatch for forged mac, got: %v", act, name, err)
+			}
+			if err := verifier.Verify("ctx", []byte("data"), signer.Sign("ctx", []byte("data"))); err != nil {
+				t.Fatalf("%s/%s: valid mac rejected after forged mac: %v", act, name, err)
+			}
+		}
 	}
 }

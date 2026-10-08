@@ -1,5 +1,14 @@
 module github.com/mycoria/crop
 
+retract (
+	// MsgAuthCodeHandler.Verify accepts forged MACs with all-zero checksums.
+	[v0.3.0, v0.3.1]
+	// MsgAuthCodeHandler.Verify accepts forged MACs.
+	[v0.2.1-0, v0.3.0-0]
+	// MsgAuthCodeHandler.Verify accepts MACs with bytes moved between salt and data.
+	[v0.0.0-0, v0.2.0]
+)
+
 go 1.26
 
 require (

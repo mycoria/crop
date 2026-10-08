@@ -143,7 +143,7 @@ func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
 	fields := [][]byte{
 		[]byte("alpha"),
 		nil,
-		[]byte{},
+		{},
 		[]byte("beta"),
 		[]byte("gamma"),
 	}
@@ -168,43 +168,32 @@ func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
 				t.Fatalf("algo.New() is nil")
 			}
 
-			// Expect finisher prefix (16 bytes): [fieldCnt(8)][0xFF * 8]
-			if len(sum) < 16+hasher.Size() {
-				t.Fatalf("sum too short: got %d, need at least %d", len(sum), 16+hasher.Size())
-			}
-			prefix := sum[:16]
-			tail := sum[16:]
-
-			// Build expected finisher
-			var finisher [16]byte
-			binary.BigEndian.PutUint64(finisher[:8], uint64(len(fields)))
-			for i := 8; i < 16; i++ {
-				finisher[i] = 0xFF
-			}
-			if !bytes.Equal(prefix, finisher[:]) {
-				t.Fatalf("finisher prefix mismatch\n got: %x\nwant: %x", prefix, finisher[:])
-			}
-			if len(tail) != hasher.Size() {
-				t.Fatalf("digest tail size mismatch: got %d want %d", len(tail), hasher.Size())
+			// Sum returns only the digest.
+			if len(sum) != hasher.Size() {
+				t.Fatalf("sum size mismatch: got %d want %d", len(sum), hasher.Size())
 			}
 
-			// Reconstruct the exact stream written by ValueHasher.Add and verify the digest.
-			stream := buildValueHasherStream(fields)
-			_, _ = hasher.Write(stream)
+			// Reconstruct the exact stream written by ValueHasher.Add and Sum - every field,
+			// then the finisher - and verify the digest over it.
+			finisher := valueHasherFinisher(uint64(len(fields)))
+			_, _ = hasher.Write(buildValueHasherStream(fields))
+			_, _ = hasher.Write(finisher[:])
 			expectedDigest := hasher.Sum(nil)
 
-			if !bytes.Equal(tail, expectedDigest) {
-				t.Fatalf("tail digest mismatch\n got: %x\nwant: %x", tail, expectedDigest)
+			if !bytes.Equal(sum, expectedDigest) {
+				t.Fatalf("digest mismatch\n got: %x\nwant: %x", sum, expectedDigest)
 			}
 
-			// Determinism: re-run and expect the same output.
+			// Determinism, and Sum appending to dst like hash.Hash.Sum: re-run over the same
+			// fields with a prefix and expect the prefix followed by the same digest.
+			prefix := []byte("prefix")
 			vh2 := NewValueHasher(algo.New())
 			for _, f := range fields {
 				vh2.Add(f)
 			}
-			sum2 := vh2.Sum(nil)
-			if !bytes.Equal(sum, sum2) {
-				t.Fatalf("non-deterministic result for ValueHasher\n1: %x\n2: %x", sum, sum2)
+			sum2 := vh2.Sum(prefix)
+			if !bytes.HasPrefix(sum2, prefix) || !bytes.Equal(sum2[len(prefix):], sum) {
+				t.Fatalf("Sum did not append the same digest to dst\n got: %x\nwant: %x%x", sum2, prefix, sum)
 			}
 		})
 	}
@@ -252,6 +241,17 @@ func TestNewValueHasher_WithInvalidAlgo_PanicsOnUse(t *testing.T) {
 	vh := NewValueHasher(invalid.New())
 	// Should panic on first write due to nil hasher
 	vh.Add([]byte("data"))
+}
+
+// valueHasherFinisher builds the finisher block ValueHasher.finish writes:
+// the total field count followed by an impossible field length.
+func valueHasherFinisher(fieldCnt uint64) [16]byte {
+	var finisher [16]byte
+	binary.BigEndian.PutUint64(finisher[:8], fieldCnt)
+	for i := 8; i < 16; i++ {
+		finisher[i] = 0xFF
+	}
+	return finisher
 }
 
 // Helper to build the exact byte stream ValueHasher writes.

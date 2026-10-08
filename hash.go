@@ -101,7 +101,8 @@ func (h Hash) IsValid() bool {
 	return h.New() != nil
 }
 
-// Digest calculate and returns the hash sum over the given data.
+// Digest calculates and returns the hash sum over the given data.
+// It panics if the hash is not valid.
 func (h Hash) Digest(data []byte) []byte {
 	hasher := h.New()
 	if hasher == nil {
@@ -111,11 +112,12 @@ func (h Hash) Digest(data []byte) []byte {
 
 	// Calculate and return.
 	_, _ = hasher.Write(data) // Never returns an error.
-	defer hasher.Reset()      // Internal state may leak data if kept in memory.
+	defer hasher.Reset()      // Drop what state it can; buffered data may remain in memory.
 	return hasher.Sum(nil)
 }
 
 // Verify calculates the checksum of the given data and checks if it matches the given checksum.
+// It panics if the hash is not valid.
 func (h Hash) Verify(data, checksum []byte) error {
 	newChecksum := h.Digest(data)
 	if subtle.ConstantTimeCompare(checksum, newChecksum) != 1 {
@@ -131,7 +133,10 @@ func NewValueHasher(h hash.Hash) *ValueHasher {
 	}
 }
 
-// ValueHasher hashes structured data with field separation.
+// ValueHasher hashes structured data with field separation: every field is
+// written with its position and length, so that different byte-string field
+// lists never produce the same hash input. Field types are not separated:
+// AddUint and AddString hash exactly like Add of the same bytes.
 type ValueHasher struct {
 	hasher   hash.Hash
 	fieldCnt uint64
@@ -184,8 +189,17 @@ func (vh *ValueHasher) AddUint(n uint64) {
 	vh.Add(b)
 }
 
-// Sum finalizes and returns the hash result.
+// Sum finalizes the hash and appends it to dst, returning the resulting slice,
+// like hash.Hash.Sum. Callers must use the returned slice.
+// Sum writes the end of the field list to the hash, so call it only once.
 func (vh *ValueHasher) Sum(dst []byte) []byte {
+	vh.finish()
+	return vh.hasher.Sum(dst)
+}
+
+// finish writes the end of the field list to the hash. It exists for callers
+// that read the finalized hash through an XOF instead of Sum (see keymaker.go).
+func (vh *ValueHasher) finish() {
 	// Create finisher.
 	finisher := [16]byte{
 		// Total field count.
@@ -202,6 +216,4 @@ func (vh *ValueHasher) Sum(dst []byte) []byte {
 	if err != nil {
 		panic(err)
 	}
-
-	return vh.hasher.Sum(dst)
 }
