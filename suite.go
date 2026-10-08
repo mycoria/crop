@@ -32,3 +32,13 @@ func (s Suite) KeyMakerType() KeyMakerType {
 func (s Suite) KeyPairType() KeyPairType {
 	return s.keyPair
 }
+
+// ChallengeType returns the challenge algorithm type for this suite.
+func (s Suite) ChallengeType() ChallengeType {
+	return s.challenge
+}
+
+// MsgAuthCodeType returns the message authentication code algorithm type for this suite.
+func (s Suite) MsgAuthCodeType() MsgAuthCodeType {
+	return s.msgAuthCode
+}
