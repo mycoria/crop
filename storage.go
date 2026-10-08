@@ -49,8 +49,16 @@ func (sk *StoredKey) Text() string {
 	)
 }
 
+// maxKeyTextSize generously bounds the text format: the longest supported key,
+// a 64-byte Ed25519 private key, encodes to under 100 base58 characters.
+// Decoding base58 is quadratic, so unbounded input would allow a CPU DoS.
+const maxKeyTextSize = 1024
+
 // LoadKeyFromText loads a stored key from the text format.
 func LoadKeyFromText(text string) (*StoredKey, error) {
+	if len(text) > maxKeyTextSize {
+		return nil, fmt.Errorf("%w: text key longer than %d bytes", ErrInvalidFormat, maxKeyTextSize)
+	}
 	key := &StoredKey{}
 
 	// Split into chunks.
