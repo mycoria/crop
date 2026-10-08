@@ -110,29 +110,67 @@ func TestLooseSequenceChecker_CheckInSequence_Basic(t *testing.T) {
 	}
 
 	// First higher value accepted.
-	if ok := lsc.CheckInSequence(1); !ok {
-		t.Fatalf("expected seq=1 to be accepted")
-	}
-	// Equal to highest rejected.
-	if ok := lsc.CheckInSequence(1); ok {
-		t.Fatalf("expected duplicate highest seq=1 to be rejected")
-	}
-	// Lower, within window, is accepted once.
-	if ok := lsc.CheckInSequence(0); !ok {
-		t.Fatalf("expected late seq=0 to be accepted within window")
-	}
-	// Same lower value again is duplicate.
-	if ok := lsc.CheckInSequence(0); ok {
-		t.Fatalf("expected duplicate late seq=0 to be rejected")
-	}
-
-	// New higher increases highest.
 	if ok := lsc.CheckInSequence(2); !ok {
 		t.Fatalf("expected seq=2 to be accepted")
 	}
-	// Same highest rejected.
+	// Equal to highest rejected.
 	if ok := lsc.CheckInSequence(2); ok {
 		t.Fatalf("expected duplicate highest seq=2 to be rejected")
+	}
+	// Lower, within window, is accepted once.
+	if ok := lsc.CheckInSequence(1); !ok {
+		t.Fatalf("expected late seq=1 to be accepted within window")
+	}
+	// Same lower value again is duplicate.
+	if ok := lsc.CheckInSequence(1); ok {
+		t.Fatalf("expected duplicate late seq=1 to be rejected")
+	}
+	// The initial highest (0) stays rejected.
+	if ok := lsc.CheckInSequence(0); ok {
+		t.Fatalf("expected seq=0 to be rejected")
+	}
+
+	// New higher increases highest.
+	if ok := lsc.CheckInSequence(3); !ok {
+		t.Fatalf("expected seq=3 to be accepted")
+	}
+	// Same highest rejected.
+	if ok := lsc.CheckInSequence(3); ok {
+		t.Fatalf("expected duplicate highest seq=3 to be rejected")
+	}
+}
+
+// TestLooseSequenceChecker_RejectsReplayOfPreviousHighest checks that a sequence
+// number that was the highest one stays rejected after a higher one arrives,
+// for every jump size in and beyond the window.
+func TestLooseSequenceChecker_RejectsReplayOfPreviousHighest(t *testing.T) {
+	t.Parallel()
+
+	for _, jump := range []uint64{1, 2, 63, 64, 65, 1000} {
+		lsc := NewLooseSequenceChecker()
+		if !lsc.CheckInSequence(1) || !lsc.CheckInSequence(1+jump) {
+			t.Fatalf("jump %d: expected seq=1 and seq=%d to be accepted", jump, 1+jump)
+		}
+		if lsc.CheckInSequence(1) {
+			t.Fatalf("jump %d: expected replay of previous highest seq=1 to be rejected", jump)
+		}
+		// Sequence numbers in between were never received.
+		if jump >= 2 && jump <= 64 && !lsc.CheckInSequence(2) {
+			t.Fatalf("jump %d: expected late seq=2 to be accepted", jump)
+		}
+	}
+
+	// Every sequence number in a shuffled stream is accepted exactly once.
+	lsc := NewLooseSequenceChecker()
+	for _, n := range []uint64{5, 3, 9, 4, 1, 8, 2, 7, 6, 10} {
+		if !lsc.CheckInSequence(n) {
+			t.Fatalf("expected first seq=%d to be accepted", n)
+		}
+	}
+	for n := range uint64(11) {
+		if lsc.CheckInSequence(n) {
+			t.Fatalf("expected replayed seq=%d to be rejected", n)
+		}
 	}
 }
 
