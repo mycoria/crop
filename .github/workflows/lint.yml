@@ -1,4 +1,4 @@
-name: Lint
+name: Lint and Test
 
 on:
   push:
@@ -26,7 +26,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25.3"
+          go-version-file: go.mod
           cache: true
 
       - name: Run golangci-lint
@@ -40,3 +40,9 @@ jobs:
           # Skip the default install-mode since Go is already set up
           skip-cache: false
           skip-save-cache: false
+
+      # Test in the same job, so that Go and the modules are only set up once.
+      # Run the tests even if linting fails.
+      - name: Run tests
+        if: ${{ !cancelled() }}
+        run: go test -race ./...
