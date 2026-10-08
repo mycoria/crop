@@ -13,7 +13,7 @@ func NewSecret(length int) []byte {
 
 	// Read random data into secret.
 	secret := make([]byte, length)
-	//nolint:errcheck,gosec // crypto/rand.Read cannot fail
+	// crypto/rand.Read never returns an error.
 	rand.Read(secret)
 	return secret
 }
