@@ -12,6 +12,7 @@ retract (
 go 1.26
 
 require (
+	filippo.io/edwards25519 v1.2.0
 	github.com/fxamacker/cbor/v2 v2.9.2
 	github.com/mr-tron/base58 v1.3.0
 	github.com/stretchr/testify v1.11.1
