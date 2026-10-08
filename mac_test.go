@@ -359,6 +359,51 @@ func newMACPair(t *testing.T, act MsgAuthCodeType, signerSeq, verifierSeq Sequen
 	return signer, verifier
 }
 
+func TestNewAuthCodeHandler_Validation(t *testing.T) {
+	t.Parallel()
+
+	key, otherKey := testSignKey, testVerifyKey
+	testCases := []struct {
+		name       string
+		act        MsgAuthCodeType
+		signKey    []byte
+		verifyKey  []byte
+		seqChecker SequenceChecker
+		valid      bool
+		wantErr    error
+	}{
+		{name: "hmac valid", act: MsgAuthCodeTypeHMACBlake3, signKey: key[:macMinKeySize], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), valid: true},
+		{name: "hmac empty sign key", act: MsgAuthCodeTypeHMACBlake3, signKey: nil, verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac short sign key", act: MsgAuthCodeTypeHMACBlake3, signKey: key[:macMinKeySize-1], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac short verify key", act: MsgAuthCodeTypeHMACBlake3, signKey: key, verifyKey: otherKey[:macMinKeySize-1], seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac equal keys", act: MsgAuthCodeTypeHMACBlake3, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker()},
+		{name: "hmac zero-padded equivalent keys", act: MsgAuthCodeTypeHMACBlake3, signKey: key[:macMinKeySize], verifyKey: append(bytes.Clone(key[:macMinKeySize]), 0, 0), seqChecker: NewStrictSequenceChecker()},
+		{name: "hmac hashed equivalent keys", act: MsgAuthCodeTypeHMACBlake3, signKey: bytes.Repeat(key, 3), verifyKey: BLAKE3.Digest(bytes.Repeat(key, 3)), seqChecker: NewStrictSequenceChecker()},
+		{name: "blake3 valid", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), valid: true},
+		{name: "blake3 short sign key", act: MsgAuthCodeTypeBlake3, signKey: key[:31], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "blake3 long verify key", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: make([]byte, 33), seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "blake3 equal keys", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker()},
+		{name: "missing sequence checker", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: otherKey},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			handler, err := NewAuthCodeHandler(tc.act, tc.signKey, tc.verifyKey, tc.seqChecker)
+			switch {
+			case tc.valid && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tc.valid && handler.Type() != tc.act:
+				t.Fatalf("Type() = %q, want %q", handler.Type(), tc.act)
+			case !tc.valid && (err == nil || handler != nil):
+				t.Fatalf("expected error, got %v, %v", handler, err)
+			case tc.wantErr != nil && !errors.Is(err, tc.wantErr):
+				t.Fatalf("expected %v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 // TestAuthCode_RejectsNonCanonicalSequence checks that a valid MAC cannot be
 // re-encoded with an overlong sequence number.
 func TestAuthCode_RejectsNonCanonicalSequence(t *testing.T) {
@@ -453,6 +498,32 @@ func TestAuthCode_RejectsReflectedMAC(t *testing.T) {
 		if err := handler.Verify("ctx", []byte("data"), mac); !errors.Is(err, ErrChecksumMismatch) {
 			t.Fatalf("%s: expected checksum mismatch for reflected mac, got: %v", act, err)
 		}
+	}
+}
+
+// TestAuthCode_Burn checks that a burned handler rejects verification with
+// ErrBurned and panics on Sign, which cannot return an error.
+func TestAuthCode_Burn(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		signer, verifier := newMACPair(t, act, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+		mac := signer.Sign("ctx", []byte("data"))
+
+		verifier.Burn()
+		if err := verifier.Verify("ctx", []byte("data"), mac); !errors.Is(err, ErrBurned) {
+			t.Fatalf("%s: Verify after Burn: expected ErrBurned, got %v", act, err)
+		}
+
+		signer.Burn()
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: Sign after Burn did not panic", act)
+				}
+			}()
+			signer.Sign("ctx", []byte("data"))
+		}()
 	}
 }
 
