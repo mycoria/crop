@@ -4,11 +4,17 @@ package crop
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/zeebo/blake3"
 )
+
+// testKeyMaterial is valid key maker material. The key maker takes ownership
+// of its material and Burn clears it, so pass each key maker a clone.
+var testKeyMaterial = []byte("sixteen byte material")
 
 func TestKeyMakerType_IsValid(t *testing.T) {
 	t.Parallel()
@@ -58,7 +64,7 @@ func TestNewKeyMaker_Blake3_CreatesUsableAndType(t *testing.T) {
 func TestBlake3Keymaker_DeriveKeyInto_MinLength(t *testing.T) {
 	t.Parallel()
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, []byte("material"))
+	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -80,6 +86,67 @@ func TestBlake3Keymaker_DeriveKeyInto_MinLength(t *testing.T) {
 	minBuf := make([]byte, keyMakerMinKeySize)
 	if err := km.DeriveKeyInto("", "", minBuf); err != nil {
 		t.Fatalf("DeriveKeyInto(min) error: %v", err)
+	}
+
+	// DeriveKey rejects short and negative lengths without panicking.
+	for _, n := range []int{-1, 0, keyMakerMinKeySize - 1} {
+		key, err := km.DeriveKey("", "", n)
+		if !errors.Is(err, ErrRequestedKeyLengthTooSmall) || key != nil {
+			t.Fatalf("DeriveKey(len=%d) = %x, %v; want nil, ErrRequestedKeyLengthTooSmall", n, key, err)
+		}
+	}
+}
+
+func TestNewKeyMaker_RejectsShortMaterial(t *testing.T) {
+	t.Parallel()
+
+	for _, material := range [][]byte{nil, make([]byte, keyMakerMinKeySize-1)} {
+		km, err := NewKeyMaker(KeyMakerTypeBlake3, material)
+		if !errors.Is(err, ErrInvalidKeySize) || km != nil {
+			t.Fatalf("NewKeyMaker(len=%d) = %v, %v; want nil, ErrInvalidKeySize", len(material), km, err)
+		}
+	}
+}
+
+func TestBlake3Keymaker_DeriveKey_MatchesDeriveKeyInto(t *testing.T) {
+	t.Parallel()
+
+	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+	if err != nil {
+		t.Fatalf("NewKeyMaker error: %v", err)
+	}
+	key, err := km.DeriveKey("ctx", "party", 48)
+	if err != nil {
+		t.Fatalf("DeriveKey error: %v", err)
+	}
+	into := make([]byte, 48)
+	if err := km.DeriveKeyInto("ctx", "party", into); err != nil {
+		t.Fatalf("DeriveKeyInto error: %v", err)
+	}
+	if !bytes.Equal(key, into) {
+		t.Fatalf("DeriveKey != DeriveKeyInto\n got: %x\nwant: %x", key, into)
+	}
+}
+
+// TestBlake3Keymaker_DeriveKeyInto_ContextAndPartyAreSeparate checks that moving
+// bytes between the key context and the key party changes the derived key.
+func TestBlake3Keymaker_DeriveKeyInto_ContextAndPartyAreSeparate(t *testing.T) {
+	t.Parallel()
+
+	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+	if err != nil {
+		t.Fatalf("NewKeyMaker error: %v", err)
+	}
+	seen := make(map[string][2]string)
+	for _, cp := range [][2]string{{"abc", ""}, {"ab", "c"}, {"a", "bc"}, {"", "abc"}} {
+		key, err := km.DeriveKey(cp[0], cp[1], 32)
+		if err != nil {
+			t.Fatalf("DeriveKey error: %v", err)
+		}
+		if prev, ok := seen[string(key)]; ok {
+			t.Fatalf("context/party %q and %q derive the same key", prev, cp)
+		}
+		seen[string(key)] = cp
 	}
 }
 
@@ -134,10 +201,9 @@ func TestBlake3Keymaker_DeriveKeyInto_DeterministicAndDomainSeparated(t *testing
 func TestBlake3Keymaker_DeriveKeyInto_MatchesReference(t *testing.T) {
 	t.Parallel()
 
-	material := []byte("ref material")
+	material := []byte("reference key material")
 	ctx := "ctx"
 	party := "server"
-	fullCtx := keyMakerBaseContext + ctx + party
 
 	km, err := NewKeyMaker(KeyMakerTypeBlake3, append([]byte(nil), material...))
 	if err != nil {
@@ -149,9 +215,13 @@ func TestBlake3Keymaker_DeriveKeyInto_MatchesReference(t *testing.T) {
 		t.Fatalf("DeriveKeyInto error: %v", err)
 	}
 
-	// Reference using the blake3 package directly
+	// Reference using the blake3 package directly: the fixed context, and the
+	// value hasher encoding of the context, the party and the material as key
+	// material, followed by the finisher.
+	fields := [][]byte{[]byte(ctx), []byte(party), binary.BigEndian.AppendUint64(nil, 64), material}
+	finisher := valueHasherFinisher(uint64(len(fields)))
 	ref := make([]byte, 64)
-	blake3.DeriveKey(fullCtx, material, ref)
+	blake3.DeriveKey(keyMakerContext, append(buildValueHasherStream(fields), finisher[:]...), ref)
 
 	if !bytes.Equal(dst, ref) {
 		t.Fatalf("derived key mismatch with reference\n got: %x\nwant: %x", dst, ref)
@@ -161,7 +231,7 @@ func TestBlake3Keymaker_DeriveKeyInto_MatchesReference(t *testing.T) {
 func TestBlake3Keymaker_DeriveKeyInto_VariousLengths(t *testing.T) {
 	t.Parallel()
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, []byte("material X"))
+	km, err := NewKeyMaker(KeyMakerTypeBlake3, []byte("sixteen byte material X"))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -181,11 +251,13 @@ func TestBlake3Keymaker_DeriveKeyInto_VariousLengths(t *testing.T) {
 		}
 	}
 
-	// Keys of different lengths should differ (prefix property not guaranteed, but full slices must differ)
+	// Keys of different lengths are independent: as the length is part of the
+	// derivation, a shorter key is not a prefix of a longer one, as it would be
+	// with plain BLAKE3 output.
 	for i := range prev {
 		for j := i + 1; j < len(prev); j++ {
-			if bytes.Equal(prev[i], prev[j]) {
-				t.Fatalf("keys of different lengths should not be identical: len(%d)==len(%d)", len(prev[i]), len(prev[j]))
+			if bytes.HasPrefix(prev[j], prev[i][:keyMakerMinKeySize]) {
+				t.Fatalf("key of length %d starts like key of length %d", len(prev[j]), len(prev[i]))
 			}
 		}
 	}
@@ -216,6 +288,11 @@ func TestBlake3Keymaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
 	if !allZero(src) {
 		t.Fatalf("caller-provided material not zeroized after Burn")
 	}
+
+	// Deriving keys from burned material fails.
+	if key, err := km.DeriveKey("ctx", "party", 32); !errors.Is(err, ErrBurned) || key != nil {
+		t.Fatalf("DeriveKey after Burn = %x, %v; want nil, ErrBurned", key, err)
+	}
 }
 
 func allZero(b []byte) bool {
@@ -225,4 +302,42 @@ func allZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// TestBlake3Keymaker_BurnDuringDerive checks that burning a key maker while
+// deriving keys never yields a key derived from cleared material. Run with -race.
+func TestBlake3Keymaker_BurnDuringDerive(t *testing.T) {
+	t.Parallel()
+
+	for range 20 {
+		km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+		if err != nil {
+			t.Fatalf("NewKeyMaker error: %v", err)
+		}
+		want, err := km.DeriveKey("ctx", "party", 32)
+		if err != nil {
+			t.Fatalf("DeriveKey error: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for range 20 {
+					key, err := km.DeriveKey("ctx", "party", 32)
+					switch {
+					case errors.Is(err, ErrBurned):
+						return
+					case err != nil:
+						t.Errorf("DeriveKey error: %v", err)
+						return
+					case !bytes.Equal(key, want):
+						t.Errorf("key derived during Burn differs: %x", key)
+						return
+					}
+				}
+			})
+		}
+		wg.Go(km.Burn)
+		wg.Wait()
+	}
 }

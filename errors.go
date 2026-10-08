@@ -13,5 +13,5 @@ var (
 	ErrInvalidKeySize             = errors.New("invalid key size")
 	ErrNoPrivateKey               = errors.New("no private key available")
 	ErrNoPublicKey                = errors.New("no public key available")
-	ErrRequestedKeyLengthTooSmall = errors.New("request key length too small")
+	ErrRequestedKeyLengthTooSmall = errors.New("requested key length too small")
 )

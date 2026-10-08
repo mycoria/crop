@@ -2,6 +2,7 @@ package crop
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/zeebo/blake3"
 )
@@ -13,8 +14,12 @@ const (
 	// KeyMakerTypeBlake3 derives keys using BLAKE3.
 	KeyMakerTypeBlake3 KeyMakerType = "BLAKE3"
 
-	keyMakerBaseContext = "_crop key maker_"
+	// keyMakerContext is the BLAKE3 key derivation context. BLAKE3 requires it
+	// to be a hardcoded constant, so the key context and party are hashed
+	// together with the key material instead.
+	keyMakerContext = "github.com/mycoria/crop 2026-09-24 key maker"
 
+	// keyMakerMinKeySize is the minimum size of key material and derived keys.
 	keyMakerMinKeySize = 16
 )
 
@@ -28,6 +33,7 @@ func (kmt KeyMakerType) IsValid() bool {
 }
 
 // NewKeyMaker creates a new key derivation instance from key material.
+// The key maker uses the key material without copying it, and Burn clears it.
 func NewKeyMaker(kmt KeyMakerType, key []byte) (KeyMaker, error) {
 	return kmt.New(key)
 }
@@ -39,6 +45,9 @@ func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 
 	switch kmt {
 	case KeyMakerTypeBlake3:
+		if len(keyMaterial) < keyMakerMinKeySize {
+			return nil, fmt.Errorf("%w: key material must be at least %d bytes", ErrInvalidKeySize, keyMakerMinKeySize)
+		}
 		return &Blake3Keymaker{
 			material: keyMaterial,
 		}, nil
@@ -57,15 +66,20 @@ type KeyMaker interface {
 	// Type returns the key maker algorithm type.
 	Type() KeyMakerType
 	// DeriveKey creates a new key with domain separation.
+	// The key length is part of the derivation, so keys of different lengths
+	// are independent.
 	DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error)
 	// DeriveKeyInto writes a derived key directly into dst.
 	DeriveKeyInto(keyContext, keyParty string, dst []byte) error
-	// Burn securely erases key material from memory.
+	// Burn clears the key material where it can; Go cannot guarantee wiping
+	// every copy from memory. Deriving keys fails with ErrBurned afterwards.
 	Burn()
 }
 
 // Blake3Keymaker implements KeyMaker using BLAKE3 key derivation.
 type Blake3Keymaker struct {
+	// lock keeps Burn from changing the material while deriving keys.
+	lock     sync.RWMutex
 	material []byte
 }
 
@@ -74,19 +88,47 @@ func (b3km *Blake3Keymaker) Type() KeyMakerType {
 }
 
 func (b3km *Blake3Keymaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
+	// Check the length before allocating, as make panics on negative lengths.
+	if keyLength < keyMakerMinKeySize {
+		return nil, ErrRequestedKeyLengthTooSmall
+	}
+
 	dst := make([]byte, keyLength)
-	return dst, b3km.DeriveKeyInto(keyContext, keyParty, dst)
+	if err := b3km.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
 }
 
 func (b3km *Blake3Keymaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
-	if len(dst) < keyMakerMinKeySize {
+	b3km.lock.RLock()
+	defer b3km.lock.RUnlock()
+
+	switch {
+	case len(dst) < keyMakerMinKeySize:
 		return ErrRequestedKeyLengthTooSmall
+	case b3km.material == nil:
+		return ErrBurned
 	}
 
-	blake3.DeriveKey(keyMakerBaseContext+keyContext+keyParty, b3km.material, dst)
+	// Hash the key context, party and length as separate fields, so that
+	// different combinations can never derive the same or related keys:
+	// without the length, a shorter key would be a prefix of a longer one.
+	hasher := blake3.NewDeriveKey(keyMakerContext)
+	vh := NewValueHasher(hasher)
+	vh.AddString(keyContext)
+	vh.AddString(keyParty)
+	vh.AddUint(uint64(len(dst)))
+	vh.Add(b3km.material)
+	vh.finish()
+	_, _ = hasher.Digest().Read(dst) // Always fills dst and never returns an error.
 	return nil
 }
 
 func (b3km *Blake3Keymaker) Burn() {
+	b3km.lock.Lock()
+	defer b3km.lock.Unlock()
+
 	clear(b3km.material)
+	b3km.material = nil
 }
