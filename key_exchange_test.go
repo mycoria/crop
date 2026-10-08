@@ -6,8 +6,26 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
+
+// newX25519 creates a key exchange and returns it with its exchange message.
+func newX25519(t *testing.T) (KeyExchange, []byte) {
+	t.Helper()
+
+	ke, err := NewKeyExchange(KeyExchangeTypeX25519)
+	if err != nil {
+		t.Fatalf("NewKeyExchange error: %v", err)
+	}
+	msg, err := ke.ExchangeMsg()
+	if err != nil {
+		t.Fatalf("ExchangeMsg error: %v", err)
+	}
+	return ke, msg
+}
 
 func TestKeyExchangeType_IsValid(t *testing.T) {
 	t.Parallel()
@@ -158,6 +176,176 @@ func TestX25519_TypeAndBurn_NoPanic(t *testing.T) {
 		t.Fatalf("Type() = %q, want %q", ke.Type(), KeyExchangeTypeX25519)
 	}
 
-	// Burn is currently a no-op; ensure it doesn't panic.
+	// Burn drops the private key, so the key exchange cannot be used anymore.
 	ke.Burn()
+	if _, err := ke.ExchangeMsg(); !errors.Is(err, ErrBurned) {
+		t.Fatalf("ExchangeMsg after Burn: expected ErrBurned, got %v", err)
+	}
+	if _, err := ke.MakeKeys(make([]byte, 32), KeyMakerTypeBlake3); !errors.Is(err, ErrBurned) {
+		t.Fatalf("MakeKeys after Burn: expected ErrBurned, got %v", err)
+	}
+}
+
+// TestX25519_DropsPrivateKeyAfterMakeKeys checks that a successful MakeKeys
+// drops the private key for forward secrecy, while ExchangeMsg keeps working.
+func TestX25519_DropsPrivateKeyAfterMakeKeys(t *testing.T) {
+	t.Parallel()
+
+	ke, msg := newX25519(t)
+	_, peerMsg := newX25519(t)
+
+	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil {
+		t.Fatalf("MakeKeys error: %v", err)
+	}
+	if ke.(*X25519KeyExchange).privKey != nil {
+		t.Fatal("private key kept after successful MakeKeys")
+	}
+	msgAfter, err := ke.ExchangeMsg()
+	if err != nil {
+		t.Fatalf("ExchangeMsg after MakeKeys: %v", err)
+	}
+	if !bytes.Equal(msg, msgAfter) {
+		t.Fatalf("ExchangeMsg changed after MakeKeys\nbefore: %x\n after: %x", msg, msgAfter)
+	}
+
+	// Mutating a returned exchange message must not corrupt the cached public key.
+	clear(msgAfter)
+	msgFresh, err := ke.ExchangeMsg()
+	if err != nil {
+		t.Fatalf("ExchangeMsg after mutation: %v", err)
+	}
+	if !bytes.Equal(msg, msgFresh) {
+		t.Fatalf("mutating a returned exchange message changed the cached public key\nbefore: %x\n after: %x", msg, msgFresh)
+	}
+}
+
+func TestX25519_MakeKeys_BothSidesDeriveSameKeys(t *testing.T) {
+	t.Parallel()
+
+	alice, aliceMsg := newX25519(t)
+	bob, bobMsg := newX25519(t)
+
+	// A failed MakeKeys does not use up the key exchange.
+	if _, err := alice.MakeKeys(bobMsg, KeyMakerType("invalid")); err == nil {
+		t.Fatalf("expected error for invalid key maker type")
+	}
+
+	// Capture the private keys before MakeKeys drops them for forward secrecy.
+	alicePriv := alice.(*X25519KeyExchange).privKey
+	bobPriv := bob.(*X25519KeyExchange).privKey
+
+	aliceKM, err := alice.MakeKeys(bobMsg, KeyMakerTypeBlake3)
+	if err != nil {
+		t.Fatalf("alice.MakeKeys error: %v", err)
+	}
+	bobKM, err := bob.MakeKeys(aliceMsg, KeyMakerTypeBlake3)
+	if err != nil {
+		t.Fatalf("bob.MakeKeys error: %v", err)
+	}
+
+	// The key material is the shared secret, followed by both public keys in
+	// ascending order.
+	secret, err := alicePriv.ECDH(bobPriv.PublicKey())
+	if err != nil {
+		t.Fatalf("ECDH error: %v", err)
+	}
+	lowPubKey, highPubKey := aliceMsg, bobMsg
+	if bytes.Compare(lowPubKey, highPubKey) > 0 {
+		lowPubKey, highPubKey = highPubKey, lowPubKey
+	}
+	wantMaterial := slices.Concat(secret, lowPubKey, highPubKey)
+	for name, km := range map[string]KeyMaker{"alice": aliceKM, "bob": bobKM} {
+		if got := km.(*Blake3Keymaker).material; !bytes.Equal(got, wantMaterial) {
+			t.Fatalf("%s key material mismatch\n got: %x\nwant: %x", name, got, wantMaterial)
+		}
+	}
+
+	aliceKey, err := aliceKM.DeriveKey("ctx", "party", 32)
+	if err != nil {
+		t.Fatalf("alice DeriveKey error: %v", err)
+	}
+	bobKey, err := bobKM.DeriveKey("ctx", "party", 32)
+	if err != nil {
+		t.Fatalf("bob DeriveKey error: %v", err)
+	}
+	if !bytes.Equal(aliceKey, bobKey) {
+		t.Fatalf("derived keys differ\nalice: %x\n  bob: %x", aliceKey, bobKey)
+	}
+
+	// The key exchange can only be used once.
+	if _, err := alice.MakeKeys(bobMsg, KeyMakerTypeBlake3); !errors.Is(err, ErrCannotReuse) {
+		t.Fatalf("expected ErrCannotReuse, got %v", err)
+	}
+	// The exchange message is still available after making keys.
+	if msg, err := alice.ExchangeMsg(); err != nil || !bytes.Equal(msg, aliceMsg) {
+		t.Fatalf("ExchangeMsg after MakeKeys = %x, %v; want %x", msg, err, aliceMsg)
+	}
+}
+
+func TestX25519_MakeKeys_RejectsLowOrderPublicKey(t *testing.T) {
+	t.Parallel()
+
+	ke, err := NewKeyExchange(KeyExchangeTypeX25519)
+	if err != nil {
+		t.Fatalf("NewKeyExchange error: %v", err)
+	}
+	// The all-zero public key is a low-order point that leads to an all-zero shared secret.
+	if _, err := ke.MakeKeys(make([]byte, 32), KeyMakerTypeBlake3); err == nil {
+		t.Fatalf("expected error for low-order public key")
+	}
+}
+
+// TestX25519_MakeKeys_ConcurrentOnlyOnce checks that concurrent MakeKeys calls
+// on the same key exchange succeed only once.
+func TestX25519_MakeKeys_ConcurrentOnlyOnce(t *testing.T) {
+	t.Parallel()
+
+	for range 20 {
+		ke, _ := newX25519(t)
+		_, peerMsg := newX25519(t)
+
+		var successes atomic.Int32
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				_, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3)
+				switch {
+				case err == nil:
+					successes.Add(1)
+				case !errors.Is(err, ErrCannotReuse):
+					t.Errorf("MakeKeys: expected ErrCannotReuse, got %v", err)
+				}
+			})
+		}
+		wg.Wait()
+		if n := successes.Load(); n != 1 {
+			t.Fatalf("MakeKeys succeeded %d times, want once", n)
+		}
+	}
+}
+
+// TestX25519_AccessDuringBurn checks with -race that the key exchange is safe
+// to use while it is burned.
+func TestX25519_AccessDuringBurn(t *testing.T) {
+	t.Parallel()
+
+	_, peerMsg := newX25519(t)
+
+	for range 10 {
+		ke, _ := newX25519(t)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if _, err := ke.ExchangeMsg(); err != nil && !errors.Is(err, ErrBurned) {
+				t.Errorf("ExchangeMsg: expected ErrBurned, got %v", err)
+			}
+		})
+		wg.Go(func() {
+			if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil && !errors.Is(err, ErrBurned) {
+				t.Errorf("MakeKeys: expected ErrBurned, got %v", err)
+			}
+		})
+		wg.Go(ke.Burn)
+		wg.Wait()
+	}
 }
