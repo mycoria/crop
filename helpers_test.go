@@ -1,0 +1,53 @@
+package crop
+
+// Shared helpers for the MAC, vector and fuzz tests.
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+)
+
+// testSignKey and testVerifyKey are distinct keys for tests.
+var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]byte{0xB}, 32)
+
+// allAuthCodeTypes lists every MAC type, for tests that cover them all.
+var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3}
+
+// buildMAC assembles a MAC with a valid checksum from its parts, using the
+// handler's verifier key. It is the test-side single source of the MAC layout.
+func buildMAC(hbm *HashBasedMAC, context string, seq uint64, nonce, data []byte) []byte {
+	vh := NewValueHasher(hbm.verifier)
+	defer hbm.verifier.Reset()
+	vh.AddString(context)
+	vh.AddUint(seq)
+	vh.Add(nonce)
+	vh.Add(data)
+	return vh.Sum(append(binary.AppendUvarint(nil, seq), nonce...))
+}
+
+// mustSign signs and fails the test on error.
+func mustSign(tb testing.TB, handler MsgAuthCodeHandler, context string, data []byte) []byte {
+	tb.Helper()
+
+	mac, err := handler.Sign(context, data)
+	if err != nil {
+		tb.Fatalf("Sign: %v", err)
+	}
+	return mac
+}
+
+// newMACPair creates a signer and a matching verifier with the test keys swapped.
+func newMACPair(tb testing.TB, act MsgAuthCodeType, signerSeq, verifierSeq SequenceChecker) (signer, verifier MsgAuthCodeHandler) {
+	tb.Helper()
+
+	signer, err := NewAuthCodeHandler(act, testSignKey, testVerifyKey, signerSeq)
+	if err != nil {
+		tb.Fatalf("%s: create signer: %v", act, err)
+	}
+	verifier, err = NewAuthCodeHandler(act, testVerifyKey, testSignKey, verifierSeq)
+	if err != nil {
+		tb.Fatalf("%s: create verifier: %v", act, err)
+	}
+	return signer, verifier
+}

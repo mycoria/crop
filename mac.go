@@ -139,8 +139,8 @@ type MsgAuthCodeHandler interface {
 	// Type returns the MAC algorithm type.
 	Type() MsgAuthCodeType
 	// Sign generates an authentication code for the data.
-	// It panics after Burn, as it cannot return an error.
-	Sign(context string, data []byte) (mac []byte)
+	// It fails with ErrBurned after Burn.
+	Sign(context string, data []byte) (mac []byte, err error)
 	// Verify checks that the MAC is valid for the data.
 	// Invalid MACs return ErrAuthCodeInvalid, which also matches
 	// ErrChecksumMismatch if the checksum is wrong.
@@ -167,14 +167,12 @@ func (hbm *HashBasedMAC) Type() MsgAuthCodeType {
 	return hbm.handlerType
 }
 
-func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte) {
+func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte, err error) {
 	hbm.signLock.Lock()
 	defer hbm.signLock.Unlock()
 
 	if hbm.signer == nil {
-		// Sign cannot return an error, and silently returning a broken MAC
-		// would be worse than a crash.
-		panic("crop: Sign called after Burn")
+		return nil, ErrBurned
 	}
 	defer hbm.signer.Reset()
 
@@ -202,7 +200,7 @@ func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte) {
 	mac = vh.Sum(mac[:size])
 
 	// Return full MAC without extra bytes.
-	return mac
+	return mac, nil
 }
 
 func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
@@ -255,9 +253,9 @@ func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
 	return nil
 }
 
-// Burn makes the handler unusable: Verify fails with ErrBurned and Sign
-// panics. The hash states holding the keys cannot be wiped, so they are
-// only released for garbage collection.
+// Burn makes the handler unusable: Sign and Verify fail with ErrBurned.
+// The hash states holding the keys cannot be wiped, so they are only
+// released for garbage collection.
 func (hbm *HashBasedMAC) Burn() {
 	hbm.signLock.Lock()
 	defer hbm.signLock.Unlock()
