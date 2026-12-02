@@ -365,6 +365,9 @@ func (edkp *Ed25519KeyPair) Burn() {
 	defer edkp.lock.Unlock()
 
 	// TODO: Use guaranteed memory wiping as soon as Go supports it.
+	// runtime/secret (secret.Do) erases memory, but as of Go 1.27 it is still
+	// experimental (only built with GOEXPERIMENT=runtimesecret, no Go 1
+	// compatibility promise) and only erases on Linux (amd64 and arm64).
 	clear(edkp.privKey)
 	edkp.privKey = nil
 	// Do not clear the public key: it is not secret, and may be shared, e.g. via
