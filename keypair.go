@@ -41,7 +41,8 @@ func (kpt KeyPairType) IsValid() bool {
 type KeyPair interface {
 	// Type returns the key pair algorithm type.
 	Type() KeyPairType
-	// PublicKey returns the public key.
+	// PublicKey returns a copy of the public key: changing it must not
+	// change the key the key pair verifies with.
 	PublicKey() crypto.PublicKey
 
 	// HasPrivate returns true if this key pair includes a private key.
@@ -239,13 +240,10 @@ func (edkp *Ed25519KeyPair) Type() KeyPairType {
 	return KeyPairTypeEd25519
 }
 
-// PublicKey returns the public key. The returned key is the key pair's own:
-// do not modify it, and Burn drops it. Use Export or ToPublic for a copy.
+// PublicKey returns a copy of the public key, so that no caller can change
+// the key the key pair verifies with.
 func (edkp *Ed25519KeyPair) PublicKey() crypto.PublicKey {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
-
-	return edkp.pubKey
+	return ed25519.PublicKey(edkp.PublicKeyData())
 }
 
 func (edkp *Ed25519KeyPair) HasPrivate() bool {
@@ -302,14 +300,13 @@ func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
 	return ed25519.VerifyWithOptions(edkp.pubKey, data, sig, &ed25519.Options{})
 }
 
-// PublicKeyData returns the raw public key bytes. The returned slice is the
-// key pair's own: do not modify it, and Burn drops it. Use Export or ToPublic
-// for a copy.
+// PublicKeyData returns a copy of the raw public key bytes, so that no caller
+// can change the key the key pair verifies with.
 func (edkp *Ed25519KeyPair) PublicKeyData() []byte {
 	edkp.lock.RLock()
 	defer edkp.lock.RUnlock()
 
-	return edkp.pubKey
+	return bytes.Clone(edkp.pubKey)
 }
 
 // PrivateKeyData returns the raw private key bytes. The returned slice is the

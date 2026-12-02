@@ -562,8 +562,16 @@ func TestEd25519KeyPair_CopiesPublicKeys(t *testing.T) {
 	if err := pub.Verify(signTestData, sig); err != nil {
 		t.Fatalf("public key pair changed with its export: %v", err)
 	}
-	clear(pub.(*Ed25519KeyPair).PublicKeyData())
+	clear(pub.(*Ed25519KeyPair).pubKey)
 	if err := kp.Verify(signTestData, sig); err != nil {
 		t.Fatalf("key pair changed with its public copy: %v", err)
+	}
+
+	// The public key accessors return copies: mutating them must not change
+	// the key the pair verifies with.
+	clear(kp.(*Ed25519KeyPair).PublicKeyData())
+	clear(kp.PublicKey().(ed25519.PublicKey))
+	if err := kp.Verify(signTestData, sig); err != nil {
+		t.Fatalf("key pair changed with an accessor copy: %v", err)
 	}
 }
