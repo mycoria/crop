@@ -10,6 +10,7 @@ import (
 	"math"
 	mathRand "math/rand"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -465,6 +466,88 @@ func TestAuthCode_RejectsReflectedMAC(t *testing.T) {
 		mac := mustSign(t, handler, "ctx", []byte("data"))
 		if err := handler.Verify("ctx", []byte("data"), mac); !errors.Is(err, ErrChecksumMismatch) {
 			t.Fatalf("%s: expected checksum mismatch for reflected mac, got: %v", act, err)
+		}
+	}
+}
+
+// typedParties pins the literal derivation party strings per MAC type: the
+// parties are prefixed with the type name, and renaming a type changes every
+// key derived for it. Add a pin for every new MAC type.
+var typedParties = map[MsgAuthCodeType][2]string{
+	MsgAuthCodeTypeHMACBlake3: {"HMAC-BLAKE3 alice", "HMAC-BLAKE3 bob"},
+	MsgAuthCodeTypeBlake3:     {"BLAKE3 alice", "BLAKE3 bob"},
+}
+
+// TestNewAuthCodeHandlerFromKeyMaker checks that two peers each deriving
+// their keys from the shared key maker get matching handlers, equal to
+// handlers built from manually derived keys, and that equal parties are
+// rejected.
+func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+		if err != nil {
+			t.Fatalf("%s: NewKeyMaker: %v", act, err)
+		}
+
+		if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "alice", NewLooseSequenceChecker()); err == nil {
+			t.Fatalf("%s: expected error for equal parties", act)
+		}
+
+		alice, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "bob", NewLooseSequenceChecker())
+		if err != nil {
+			t.Fatalf("%s: alice handler: %v", act, err)
+		}
+		bob, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "bob", "alice", NewLooseSequenceChecker())
+		if err != nil {
+			t.Fatalf("%s: bob handler: %v", act, err)
+		}
+
+		// Both directions verify, a reflected MAC does not.
+		mac := mustSign(t, alice, "msg", []byte("data"))
+		if err := bob.Verify("msg", []byte("data"), mac); err != nil {
+			t.Fatalf("%s: bob verify: %v", act, err)
+		}
+		if err := bob.Verify("msg", []byte("data"), mustSign(t, bob, "msg", []byte("data"))); !errors.Is(err, ErrChecksumMismatch) {
+			t.Fatalf("%s: expected checksum mismatch for reflected mac, got %v", act, err)
+		}
+
+		// The handler equals one built from manually derived keys. The party is
+		// prefixed with the MAC type, so MAC types never share keys; the
+		// literal strings pin the derivation, as renaming a MAC type changes
+		// every key derived for it.
+		parties, ok := typedParties[act]
+		if !ok {
+			t.Fatalf("%s: add a typedParties pin for this MAC type", act)
+		}
+		aliceKey, err := km.DeriveKey("ctx", parties[0], macDerivedKeySize)
+		if err != nil {
+			t.Fatalf("%s: derive alice key: %v", act, err)
+		}
+		bobKey, err := km.DeriveKey("ctx", parties[1], macDerivedKeySize)
+		if err != nil {
+			t.Fatalf("%s: derive bob key: %v", act, err)
+		}
+		manual, err := NewAuthCodeHandler(act, bobKey, aliceKey, NewLooseSequenceChecker())
+		if err != nil {
+			t.Fatalf("%s: manual handler: %v", act, err)
+		}
+		if err := manual.Verify("msg", []byte("data"), mac); err != nil {
+			t.Fatalf("%s: manual handler rejects derived handler's mac: %v", act, err)
+		}
+	}
+}
+
+// TestMsgAuthCodeTypeNamesHaveNoSpace pins the invariant the typed derivation
+// parties rest on: a MAC type name with a space could make two different
+// (type, party) pairs derive the same key.
+func TestMsgAuthCodeTypeNamesHaveNoSpace(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		if strings.Contains(act.String(), " ") {
+			t.Fatalf("MAC type name %q contains a space", act)
 		}
 	}
 }

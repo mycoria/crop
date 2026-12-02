@@ -26,6 +26,10 @@ const (
 	blake3KeySize   = 32
 	macMinNonceSize = 8
 	macNonceSize    = 16
+
+	// macDerivedKeySize satisfies every MAC type's key rule: at least the
+	// HMAC minimum, exactly the keyed BLAKE3 size.
+	macDerivedKeySize = blake3KeySize
 )
 
 // IsValid returns whether this MAC type is supported.
@@ -44,6 +48,40 @@ func (act MsgAuthCodeType) IsValid() bool {
 // The keys must differ, e.g. by deriving them for different key parties, as a
 // handler would otherwise accept its own MACs sent back to it.
 func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
+	return act.New(signKey, verifyKey, seqChecker)
+}
+
+// NewAuthCodeHandlerFromKeyMaker creates a MAC handler with both keys derived
+// from the key maker under the given key context and the MAC type: the sign
+// key for the local party, the verify key for the remote party. Two peers get
+// a matching handler pair by each passing their own name as localParty. The
+// parties must differ, so that the keys differ. Reserve the key context and
+// parties for these MAC keys, so that no other derived key equals them.
+// The derived keys are cleared before returning.
+func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext, localParty, remoteParty string, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
+	if localParty == remoteParty {
+		return nil, errPartiesMustDiffer
+	}
+
+	// Bind the MAC type into the derivation, so that different MAC types are
+	// never keyed with the same bytes. MAC type names contain no space, so a
+	// typed party can never equal one of a different type.
+	signParty := act.String() + " " + localParty
+	verifyParty := act.String() + " " + remoteParty
+
+	signKey, err := km.DeriveKey(keyContext, signParty, macDerivedKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive sign key: %w", err)
+	}
+	defer clear(signKey)
+	verifyKey, err := km.DeriveKey(keyContext, verifyParty, macDerivedKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive verify key: %w", err)
+	}
+	defer clear(verifyKey)
+
+	// Both HMAC and keyed BLAKE3 copy the keys into their hash states, so the
+	// derived keys can be cleared after creating the handler.
 	return act.New(signKey, verifyKey, seqChecker)
 }
 
@@ -105,6 +143,9 @@ func (act MsgAuthCodeType) String() string {
 
 // errKeysMustDiffer rejects handlers whose MACs could be reflected back to them.
 var errKeysMustDiffer = errors.New("sign and verify keys must differ")
+
+// errPartiesMustDiffer rejects handlers whose derived keys would be equal.
+var errPartiesMustDiffer = errors.New("local and remote party must differ")
 
 // hmacKeysEquivalent returns whether HMAC applies the two keys identically:
 // it hashes keys longer than the hash block size and zero-pads shorter ones,
