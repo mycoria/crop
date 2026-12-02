@@ -28,6 +28,10 @@ test-coverage:
     @go tool cover -html=coverage.out -o coverage.html
     @echo "Coverage report generated: coverage.html"
 
+# Run every fuzz target briefly (override the time per target with FUZZTIME=30s)
+fuzz:
+    @sh scripts/fuzz.sh
+
 # Build the project
 build:
     @echo "Building..."

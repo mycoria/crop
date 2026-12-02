@@ -46,3 +46,8 @@ jobs:
       - name: Run tests
         if: ${{ !cancelled() }}
         run: go test -race ./...
+
+      # Briefly fuzz every fuzz target, with the same loop as `just fuzz`.
+      - name: Run fuzz smoke test
+        if: ${{ !cancelled() }}
+        run: sh scripts/fuzz.sh
