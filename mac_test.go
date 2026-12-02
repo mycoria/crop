@@ -426,6 +426,25 @@ func TestAuthCode_MaxSequenceNumber(t *testing.T) {
 	}
 }
 
+// TestAuthCode_NonceIsRandom checks that every MAC gets a fresh random nonce:
+// without one, identical messages produce identical MACs, and a MAC could be
+// reused.
+func TestAuthCode_NonceIsRandom(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		// The same message, signed twice with the same sequence number.
+		signer, _ := newMACPair(t, act, fixedSequenceChecker(7), fixedSequenceChecker(7))
+		mac1 := mustSign(t, signer, "ctx", []byte("data"))
+		mac2 := mustSign(t, signer, "ctx", []byte("data"))
+
+		_, seqSize := binary.Uvarint(mac1)
+		if bytes.Equal(mac1[seqSize:seqSize+macNonceSize], mac2[seqSize:seqSize+macNonceSize]) {
+			t.Fatalf("%s: two MACs over the same message share the nonce %x", act, mac1[seqSize:seqSize+macNonceSize])
+		}
+	}
+}
+
 // TestAuthCode_RejectsShortMACs checks that Verify rejects MACs that are too
 // short to hold a checksum without panicking, and MACs with a nonce below the
 // minimum size even when their checksum is valid.
