@@ -296,6 +296,9 @@ func TestEd25519KeyPair_Burn(t *testing.T) {
 	if !bytes.Equal(sharedPubKey, pubKey) {
 		t.Fatalf("public key returned by PublicKey changed by Burn")
 	}
+	if edkp.pubKeyValid {
+		t.Fatalf("burned key pair still marked as validated")
+	}
 	if err := pub.Verify(signTestData, sig); err != nil {
 		t.Fatalf("public copy does not verify after Burn: %v", err)
 	}
@@ -407,6 +410,61 @@ func smallOrderEncodings(t *testing.T) map[[ed25519.PublicKeySize]byte]bool {
 		}
 	}
 	return encodings
+}
+
+// TestEd25519KeyPair_ValidationMemoization checks that only validating
+// constructors mark the public key as validated, and that a key pair made
+// from raw material is re-validated on every Verify, so corrupting the
+// aliased key slice after a successful Verify cannot bypass validation.
+func TestEd25519KeyPair_ValidationMemoization(t *testing.T) {
+	t.Parallel()
+
+	generated, err := NewKeyPair(KeyPairTypeEd25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded := exportImport(t, generated)
+	for name, kp := range map[string]KeyPair{
+		"generated": generated,
+		"loaded":    loaded,
+		"to public": generated.ToPublic(),
+	} {
+		if !kp.(*Ed25519KeyPair).pubKeyValid {
+			t.Fatalf("%s key pair: public key not marked as validated", name)
+		}
+	}
+
+	// A pair made from raw material is validated on every use.
+	pubKey := bytes.Clone(generated.(*Ed25519KeyPair).pubKey)
+	made := MakeEd25519KeyPair(nil, pubKey)
+	if made.pubKeyValid {
+		t.Fatal("made key pair: public key marked as validated")
+	}
+	// ToPublic owns its clone, so it validates a valid key once; an invalid
+	// key stays unvalidated and keeps failing in Verify.
+	if !made.ToPublic().(*Ed25519KeyPair).pubKeyValid {
+		t.Fatal("ToPublic of valid made key pair: public key not marked as validated")
+	}
+	badPub := MakeEd25519KeyPair(nil, ed25519SmallOrderKeys[2][:]).ToPublic().(*Ed25519KeyPair)
+	if badPub.pubKeyValid {
+		t.Fatal("ToPublic of small-order key pair: public key marked as validated")
+	}
+	if err := badPub.Verify(signTestData, make([]byte, ed25519.SignatureSize)); !errors.Is(err, ErrInvalidFormat) {
+		t.Fatalf("Verify with small-order ToPublic copy: expected ErrInvalidFormat, got %v", err)
+	}
+	sig, err := generated.Sign(signTestData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := made.Verify(signTestData, sig); err != nil {
+		t.Fatalf("Verify with valid key: %v", err)
+	}
+	// Corrupt the public key through the aliased slice: the next Verify must
+	// reject it although the previous Verify succeeded.
+	copy(pubKey, ed25519SmallOrderKeys[2][:])
+	if err := made.Verify(signTestData, sig); !errors.Is(err, ErrInvalidFormat) {
+		t.Fatalf("Verify with corrupted key: expected ErrInvalidFormat, got %v", err)
+	}
 }
 
 // TestEd25519_SmallOrderPublicKeysAreRejected checks that the list of small

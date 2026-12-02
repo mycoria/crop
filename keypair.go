@@ -79,8 +79,9 @@ func (kpType KeyPairType) New() (KeyPair, error) {
 			return nil, err
 		}
 		return &Ed25519KeyPair{
-			pubKey:  pub,
-			privKey: priv,
+			pubKey:      pub,
+			privKey:     priv,
+			pubKeyValid: true,
 		}, nil
 
 	default:
@@ -121,11 +122,15 @@ func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
 // loadEd25519KeyPair loads an Ed25519 key pair from a copy of the stored key.
 func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 	if !stored.IsPrivate {
-		if err := validateEd25519PublicKey(stored.Key); err != nil {
+		// Validate the copy, not the stored key, so that pubKeyValid always
+		// holds for the exact bytes the key pair verifies with.
+		pubKey := ed25519.PublicKey(bytes.Clone(stored.Key))
+		if err := validateEd25519PublicKey(pubKey); err != nil {
 			return nil, err
 		}
 		return &Ed25519KeyPair{
-			pubKey: bytes.Clone(stored.Key),
+			pubKey:      pubKey,
+			pubKeyValid: true,
 		}, nil
 	}
 
@@ -137,8 +142,9 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 		return nil, err
 	}
 	return &Ed25519KeyPair{
-		pubKey:  privKey.Public().(ed25519.PublicKey),
-		privKey: privKey,
+		pubKey:      privKey.Public().(ed25519.PublicKey),
+		privKey:     privKey,
+		pubKeyValid: true,
 	}, nil
 }
 
@@ -218,6 +224,12 @@ type Ed25519KeyPair struct {
 	lock    sync.RWMutex
 	pubKey  ed25519.PublicKey
 	privKey ed25519.PrivateKey
+	// pubKeyValid is true when the public key was validated and is an
+	// unaliased copy owned by this key pair, so Verify can skip validating it
+	// again. Only constructors set it, before the key pair is shared: a key
+	// from MakeEd25519KeyPair aliases the caller's slice and could change
+	// after a check, so it is validated on every use instead.
+	pubKeyValid bool
 }
 
 // MakeEd25519KeyPair creates an Ed25519KeyPair from existing key material,
@@ -257,9 +269,16 @@ func (edkp *Ed25519KeyPair) ToPublic() KeyPair {
 	edkp.lock.RLock()
 	defer edkp.lock.RUnlock()
 
-	return &Ed25519KeyPair{
-		pubKey: bytes.Clone(edkp.pubKey),
+	pub := &Ed25519KeyPair{
+		pubKey:      bytes.Clone(edkp.pubKey),
+		pubKeyValid: edkp.pubKeyValid,
 	}
+	// The clone is owned, so an unvalidated key that proves valid can be
+	// validated once here instead of on every Verify.
+	if !pub.pubKeyValid && validateEd25519PublicKey(pub.pubKey) == nil {
+		pub.pubKeyValid = true
+	}
+	return pub
 }
 
 func (edkp *Ed25519KeyPair) Sign(data []byte) (signature []byte, err error) {
@@ -292,10 +311,12 @@ func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
 	if len(edkp.pubKey) == 0 {
 		return ErrNoPublicKey
 	}
-	// The key may not have gone through LoadKeyPair: a wrong size would panic,
-	// and a non-canonical or small-order key allows malleable or forged signatures.
-	if err := validateEd25519PublicKey(edkp.pubKey); err != nil {
-		return err
+	// See pubKeyValid: an unvalidated key aliases the caller's slice and may
+	// be invalid or corrupted, so check it on every use.
+	if !edkp.pubKeyValid {
+		if err := validateEd25519PublicKey(edkp.pubKey); err != nil {
+			return err
+		}
 	}
 	return ed25519.VerifyWithOptions(edkp.pubKey, data, sig, &ed25519.Options{})
 }
@@ -349,4 +370,5 @@ func (edkp *Ed25519KeyPair) Burn() {
 	// Do not clear the public key: it is not secret, and may be shared, e.g. via
 	// PublicKey. An all-zero public key accepts forged signatures.
 	edkp.pubKey = nil
+	edkp.pubKeyValid = false
 }
