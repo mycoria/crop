@@ -4,7 +4,6 @@ package crop
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"sync"
 	"testing"
@@ -218,7 +217,12 @@ func TestBlake3Keymaker_DeriveKeyInto_MatchesReference(t *testing.T) {
 	// Reference using the blake3 package directly: the fixed context, and the
 	// value hasher encoding of the context, the party and the material as key
 	// material, followed by the finisher.
-	fields := [][]byte{[]byte(ctx), []byte(party), binary.BigEndian.AppendUint64(nil, 64), material}
+	fields := []valueHasherField{
+		stringField(ctx),
+		stringField(party),
+		uintField(64),
+		bytesField(material),
+	}
 	finisher := valueHasherFinisher(uint64(len(fields)))
 	ref := make([]byte, 64)
 	blake3.DeriveKey(keyMakerContext, append(buildValueHasherStream(fields), finisher[:]...), ref)

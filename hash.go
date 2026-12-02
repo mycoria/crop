@@ -134,35 +134,53 @@ func NewValueHasher(h hash.Hash) *ValueHasher {
 }
 
 // ValueHasher hashes structured data with field separation: every field is
-// written with its position and length, so that different byte-string field
-// lists never produce the same hash input. Field types are not separated:
-// AddUint and AddString hash exactly like Add of the same bytes.
+// written with its position, type and length, so that different field lists
+// never produce the same hash input.
 type ValueHasher struct {
 	hasher   hash.Hash
 	fieldCnt uint64
 }
 
+// Field types written into the hash stream. 0xFF is reserved: the finisher
+// uses it in the place of the type of a next field, so no field type may
+// ever be 0xFF.
+const (
+	valueHasherTypeBytes  byte = 0x01
+	valueHasherTypeString byte = 0x02
+	valueHasherTypeUint   byte = 0x03
+)
+
 // Add hashes a byte slice field.
 func (vh *ValueHasher) Add(data []byte) {
+	vh.addField(valueHasherTypeBytes, data)
+}
+
+// AddString hashes a string field.
+func (vh *ValueHasher) AddString(data string) {
+	vh.addField(valueHasherTypeString, []byte(data))
+}
+
+// AddUint hashes an uint field.
+func (vh *ValueHasher) AddUint(n uint64) {
+	var buf [8]byte
+	b := buf[:]
+	binary.BigEndian.PutUint64(b, n)
+	vh.addField(valueHasherTypeUint, b)
+}
+
+// addField writes a field as its position, type, length and data.
+func (vh *ValueHasher) addField(fieldType byte, data []byte) {
 	vh.fieldCnt++
 
 	// Note: All writes here cannot fail.
 	// If things are so bad that they do, it is okay to panic.
 
-	// Make buffer for writing encoding numbers.
-	var buf [8]byte
-	b := buf[:]
-
-	// Write field "ID".
-	binary.BigEndian.PutUint64(b, vh.fieldCnt)
-	_, err := vh.hasher.Write(b)
-	if err != nil {
-		panic(err)
-	}
-
-	// Write field length.
-	binary.BigEndian.PutUint64(b, uint64(len(data)))
-	_, err = vh.hasher.Write(b)
+	// Write the field header: position, type and length.
+	var header [17]byte
+	binary.BigEndian.PutUint64(header[:8], vh.fieldCnt)
+	header[8] = fieldType
+	binary.BigEndian.PutUint64(header[9:], uint64(len(data)))
+	_, err := vh.hasher.Write(header[:])
 	if err != nil {
 		panic(err)
 	}
@@ -174,19 +192,6 @@ func (vh *ValueHasher) Add(data []byte) {
 			panic(err)
 		}
 	}
-}
-
-// AddString hashes a string field.
-func (vh *ValueHasher) AddString(data string) {
-	vh.Add([]byte(data))
-}
-
-// AddUint hashes an uint field.
-func (vh *ValueHasher) AddUint(n uint64) {
-	var buf [8]byte
-	b := buf[:]
-	binary.BigEndian.PutUint64(b, n)
-	vh.Add(b)
 }
 
 // Sum finalizes the hash and appends it to dst, returning the resulting slice,
@@ -205,7 +210,8 @@ func (vh *ValueHasher) finish() {
 		// Total field count.
 		0, 0, 0, 0,
 		0, 0, 0, 0,
-		// Use a max uint64 in the place of the "field length" of a next field as an otherwise impossible finalizer.
+		// Use 0xFF bytes in the place of the type of a next field as an
+		// otherwise impossible finalizer: no field type is 0xFF.
 		0xFF, 0xFF, 0xFF, 0xFF,
 		0xFF, 0xFF, 0xFF, 0xFF,
 	}
