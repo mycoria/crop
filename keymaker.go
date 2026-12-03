@@ -93,12 +93,9 @@ func (b3km *Blake3Keymaker) Type() KeyMakerType {
 }
 
 func (b3km *Blake3Keymaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	// Check the length before allocating, as make panics on negative lengths.
-	if keyLength < keyMakerMinKeySize {
-		return nil, ErrRequestedKeyLengthTooSmall
-	}
-
-	dst := make([]byte, keyLength)
+	// Clamp negative lengths, on which make panics. DeriveKeyInto checks for
+	// Burn first, then rejects lengths that are too short.
+	dst := make([]byte, max(keyLength, 0))
 	if err := b3km.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
 		return nil, err
 	}
@@ -109,11 +106,13 @@ func (b3km *Blake3Keymaker) DeriveKeyInto(keyContext, keyParty string, dst []byt
 	b3km.lock.RLock()
 	defer b3km.lock.RUnlock()
 
+	// Check for Burn first, so that a burned key maker always fails with
+	// ErrBurned, like the other burnable types.
 	switch {
-	case len(dst) < keyMakerMinKeySize:
-		return ErrRequestedKeyLengthTooSmall
 	case b3km.material == nil:
 		return ErrBurned
+	case len(dst) < keyMakerMinKeySize:
+		return ErrRequestedKeyLengthTooSmall
 	}
 
 	// Hash the key context, party and length as separate fields, so that

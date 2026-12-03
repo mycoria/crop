@@ -311,9 +311,17 @@ func TestBlake3Keymaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
 		t.Fatalf("caller-provided material not zeroized after Burn")
 	}
 
-	// Deriving keys from burned material fails.
-	if key, err := km.DeriveKey("ctx", "party", 32); !errors.Is(err, ErrBurned) || key != nil {
-		t.Fatalf("DeriveKey after Burn = %x, %v; want nil, ErrBurned", key, err)
+	// Deriving keys from burned material fails with ErrBurned, also for
+	// lengths that are too short.
+	for _, n := range []int{-1, 0, keyMakerMinKeySize - 1, 32} {
+		if key, err := km.DeriveKey("ctx", "party", n); !errors.Is(err, ErrBurned) || key != nil {
+			t.Fatalf("DeriveKey(len=%d) after Burn = %x, %v; want nil, ErrBurned", n, key, err)
+		}
+	}
+	for _, n := range []int{0, keyMakerMinKeySize - 1, 32} {
+		if err := km.DeriveKeyInto("ctx", "party", make([]byte, n)); !errors.Is(err, ErrBurned) {
+			t.Fatalf("DeriveKeyInto(len=%d) after Burn = %v; want ErrBurned", n, err)
+		}
 	}
 }
 
