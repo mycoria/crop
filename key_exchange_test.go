@@ -186,6 +186,23 @@ func TestX25519_TypeAndBurn_NoPanic(t *testing.T) {
 	}
 }
 
+// TestX25519_BurnAfterMakeKeys checks that MakeKeys fails with ErrBurned, not
+// ErrCannotReuse, once a used key exchange is burned.
+func TestX25519_BurnAfterMakeKeys(t *testing.T) {
+	t.Parallel()
+
+	ke, _ := newX25519(t)
+	_, peerMsg := newX25519(t)
+	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil {
+		t.Fatalf("MakeKeys error: %v", err)
+	}
+
+	ke.Burn()
+	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); !errors.Is(err, ErrBurned) {
+		t.Fatalf("MakeKeys after Burn: expected ErrBurned, got %v", err)
+	}
+}
+
 // TestX25519_DropsPrivateKeyAfterMakeKeys checks that a successful MakeKeys
 // drops the private key for forward secrecy, while ExchangeMsg keeps working.
 func TestX25519_DropsPrivateKeyAfterMakeKeys(t *testing.T) {

@@ -98,11 +98,13 @@ func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType
 	xke.lock.Lock()
 	defer xke.lock.Unlock()
 
+	// Check for Burn first: a successful MakeKeys also drops the private key,
+	// so only the cleared public key tells that the key exchange was burned.
 	switch {
+	case xke.pubKey == nil:
+		return nil, ErrBurned
 	case xke.used:
 		return nil, ErrCannotReuse
-	case xke.privKey == nil:
-		return nil, ErrBurned
 	}
 
 	remotePubKey, err := ecdh.X25519().NewPublicKey(exchMsg)
