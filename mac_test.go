@@ -15,8 +15,12 @@ import (
 )
 
 func TestAuthCode_SignVerify_Simple(t *testing.T) {
+	t.Parallel()
+
 	for _, act := range allAuthCodeTypes {
 		t.Run(string(act), func(t *testing.T) {
+			t.Parallel()
+
 			// Generate random 32-byte key.
 			aKey := make([]byte, 32)
 			bKey := make([]byte, 32)
@@ -134,6 +138,8 @@ func TestAuthCode_ErrorCases(t *testing.T) {
 
 	for _, act := range allAuthCodeTypes {
 		t.Run(string(act), func(t *testing.T) {
+			t.Parallel()
+
 			// invalid auth code type
 			if _, err := NewAuthCodeHandler(MsgAuthCodeType("INVALID"), []byte{1}, []byte{1}, NewStrictSequenceChecker()); err == nil {
 				t.Fatalf("expected error creating handler with invalid auth code type")
