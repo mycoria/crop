@@ -29,15 +29,27 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # Use the version pinned in tools/go.mod, the one `just lint` runs, so that
+      # CI and local linting agree and a new release cannot break CI. The lookup
+      # is a separate assignment, so that a failed lookup fails the step: an
+      # empty version would make the action lint with the latest release.
+      - name: Get golangci-lint version from tools/go.mod
+        run: |
+          version=$(go -C tools list -m -f '{{.Version}}' github.com/golangci/golangci-lint/v2)
+          echo "GOLANGCI_LINT_VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v7
         with:
-          version: latest
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          # Build the linter with `go install`, which checks it against Go's
+          # checksum database; the default binary mode downloads a release
+          # archive without checking it.
+          install-mode: goinstall
           # Optional: show only new issues if it's a pull request.
           only-new-issues: true
           # Optional: golangci-lint command line arguments.
           args: --timeout=5m
-          # Skip the default install-mode since Go is already set up
           skip-cache: false
           skip-save-cache: false
 
