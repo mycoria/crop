@@ -255,9 +255,10 @@ func TestEd25519KeyPair_SignRejectsInconsistentKey(t *testing.T) {
 	}
 }
 
-// TestEd25519KeyPair_Burn checks that Burn clears the private key only, and that
-// public keys and exports taken before stay intact: an all-zero public key would
-// accept forged signatures.
+// TestEd25519KeyPair_Burn checks that Burn clears the private key's secret seed
+// only, that the burned key pair fails with ErrBurned, and that public keys and
+// exports taken before stay intact: an all-zero public key would accept forged
+// signatures.
 func TestEd25519KeyPair_Burn(t *testing.T) {
 	t.Parallel()
 
@@ -281,17 +282,26 @@ func TestEd25519KeyPair_Burn(t *testing.T) {
 
 	kp.Burn()
 
-	if !allZero(privKey) {
-		t.Fatalf("private key not cleared by Burn")
+	if !allZero(privKey[:ed25519.SeedSize]) {
+		t.Fatalf("private key seed not cleared by Burn")
+	}
+	if !bytes.Equal(privKey[ed25519.SeedSize:], pubKey) {
+		t.Fatalf("public key half of the private key changed by Burn")
 	}
 	if kp.HasPrivate() {
 		t.Fatalf("burned key pair still has a private key")
 	}
-	if _, err := kp.Sign(signTestData); !errors.Is(err, ErrNoPrivateKey) {
-		t.Fatalf("Sign after Burn: expected ErrNoPrivateKey, got %v", err)
+	if _, err := kp.Sign(signTestData); !errors.Is(err, ErrBurned) {
+		t.Fatalf("Sign after Burn: expected ErrBurned, got %v", err)
 	}
-	if err := kp.Verify(signTestData, sig); !errors.Is(err, ErrNoPublicKey) {
-		t.Fatalf("Verify after Burn: expected ErrNoPublicKey, got %v", err)
+	if err := kp.Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
+		t.Fatalf("Verify after Burn: expected ErrBurned, got %v", err)
+	}
+	if _, err := kp.Export(); !errors.Is(err, ErrBurned) {
+		t.Fatalf("Export after Burn: expected ErrBurned, got %v", err)
+	}
+	if err := kp.ToPublic().Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
+		t.Fatalf("Verify on the public copy of a burned key pair: expected ErrBurned, got %v", err)
 	}
 	if !bytes.Equal(sharedPubKey, pubKey) {
 		t.Fatalf("public key returned by PublicKey changed by Burn")
@@ -307,6 +317,45 @@ func TestEd25519KeyPair_Burn(t *testing.T) {
 	}
 	if _, err := LoadKeyPair(exported); err != nil {
 		t.Fatalf("exported key does not load after Burn: %v", err)
+	}
+}
+
+// TestEd25519KeyPair_BurnKeepsAliasedPublicKey checks that Burn leaves a public
+// key that shares memory with the private key intact, so that it still verifies
+// and never becomes the all-zero key, which accepts forged signatures.
+func TestEd25519KeyPair_BurnKeepsAliasedPublicKey(t *testing.T) {
+	t.Parallel()
+
+	_, privKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKey := ed25519.PublicKey(privKey[ed25519.SeedSize:])
+	kp := MakeEd25519KeyPair(privKey, pubKey)
+	sig, err := kp.Sign(signTestData)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kp.Burn()
+
+	if !allZero(privKey[:ed25519.SeedSize]) {
+		t.Fatalf("private key seed not cleared by Burn")
+	}
+	if !ed25519.Verify(pubKey, signTestData, sig) {
+		t.Fatalf("aliased public key changed by Burn")
+	}
+}
+
+// TestEd25519KeyPair_BurnClearsOddSizedPrivateKey checks that Burn clears all
+// of a private key that is not 64 bytes, as it has no public key part to keep.
+func TestEd25519KeyPair_BurnClearsOddSizedPrivateKey(t *testing.T) {
+	t.Parallel()
+
+	privKey := bytes.Repeat([]byte{0xAB}, 40)
+	MakeEd25519KeyPair(privKey, nil).Burn()
+	if !allZero(privKey) {
+		t.Fatalf("private key of %d bytes not fully cleared by Burn", len(privKey))
 	}
 }
 
@@ -546,7 +595,7 @@ func TestEd25519KeyPair_BurnDuringUse(t *testing.T) {
 				for range 20 {
 					sig, err := kp.Sign(signTestData)
 					switch {
-					case errors.Is(err, ErrNoPrivateKey):
+					case errors.Is(err, ErrBurned):
 						return
 					case err != nil:
 						t.Errorf("Sign: %v", err)

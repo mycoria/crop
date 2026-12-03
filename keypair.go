@@ -57,8 +57,9 @@ type KeyPair interface {
 
 	// Export serializes the key pair to a StoredKey.
 	Export() (*StoredKey, error)
-	// Burn makes the key pair unusable and clears the private key where it
-	// can. Go cannot guarantee wiping every copy from memory.
+	// Burn makes the key pair unusable: Sign, Verify and Export fail with
+	// ErrBurned afterwards. It clears the secret part of the private key where
+	// it can; Go cannot guarantee wiping every copy from memory.
 	Burn()
 }
 
@@ -230,6 +231,8 @@ type Ed25519KeyPair struct {
 	// from MakeEd25519KeyPair aliases the caller's slice and could change
 	// after a check, so it is validated on every use instead.
 	pubKeyValid bool
+	// burned makes Sign, Verify and Export fail with ErrBurned after Burn.
+	burned bool
 }
 
 // MakeEd25519KeyPair creates an Ed25519KeyPair from existing key material,
@@ -272,6 +275,7 @@ func (edkp *Ed25519KeyPair) ToPublic() KeyPair {
 	pub := &Ed25519KeyPair{
 		pubKey:      bytes.Clone(edkp.pubKey),
 		pubKeyValid: edkp.pubKeyValid,
+		burned:      edkp.burned,
 	}
 	// The clone is owned, so an unvalidated key that proves valid can be
 	// validated once here instead of on every Verify.
@@ -284,6 +288,10 @@ func (edkp *Ed25519KeyPair) ToPublic() KeyPair {
 func (edkp *Ed25519KeyPair) Sign(data []byte) (signature []byte, err error) {
 	edkp.lock.RLock()
 	defer edkp.lock.RUnlock()
+
+	if edkp.burned {
+		return nil, ErrBurned
+	}
 
 	switch len(edkp.privKey) {
 	case 0:
@@ -308,7 +316,10 @@ func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
 	edkp.lock.RLock()
 	defer edkp.lock.RUnlock()
 
-	if len(edkp.pubKey) == 0 {
+	switch {
+	case edkp.burned:
+		return ErrBurned
+	case len(edkp.pubKey) == 0:
 		return ErrNoPublicKey
 	}
 	// See pubKeyValid: an unvalidated key aliases the caller's slice and may
@@ -331,8 +342,10 @@ func (edkp *Ed25519KeyPair) PublicKeyData() []byte {
 }
 
 // PrivateKeyData returns the raw private key bytes. The returned slice is the
-// key pair's own: do not modify it, and Burn clears it, also for holders of
-// this slice. Use Export for a copy that outlives the key pair.
+// key pair's own: do not modify it. Burn clears its secret seed, the first 32
+// bytes, also for holders of this slice, and keeps the public key that makes
+// up the rest; a private key of another size is cleared in full. Use Export
+// for a copy that outlives the key pair.
 func (edkp *Ed25519KeyPair) PrivateKeyData() []byte {
 	edkp.lock.RLock()
 	defer edkp.lock.RUnlock()
@@ -343,6 +356,10 @@ func (edkp *Ed25519KeyPair) PrivateKeyData() []byte {
 func (edkp *Ed25519KeyPair) Export() (*StoredKey, error) {
 	edkp.lock.RLock()
 	defer edkp.lock.RUnlock()
+
+	if edkp.burned {
+		return nil, ErrBurned
+	}
 
 	stored := &StoredKey{
 		Type:      string(edkp.Type()),
@@ -368,10 +385,20 @@ func (edkp *Ed25519KeyPair) Burn() {
 	// runtime/secret (secret.Do) erases memory, but as of Go 1.27 it is still
 	// experimental (only built with GOEXPERIMENT=runtimesecret, no Go 1
 	// compatibility promise) and only erases on Linux (amd64 and arm64).
-	clear(edkp.privKey)
+	//
+	// Clear only the secret seed of the private key. The rest is the public
+	// key, which callers may share (e.g. MakeEd25519KeyPair(priv, priv[32:])),
+	// and an all-zero public key accepts forged signatures. A private key of
+	// another size has no known layout, so clear all of it.
+	if len(edkp.privKey) == ed25519.PrivateKeySize {
+		clear(edkp.privKey[:ed25519.SeedSize])
+	} else {
+		clear(edkp.privKey)
+	}
 	edkp.privKey = nil
-	// Do not clear the public key: it is not secret, and may be shared, e.g. via
-	// PublicKey. An all-zero public key accepts forged signatures.
+	// Do not clear the public key either: it is not secret, and may be shared
+	// with the caller of MakeEd25519KeyPair.
 	edkp.pubKey = nil
 	edkp.pubKeyValid = false
+	edkp.burned = true
 }
