@@ -4,17 +4,10 @@
 default:
     @just --list
 
-# Install development tools
-install-tools:
-    @echo "Installing golangci-lint..."
-    @curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin latest
-    @echo "golangci-lint installed successfully"
-    @golangci-lint --version
-
-# Run golangci-lint
+# Run golangci-lint, in the version pinned in tools/go.mod
 lint:
     @echo "Running golangci-lint..."
-    @golangci-lint run --timeout=5m
+    @go tool -modfile=tools/go.mod golangci-lint run --timeout=5m
 
 # Run tests
 test:
@@ -27,6 +20,10 @@ test-coverage:
     @go test -v -coverprofile=coverage.out ./...
     @go tool cover -html=coverage.out -o coverage.html
     @echo "Coverage report generated: coverage.html"
+
+# Run every fuzz target briefly (override the time per target with FUZZTIME=30s)
+fuzz:
+    @sh scripts/fuzz.sh
 
 # Build the project
 build:

@@ -140,12 +140,12 @@ func TestHash_Verify(t *testing.T) {
 }
 
 func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
-	fields := [][]byte{
-		[]byte("alpha"),
-		nil,
-		[]byte{},
-		[]byte("beta"),
-		[]byte("gamma"),
+	fields := []valueHasherField{
+		bytesField([]byte("alpha")),
+		bytesField(nil),
+		bytesField([]byte{}),
+		bytesField([]byte("beta")),
+		bytesField([]byte("gamma")),
 	}
 
 	algos := []Hash{
@@ -159,7 +159,7 @@ func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
 		t.Run(string(algo), func(t *testing.T) {
 			vh := NewValueHasher(algo.New())
 			for _, f := range fields {
-				vh.Add(f)
+				addValueHasherField(vh, f)
 			}
 			sum := vh.Sum(nil)
 
@@ -168,61 +168,73 @@ func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
 				t.Fatalf("algo.New() is nil")
 			}
 
-			// Expect finisher prefix (16 bytes): [fieldCnt(8)][0xFF * 8]
-			if len(sum) < 16+hasher.Size() {
-				t.Fatalf("sum too short: got %d, need at least %d", len(sum), 16+hasher.Size())
-			}
-			prefix := sum[:16]
-			tail := sum[16:]
-
-			// Build expected finisher
-			var finisher [16]byte
-			binary.BigEndian.PutUint64(finisher[:8], uint64(len(fields)))
-			for i := 8; i < 16; i++ {
-				finisher[i] = 0xFF
-			}
-			if !bytes.Equal(prefix, finisher[:]) {
-				t.Fatalf("finisher prefix mismatch\n got: %x\nwant: %x", prefix, finisher[:])
-			}
-			if len(tail) != hasher.Size() {
-				t.Fatalf("digest tail size mismatch: got %d want %d", len(tail), hasher.Size())
+			// Sum returns only the digest.
+			if len(sum) != hasher.Size() {
+				t.Fatalf("sum size mismatch: got %d want %d", len(sum), hasher.Size())
 			}
 
-			// Reconstruct the exact stream written by ValueHasher.Add and verify the digest.
-			stream := buildValueHasherStream(fields)
-			_, _ = hasher.Write(stream)
+			// Reconstruct the exact stream written by ValueHasher.Add and Sum - every field,
+			// then the finisher - and verify the digest over it.
+			finisher := valueHasherFinisher(uint64(len(fields)))
+			_, _ = hasher.Write(buildValueHasherStream(fields))
+			_, _ = hasher.Write(finisher[:])
 			expectedDigest := hasher.Sum(nil)
 
-			if !bytes.Equal(tail, expectedDigest) {
-				t.Fatalf("tail digest mismatch\n got: %x\nwant: %x", tail, expectedDigest)
+			if !bytes.Equal(sum, expectedDigest) {
+				t.Fatalf("digest mismatch\n got: %x\nwant: %x", sum, expectedDigest)
 			}
 
-			// Determinism: re-run and expect the same output.
+			// Determinism, and Sum appending to dst like hash.Hash.Sum: re-run over the same
+			// fields with a prefix and expect the prefix followed by the same digest.
+			prefix := []byte("prefix")
 			vh2 := NewValueHasher(algo.New())
 			for _, f := range fields {
-				vh2.Add(f)
+				addValueHasherField(vh2, f)
 			}
-			sum2 := vh2.Sum(nil)
-			if !bytes.Equal(sum, sum2) {
-				t.Fatalf("non-deterministic result for ValueHasher\n1: %x\n2: %x", sum, sum2)
+			sum2 := vh2.Sum(prefix)
+			if !bytes.HasPrefix(sum2, prefix) || !bytes.Equal(sum2[len(prefix):], sum) {
+				t.Fatalf("Sum did not append the same digest to dst\n got: %x\nwant: %x%x", sum2, prefix, sum)
 			}
 		})
 	}
 }
 
-func TestValueHasher_AddString(t *testing.T) {
+// TestValueHasher_FieldTypesAreSeparate checks that the field type is part of
+// the hash input: the same bytes added as a byte slice, a string and an uint
+// must produce three different sums.
+func TestValueHasher_FieldTypesAreSeparate(t *testing.T) {
+	t.Parallel()
+
 	algo := SHA2_256
+	data := binary.BigEndian.AppendUint64(nil, 42)
 
 	vh1 := NewValueHasher(algo.New())
-	vh1.Add([]byte("hello"))
-	vh1.Add([]byte("world"))
-
+	vh1.Add(data)
 	vh2 := NewValueHasher(algo.New())
-	vh2.AddString("hello")
-	vh2.AddString("world")
+	vh2.AddString(string(data))
+	vh3 := NewValueHasher(algo.New())
+	vh3.AddUint(42)
 
-	if got1, got2 := vh1.Sum(nil), vh2.Sum(nil); !bytes.Equal(got1, got2) {
-		t.Fatalf("AddString mismatch with Add\nAdd:       %x\nAddString: %x", got1, got2)
+	sums := [][]byte{vh1.Sum(nil), vh2.Sum(nil), vh3.Sum(nil)}
+	for i, a := range sums {
+		for _, b := range sums[i+1:] {
+			if bytes.Equal(a, b) {
+				t.Fatalf("expected different sums for different field types, got %x twice", a)
+			}
+		}
+	}
+}
+
+// TestValueHasher_FieldTypesNotReserved pins the finisher reservation: no
+// field type may be 0xFF, as the finisher writes 0xFF in the place of the
+// type of a next field. Add every new field type to this list.
+func TestValueHasher_FieldTypesNotReserved(t *testing.T) {
+	t.Parallel()
+
+	for _, typ := range allValueHasherFieldTypes {
+		if typ == 0xFF {
+			t.Fatalf("field type %#x collides with the finisher sentinel", typ)
+		}
 	}
 }
 
@@ -254,8 +266,56 @@ func TestNewValueHasher_WithInvalidAlgo_PanicsOnUse(t *testing.T) {
 	vh.Add([]byte("data"))
 }
 
+// valueHasherFinisher builds the finisher block ValueHasher.finish writes:
+// the total field count followed by an impossible field length.
+func valueHasherFinisher(fieldCnt uint64) [16]byte {
+	var finisher [16]byte
+	binary.BigEndian.PutUint64(finisher[:8], fieldCnt)
+	for i := 8; i < 16; i++ {
+		finisher[i] = 0xFF
+	}
+	return finisher
+}
+
+// valueHasherField is one typed field for buildValueHasherStream.
+type valueHasherField struct {
+	typ  byte
+	data []byte
+}
+
+// allValueHasherFieldTypes lists every field type, for tests that cover them
+// all. Add every new field type here.
+var allValueHasherFieldTypes = []byte{valueHasherTypeBytes, valueHasherTypeString, valueHasherTypeUint}
+
+// bytesField, stringField and uintField build typed fields for tests.
+func bytesField(data []byte) valueHasherField {
+	return valueHasherField{valueHasherTypeBytes, data}
+}
+
+func stringField(s string) valueHasherField {
+	return valueHasherField{valueHasherTypeString, []byte(s)}
+}
+
+func uintField(n uint64) valueHasherField {
+	return valueHasherField{valueHasherTypeUint, binary.BigEndian.AppendUint64(nil, n)}
+}
+
+// addValueHasherField adds a typed field through the matching Add method.
+func addValueHasherField(vh *ValueHasher, f valueHasherField) {
+	switch f.typ {
+	case valueHasherTypeBytes:
+		vh.Add(f.data)
+	case valueHasherTypeString:
+		vh.AddString(string(f.data))
+	case valueHasherTypeUint:
+		vh.AddUint(binary.BigEndian.Uint64(f.data))
+	default:
+		panic("unknown field type")
+	}
+}
+
 // Helper to build the exact byte stream ValueHasher writes.
-func buildValueHasherStream(fields [][]byte) []byte {
+func buildValueHasherStream(fields []valueHasherField) []byte {
 	var buf bytes.Buffer
 	var id uint64
 	var bebuf [8]byte
@@ -265,11 +325,13 @@ func buildValueHasherStream(fields [][]byte) []byte {
 		binary.BigEndian.PutUint64(bebuf[:], id)
 		_, _ = buf.Write(bebuf[:])
 
-		binary.BigEndian.PutUint64(bebuf[:], uint64(len(f)))
+		_ = buf.WriteByte(f.typ)
+
+		binary.BigEndian.PutUint64(bebuf[:], uint64(len(f.data)))
 		_, _ = buf.Write(bebuf[:])
 
-		if len(f) > 0 {
-			_, _ = buf.Write(f)
+		if len(f.data) > 0 {
+			_, _ = buf.Write(f.data)
 		}
 	}
 	return buf.Bytes()

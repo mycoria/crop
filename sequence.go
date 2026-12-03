@@ -90,10 +90,11 @@ func (lsc *LooseSequenceChecker) CheckInSequence(seqNum uint64) (ok bool) {
 
 	case seqNum > lsc.inHighest:
 		// The received sequence number is higher than the previous highest sequence number.
-		// Update view bitmap and highest sequence number.
+		// Shift the view bitmap by the difference and mark the previous highest sequence
+		// number, which is now at position diff-1, as received.
+		// Shifts of 64 or more clear the bitmap, as the whole previous view is out of range.
 		diff := seqNum - lsc.inHighest
-		// Shift bitmap by diff
-		lsc.inBitMap <<= diff
+		lsc.inBitMap = lsc.inBitMap<<diff | 1<<(diff-1)
 		// Update highest value
 		lsc.inHighest = seqNum
 		return true

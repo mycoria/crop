@@ -261,3 +261,71 @@ func TestHashedContextChallenge_ResponseMatchesIndependentComputation(t *testing
 		t.Fatalf("CheckResponse failed for valid response: %v", err)
 	}
 }
+
+func TestHashedContextChallenge_TypeAndChallengeSize(t *testing.T) {
+	t.Parallel()
+
+	c, err := NewChallenge(ChallengeTypeContextHashBl3, "purpose", "a", "b")
+	if err != nil {
+		t.Fatalf("NewChallenge error: %v", err)
+	}
+	if c.Type() != ChallengeTypeContextHashBl3 {
+		t.Fatalf("Type() = %q, want %q", c.Type(), ChallengeTypeContextHashBl3)
+	}
+	if got := len(c.GetChallenge()); got != 32 {
+		t.Fatalf("challenge size = %d, want 32", got)
+	}
+}
+
+// TestHashedContextChallenge_SingleUse checks that a challenge accepts only
+// one response, so that an eavesdropped response cannot be replayed, and that
+// mutating the slice returned by GetChallenge does not change the challenge.
+func TestHashedContextChallenge_SingleUse(t *testing.T) {
+	t.Parallel()
+
+	reqCh, err := NewChallenge(ChallengeTypeContextHashBl3, "auth", "alice", "bob")
+	if err != nil {
+		t.Fatalf("NewChallenge requester: %v", err)
+	}
+	resCh, err := NewChallenge(ChallengeTypeContextHashBl3, "auth", "bob", "alice")
+	if err != nil {
+		t.Fatalf("NewChallenge responder: %v", err)
+	}
+
+	// Mutating a returned challenge must not change the challenge itself.
+	chal := reqCh.GetChallenge()
+	clear(reqCh.GetChallenge())
+	if got := reqCh.GetChallenge(); !bytes.Equal(got, chal) {
+		t.Fatalf("mutating a returned challenge changed the challenge\nbefore: %x\n after: %x", chal, got)
+	}
+
+	resp, err := resCh.MakeResponse(chal)
+	if err != nil {
+		t.Fatalf("MakeResponse error: %v", err)
+	}
+
+	// A wrong response does not use up the challenge.
+	if err := reqCh.CheckResponse([]byte("wrong")); !errors.Is(err, ErrChallengeFailed) {
+		t.Fatalf("CheckResponse(wrong): expected ErrChallengeFailed, got %v", err)
+	}
+	if err := reqCh.CheckResponse(resp); err != nil {
+		t.Fatalf("CheckResponse failed: %v", err)
+	}
+	// A replay of the valid response is rejected.
+	if err := reqCh.CheckResponse(resp); !errors.Is(err, ErrCannotReuse) {
+		t.Fatalf("replayed response: expected ErrCannotReuse, got %v", err)
+	}
+}
+
+// TestNewChallenge_RejectsEqualContexts checks that the contexts must differ, as
+// the response to a challenge with equal contexts is the one its creator
+// expects, so it can be answered by sending it back to its creator.
+func TestNewChallenge_RejectsEqualContexts(t *testing.T) {
+	t.Parallel()
+
+	for _, ctx := range []string{"", "alice"} {
+		if c, err := NewChallenge(ChallengeTypeContextHashBl3, "secret purpose", ctx, ctx); err == nil || c != nil {
+			t.Fatalf("NewChallenge with equal contexts %q = %v, %v; want nil, error", ctx, c, err)
+		}
+	}
+}

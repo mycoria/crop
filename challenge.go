@@ -1,8 +1,11 @@
 package crop
 
 import (
+	"bytes"
 	"crypto/subtle"
+	"errors"
 	"fmt"
+	"sync"
 )
 
 // ChallengeType identifies a challenge-response authentication algorithm.
@@ -23,13 +26,19 @@ func (ct ChallengeType) IsValid() bool {
 }
 
 // NewChallenge creates a new challenge for authentication.
+// Each side passes its own context as requesterContext and the peer's context
+// as responderContext. The contexts must differ, as a challenge could otherwise
+// be answered by sending it back to its creator.
 func NewChallenge(ct ChallengeType, purpose, requesterContext, responderContext string) (Challenge, error) {
 	return ct.New(purpose, requesterContext, responderContext)
 }
 
 func (ct ChallengeType) New(purpose, requesterContext, responderContext string) (Challenge, error) {
-	if !ct.IsValid() {
+	switch {
+	case !ct.IsValid():
 		return nil, fmt.Errorf("invalid challenge type: %q", ct)
+	case requesterContext == responderContext:
+		return nil, errors.New("requester and responder context must differ")
 	}
 
 	// Get HMAC-based auth code.
@@ -60,12 +69,19 @@ type Challenge interface {
 	// GetChallenge returns the challenge bytes to send.
 	GetChallenge() []byte
 	// CheckResponse verifies a response to the challenge.
+	// A challenge accepts only one response: after a success, every further
+	// response fails with ErrCannotReuse, so that an eavesdropped response
+	// cannot be replayed against the same challenge instance.
 	CheckResponse(data []byte) error
 	// MakeResponse generates a response to a received challenge.
 	MakeResponse(challenge []byte) (response []byte, err error)
 }
 
 // HashedContextChallenge implements Challenge using context-bound hashing.
+// The response is an unkeyed hash, so anyone who knows the challenge, the
+// purpose and the contexts can make it. It only authenticates a peer if the
+// purpose or a context holds a secret shared by the peers, or if the
+// challenge and the response are exchanged over an authenticated channel.
 type HashedContextChallenge struct {
 	challengeType    ChallengeType
 	hash             Hash
@@ -73,6 +89,10 @@ type HashedContextChallenge struct {
 	purpose          string
 	requesterContext string
 	responderContext string
+
+	// answeredLock guards answered, which makes the challenge single-use.
+	answeredLock sync.Mutex
+	answered     bool
 }
 
 func (hcc *HashedContextChallenge) Type() ChallengeType {
@@ -80,14 +100,24 @@ func (hcc *HashedContextChallenge) Type() ChallengeType {
 }
 
 func (hcc *HashedContextChallenge) GetChallenge() []byte {
-	return hcc.challengeData
+	// Return a copy, so that the caller cannot change the challenge that
+	// CheckResponse compares against.
+	return bytes.Clone(hcc.challengeData)
 }
 
 func (hcc *HashedContextChallenge) CheckResponse(data []byte) error {
+	hcc.answeredLock.Lock()
+	defer hcc.answeredLock.Unlock()
+
+	if hcc.answered {
+		return ErrCannotReuse
+	}
+
 	comparison := hcc.makeHash(hcc.challengeData, false)
 	if subtle.ConstantTimeCompare(data, comparison) != 1 {
 		return ErrChallengeFailed
 	}
+	hcc.answered = true
 	return nil
 }
 
