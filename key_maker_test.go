@@ -107,6 +107,24 @@ func TestNewKeyMaker_RejectsShortMaterial(t *testing.T) {
 	}
 }
 
+// TestNewKeyMaker_RejectsZeroMaterial checks that all-zero key material, such
+// as the material a burned key maker leaves behind, cannot key a new one.
+func TestNewKeyMaker_RejectsZeroMaterial(t *testing.T) {
+	t.Parallel()
+
+	material := bytes.Clone(testKeyMaterial)
+	km, err := NewKeyMaker(KeyMakerTypeBlake3, material)
+	if err != nil {
+		t.Fatal(err)
+	}
+	km.Burn()
+
+	km, err = NewKeyMaker(KeyMakerTypeBlake3, material)
+	if !errors.Is(err, ErrZeroKey) || km != nil {
+		t.Fatalf("NewKeyMaker(burned material) = %v, %v; want nil, ErrZeroKey", km, err)
+	}
+}
+
 func TestBlake3Keymaker_DeriveKey_MatchesDeriveKeyInto(t *testing.T) {
 	t.Parallel()
 
@@ -297,15 +315,6 @@ func TestBlake3Keymaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
 	if key, err := km.DeriveKey("ctx", "party", 32); !errors.Is(err, ErrBurned) || key != nil {
 		t.Fatalf("DeriveKey after Burn = %x, %v; want nil, ErrBurned", key, err)
 	}
-}
-
-func allZero(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // TestBlake3Keymaker_BurnDuringDerive checks that burning a key maker while

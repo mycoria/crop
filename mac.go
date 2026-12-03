@@ -46,7 +46,9 @@ func (act MsgAuthCodeType) IsValid() bool {
 // NewAuthCodeHandler creates a new MAC handler with separate keys for signing and verification.
 // HMAC keys must be at least 16 bytes long, and keyed BLAKE3 keys exactly 32 bytes long.
 // The keys must differ, e.g. by deriving them for different key parties, as a
-// handler would otherwise accept its own MACs sent back to it.
+// handler would otherwise accept its own MACs sent back to it. Neither key may
+// be all zeros: that is what a cleared key buffer holds, and anyone could make
+// MACs with it.
 func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	return act.New(signKey, verifyKey, seqChecker)
 }
@@ -100,6 +102,9 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 		if len(signKey) < macMinKeySize || len(verifyKey) < macMinKeySize {
 			return nil, fmt.Errorf("%w: HMAC keys must be at least %d bytes", ErrInvalidKeySize, macMinKeySize)
 		}
+		if allZero(signKey) || allZero(verifyKey) {
+			return nil, ErrZeroKey
+		}
 		if hmacKeysEquivalent(signKey, verifyKey) {
 			return nil, errKeysMustDiffer
 		}
@@ -113,6 +118,9 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 	case MsgAuthCodeTypeBlake3:
 		if len(signKey) != blake3KeySize || len(verifyKey) != blake3KeySize {
 			return nil, fmt.Errorf("%w: keyed BLAKE3 keys must be %d bytes", ErrInvalidKeySize, blake3KeySize)
+		}
+		if allZero(signKey) || allZero(verifyKey) {
+			return nil, ErrZeroKey
 		}
 		if subtle.ConstantTimeCompare(signKey, verifyKey) == 1 {
 			return nil, errKeysMustDiffer

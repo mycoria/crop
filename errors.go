@@ -14,4 +14,5 @@ var (
 	ErrNoPrivateKey               = errors.New("no private key available")
 	ErrNoPublicKey                = errors.New("no public key available")
 	ErrRequestedKeyLengthTooSmall = errors.New("requested key length too small")
+	ErrZeroKey                    = errors.New("key is all zeros")
 )

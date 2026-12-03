@@ -34,6 +34,8 @@ func (kmt KeyMakerType) IsValid() bool {
 
 // NewKeyMaker creates a new key derivation instance from key material.
 // The key maker uses the key material without copying it, and Burn clears it.
+// The key material must be at least 16 bytes long and not all zeros, which is
+// what a cleared buffer holds, e.g. one a burned key maker used.
 func NewKeyMaker(kmt KeyMakerType, key []byte) (KeyMaker, error) {
 	return kmt.New(key)
 }
@@ -47,6 +49,9 @@ func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 	case KeyMakerTypeBlake3:
 		if len(keyMaterial) < keyMakerMinKeySize {
 			return nil, fmt.Errorf("%w: key material must be at least %d bytes", ErrInvalidKeySize, keyMakerMinKeySize)
+		}
+		if allZero(keyMaterial) {
+			return nil, ErrZeroKey
 		}
 		return &Blake3Keymaker{
 			material: keyMaterial,

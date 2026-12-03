@@ -17,3 +17,14 @@ func NewSecret(length int) []byte {
 	rand.Read(secret)
 	return secret
 }
+
+// allZero returns whether b holds only zero bytes, which is what a cleared
+// key buffer holds. It reads every byte, so its timing reveals only the
+// length of b, not where a non-zero byte is. An empty b is all zeros.
+func allZero(b []byte) bool {
+	var acc byte
+	for _, v := range b {
+		acc |= v
+	}
+	return acc == 0
+}
