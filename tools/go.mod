@@ -2,9 +2,10 @@
 // They live in their own module, so that crop's users do not inherit their
 // dependencies. Check the new lint findings before upgrading, then run in this
 // directory: go get -tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version>
+// && go mod tidy (tidy drops the old version from go.sum, which `just modules` requires).
 module github.com/mycoria/crop/tools
 
-go 1.26.0
+go 1.27
 
 tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 

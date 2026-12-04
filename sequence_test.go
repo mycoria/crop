@@ -4,7 +4,7 @@ package crop
 
 import (
 	"runtime"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -44,58 +44,61 @@ func TestStrictSequenceChecker_CheckInSequence_Basic(t *testing.T) {
 	}
 }
 
-func TestStrictSequenceChecker_NextOutSequence_SequentialAndConcurrent(t *testing.T) {
+// TestSequenceChecker_NextOutSequence checks that every sequence checker
+// numbers outgoing messages 1, 2, 3, … without gaps or repeats, also when
+// called concurrently: a repeated number would get a message rejected as a
+// replay.
+func TestSequenceChecker_NextOutSequence(t *testing.T) {
 	t.Parallel()
 
-	ssc := NewStrictSequenceChecker()
+	for name, newChecker := range map[string]func() SequenceChecker{
+		"strict": func() SequenceChecker { return NewStrictSequenceChecker() },
+		"loose":  func() SequenceChecker { return NewLooseSequenceChecker() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	// Sequential
-	if got := ssc.NextOutSequence(); got != 1 {
-		t.Fatalf("sequential NextOutSequence got=%d want=1", got)
-	}
-	if got := ssc.NextOutSequence(); got != 2 {
-		t.Fatalf("sequential NextOutSequence got=%d want=2", got)
-	}
-
-	// Concurrent uniqueness and coverage 1..N
-	const N = 2000
-	ssc2 := NewStrictSequenceChecker()
-
-	out := make([]uint64, 0, N)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-
-	workers := runtime.GOMAXPROCS(0)
-	per := N / workers
-	for w := range workers {
-		wg.Add(1)
-		count := per
-		// last worker picks up remainder
-		if w == workers-1 {
-			count += N % workers
-		}
-		go func(n int) {
-			defer wg.Done()
-			for i := 0; i < n; i++ {
-				val := ssc2.NextOutSequence()
-				mu.Lock()
-				out = append(out, val)
-				mu.Unlock()
+			// Sequential.
+			sc := newChecker()
+			for want := uint64(1); want <= 2; want++ {
+				if got := sc.NextOutSequence(); got != want {
+					t.Fatalf("sequential NextOutSequence got=%d want=%d", got, want)
+				}
 			}
-		}(count)
-	}
-	wg.Wait()
 
-	if len(out) != N {
-		t.Fatalf("collected %d sequence numbers, want %d", len(out), N)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+			// Concurrent: n calls spread over the workers return exactly 1..n.
+			const n = 2000
+			sc = newChecker()
+			out := make([]uint64, 0, n)
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			workers := runtime.GOMAXPROCS(0)
+			for w := range workers {
+				count := n / workers
+				if w == workers-1 {
+					count += n % workers // The last worker takes the remainder.
+				}
+				wg.Go(func() {
+					for range count {
+						seq := sc.NextOutSequence()
+						mu.Lock()
+						out = append(out, seq)
+						mu.Unlock()
+					}
+				})
+			}
+			wg.Wait()
 
-	for i, v := range out {
-		want := uint64(i + 1)
-		if v != want {
-			t.Fatalf("out[%d]=%d want=%d", i, v, want)
-		}
+			if len(out) != n {
+				t.Fatalf("collected %d sequence numbers, want %d", len(out), n)
+			}
+			slices.Sort(out)
+			for i, seq := range out {
+				if want := uint64(i + 1); seq != want {
+					t.Fatalf("out[%d]=%d want=%d", i, seq, want)
+				}
+			}
+		})
 	}
 }
 
@@ -234,56 +237,33 @@ func TestLooseSequenceChecker_OutOfOrderSeriesWithinWindow(t *testing.T) {
 	}
 }
 
-func TestLooseSequenceChecker_NextOutSequence_SequentialAndConcurrent(t *testing.T) {
-	t.Parallel()
+// FuzzLooseSequenceChecker checks LooseSequenceChecker against a reference
+// model that keeps every accepted sequence number: a number is accepted if it
+// is higher than all before it, or if it is at most 64 below the highest and
+// was not accepted before. Each input byte picks the next sequence number
+// as an offset from -128 to 127 from the highest, so that the fuzzer
+// explores both sides of the window edge and jumps past the whole window.
+func FuzzLooseSequenceChecker(f *testing.F) {
+	f.Add([]byte{0x81, 0x82, 0x83})       // +1, +2, +3.
+	f.Add([]byte{0xFF, 0xFF, 0x40, 0x3F}) // +127, +127, then -64 and -65.
+	f.Add([]byte{0xFF, 0x00, 0x7F, 0x80}) // +127, then -128, -1, 0.
 
-	lsc := NewLooseSequenceChecker()
+	f.Fuzz(func(t *testing.T, offsets []byte) {
+		lsc := NewLooseSequenceChecker()
+		// The checker starts at 0 as its highest number, so 0 is never accepted.
+		accepted := map[uint64]bool{0: true}
+		var highest uint64
 
-	// Sequential
-	if got := lsc.NextOutSequence(); got != 1 {
-		t.Fatalf("sequential NextOutSequence got=%d want=1", got)
-	}
-	if got := lsc.NextOutSequence(); got != 2 {
-		t.Fatalf("sequential NextOutSequence got=%d want=2", got)
-	}
-
-	// Concurrent uniqueness and coverage 1..N
-	const N = 1500
-	lsc2 := NewLooseSequenceChecker()
-
-	out := make([]uint64, 0, N)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-
-	workers := runtime.GOMAXPROCS(0)
-	per := N / workers
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		count := per
-		if w == workers-1 {
-			count += N % workers
-		}
-		go func(n int) {
-			defer wg.Done()
-			for i := 0; i < n; i++ {
-				v := lsc2.NextOutSequence()
-				mu.Lock()
-				out = append(out, v)
-				mu.Unlock()
+		for i, offset := range offsets {
+			seq := uint64(max(int64(highest)+int64(offset)-128, 0))
+			want := seq > highest || (highest-seq <= 64 && !accepted[seq])
+			if got := lsc.CheckInSequence(seq); got != want {
+				t.Fatalf("step %d: CheckInSequence(%d) = %v, want %v (highest %d)", i, seq, got, want, highest)
 			}
-		}(count)
-	}
-	wg.Wait()
-
-	if len(out) != N {
-		t.Fatalf("collected %d sequence numbers, want %d", len(out), N)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-
-	for i, v := range out {
-		want := uint64(i + 1)
-		if v != want {
-			t.Fatalf("out[%d]=%d want=%d", i, v, want)
+			if want {
+				accepted[seq] = true
+				highest = max(highest, seq)
+			}
 		}
-	}
+	})
 }

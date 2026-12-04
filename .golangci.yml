@@ -1,6 +1,6 @@
 version: "2"
 run:
-  go: "1.26"
+  go: "1.27"
   issues-exit-code: 1
   tests: true
 linters:
@@ -87,6 +87,19 @@ linters:
       - path: _test\.go
         linters:
           - goconst
+      # A table of attack cases reads best in one test function, however many
+      # branches it has.
+      - path: _test\.go
+        linters:
+          - gocognit
+      # Tests may shuffle and size their test data with math/rand; everything
+      # else, the examples that users copy included, must use crypto/rand, which
+      # gosec keeps checking. So the rule names each test file that uses
+      # math/rand; add a file here only if it is not an example.
+      - path: (^|/)mac_test\.go$
+        linters:
+          - gosec
+        text: G404
     paths:
       - third_party$
       - builtin$

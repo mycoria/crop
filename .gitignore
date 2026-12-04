@@ -1,0 +1,8 @@
+# Coverage output of `just cover` and `just test-coverage`.
+/coverage.out
+/coverage.html
+
+# Personal and runtime files of Claude Code.
+/.claude/settings.local.json
+/.claude/scheduled_tasks.lock
+/.claude/worktrees/

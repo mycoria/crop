@@ -1,12 +1,17 @@
 # Justfile for CROP - Cryptographic Routines, Operations & Primitives
 
+# Check this module on its own, as CI does: a go.work in a parent directory
+# would otherwise build it against other modules, or fail if it leaves it out.
+export GOWORK := "off"
+
 # Default recipe: list all available commands
 default:
     @just --list
 
-# Run golangci-lint, in the version pinned in tools/go.mod
+# Check the golangci-lint config, as CI does, then lint with the version pinned in tools/go.mod
 lint:
     @echo "Running golangci-lint..."
+    @go tool -modfile=tools/go.mod golangci-lint config verify
     @go tool -modfile=tools/go.mod golangci-lint run --timeout=5m
 
 # Run tests
@@ -14,10 +19,13 @@ test:
     @echo "Running tests..."
     @go test -v ./...
 
-# Run tests with coverage
+# Run tests with the race detector and fail below the coverage floor
+cover:
+    @sh scripts/coverage.sh
+
+# Run tests with coverage and write an HTML report, also below the coverage floor
 test-coverage:
-    @echo "Running tests with coverage..."
-    @go test -v -coverprofile=coverage.out ./...
+    @COVERAGE_MIN=0 sh scripts/coverage.sh
     @go tool cover -html=coverage.out -o coverage.html
     @echo "Coverage report generated: coverage.html"
 
@@ -25,15 +33,23 @@ test-coverage:
 fuzz:
     @sh scripts/fuzz.sh
 
+# Report known vulnerabilities the code can reach, with govulncheck pinned in tools/govulncheck/go.mod
+vuln:
+    @go tool -modfile=tools/govulncheck/go.mod govulncheck ./...
+
+# Check that every module is tidy and the module cache matches go.sum
+modules:
+    @sh scripts/check-modules.sh
+
 # Build the project
 build:
     @echo "Building..."
     @go build ./...
 
-# Format code
+# Format the code with the formatters that lint checks, as .golangci.yml configures them
 fmt:
     @echo "Formatting code..."
-    @go fmt ./...
+    @go tool -modfile=tools/go.mod golangci-lint fmt
 
 # Tidy dependencies
 tidy:
@@ -45,6 +61,6 @@ clean:
     @echo "Cleaning..."
     @rm -f coverage.out coverage.html
 
-# Run all checks (format, lint, test)
-check: fmt lint test
+# Run everything CI runs, without changing files: lint (with the format check), tests, fuzzing, vulnerability scan and module checks
+check: lint cover fuzz vuln modules
     @echo "All checks passed!"

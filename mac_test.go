@@ -60,6 +60,8 @@ func TestAuthCode_SignVerify_Simple(t *testing.T) {
 }
 
 func TestAuthCode_SignVerify_Randomized_BothDirections(t *testing.T) {
+	t.Parallel()
+
 	acts := []MsgAuthCodeType{
 		MsgAuthCodeTypeHMACBlake3,
 		MsgAuthCodeTypeBlake3,
@@ -75,6 +77,8 @@ func TestAuthCode_SignVerify_Randomized_BothDirections(t *testing.T) {
 
 	for _, act := range acts {
 		t.Run(string(act), func(t *testing.T) {
+			t.Parallel()
+
 			// Generate random 32-byte key.
 			aKey := make([]byte, 32)
 			bKey := make([]byte, 32)
@@ -97,14 +101,14 @@ func TestAuthCode_SignVerify_Randomized_BothDirections(t *testing.T) {
 			BtoA := make([]*entry, 0, messages) // Max supported view of loose seq checker.
 
 			// Sign for A->B.
-			for i := 0; i < messages; i++ {
+			for i := range messages {
 				data := []byte("A-msg-" + strconv.Itoa(i))
 				mac := mustSign(t, handlerA, "a-msg", data)
 				AtoB = append(AtoB, &entry{id: string(data), data: data, mac: mac})
 			}
 
 			// Sign for B->A.
-			for i := 0; i < messages; i++ {
+			for i := range messages {
 				data := []byte("B-msg-" + strconv.Itoa(i))
 				mac := mustSign(t, handlerB, "b-msg", data)
 				BtoA = append(BtoA, &entry{id: string(data), data: data, mac: mac})
@@ -282,6 +286,8 @@ func TestAuthCode_BindsKeyContextAndData(t *testing.T) {
 			}
 			for _, tc := range testCases {
 				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+
 					signer, err := NewAuthCodeHandler(act, tc.signKey, verifyKey, NewLooseSequenceChecker())
 					if err != nil {
 						t.Fatalf("create signer: %v", err)
@@ -564,6 +570,53 @@ func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 		}
 		if err := manual.Verify("msg", []byte("data"), mac); err != nil {
 			t.Fatalf("%s: manual handler rejects derived handler's mac: %v", act, err)
+		}
+	}
+}
+
+// partyFailingKeyMaker is a KeyMaker that fails with ErrBurned to derive the
+// key of failParty, and derives every other key with the embedded KeyMaker.
+type partyFailingKeyMaker struct {
+	KeyMaker
+
+	failParty string
+}
+
+func (km partyFailingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
+	if keyParty == km.failParty {
+		return nil, ErrBurned
+	}
+	return km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
+}
+
+// TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors checks that a failed
+// derivation of either key fails creating the handler with the key maker's
+// error, so that no handler is built with a missing key.
+func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		// A burned key maker fails at the first key, the sign key.
+		burned, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+		if err != nil {
+			t.Fatalf("%s: NewKeyMaker: %v", act, err)
+		}
+		burned.Burn()
+		if handler, err := NewAuthCodeHandlerFromKeyMaker(act, burned, "ctx", "alice", "bob", NewLooseSequenceChecker()); !errors.Is(err, ErrBurned) || handler != nil {
+			t.Fatalf("%s: burned key maker: expected ErrBurned and no handler, got %v, %v", act, handler, err)
+		}
+
+		// A key maker that fails at one key only: the sign key, then the
+		// verify key.
+		for _, failParty := range typedParties[act] {
+			km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+			if err != nil {
+				t.Fatalf("%s: NewKeyMaker: %v", act, err)
+			}
+			failing := partyFailingKeyMaker{KeyMaker: km, failParty: failParty}
+			if handler, err := NewAuthCodeHandlerFromKeyMaker(act, failing, "ctx", "alice", "bob", NewLooseSequenceChecker()); !errors.Is(err, ErrBurned) || handler != nil {
+				t.Fatalf("%s: failed key for %q: expected ErrBurned and no handler, got %v, %v", act, failParty, handler, err)
+			}
 		}
 	}
 }

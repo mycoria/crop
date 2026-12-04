@@ -1,14 +1,19 @@
 package crop
 
 // Known-answer vectors pinning the wire formats of the value hasher, the key
-// derivation, the MAC and the challenge response. They double as
-// cross-implementation vectors: other implementations must produce exactly
-// these bytes. A mismatch means the format changed — never change a vector
-// without retracting every released version that produced the old bytes.
+// derivation, the key material of the key exchange, the MAC and the keys
+// derived for it, the challenge response and the stored key encodings.
+// They double as cross-implementation vectors: other implementations must
+// produce exactly these bytes. A mismatch means the format changed: fix the
+// code, never the vector. Changing an existing vector, and retracting the
+// released versions that produced the old bytes, needs the maintainer's
+// approval (AGENTS.md, Compatibility and wire formats).
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"encoding/hex"
+	"reflect"
 	"testing"
 )
 
@@ -122,6 +127,85 @@ func TestVectors_KeyMaker(t *testing.T) {
 	}
 }
 
+// TestVectors_X25519KeyExchange pins the key material that MakeKeys builds
+// from an X25519 exchange: the shared secret, then the two public keys in
+// sorted order. A change in it makes peers of different versions derive
+// different keys.
+func TestVectors_X25519KeyExchange(t *testing.T) {
+	t.Parallel()
+
+	// The private keys of Alice and Bob from RFC 7748, Section 6.1.
+	newExchange := func(privKeyHex string) *X25519KeyExchange {
+		privKey, err := ecdh.X25519().NewPrivateKey(mustHex(t, privKeyHex))
+		if err != nil {
+			t.Fatalf("NewPrivateKey: %v", err)
+		}
+		return &X25519KeyExchange{privKey: privKey, pubKey: privKey.PublicKey().Bytes()}
+	}
+	alice := newExchange("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+	bob := newExchange("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+	const want = "4c0a7348b429fddbc85a8da0e6ed77f15ba992d0c69dc896e266fa03d7cd8477"
+
+	for _, side := range []struct {
+		name        string
+		local, peer *X25519KeyExchange
+	}{
+		{"alice", alice, bob},
+		{"bob", bob, alice},
+	} {
+		km, err := side.local.MakeKeys(side.peer.pubKey, KeyMakerTypeBlake3)
+		if err != nil {
+			t.Fatalf("%s: MakeKeys: %v", side.name, err)
+		}
+		key, err := km.DeriveKey("vector", "party", 32)
+		if err != nil {
+			t.Fatalf("%s: DeriveKey: %v", side.name, err)
+		}
+		if !bytes.Equal(key, mustHex(t, want)) {
+			t.Fatalf("%s: vector mismatch\n got: %x\nwant: %s", side.name, key, want)
+		}
+	}
+}
+
+// TestVectors_MsgAuthCodeFromKeyMaker pins the keys that
+// NewAuthCodeHandlerFromKeyMaker derives: the parties are the MAC type name, a
+// space and the party name, and the local party's key signs. A change in them
+// makes the MACs of peers of different versions fail.
+func TestVectors_MsgAuthCodeFromKeyMaker(t *testing.T) {
+	t.Parallel()
+
+	nonce := mustHex(t, "0102030405060708090a0b0c0d0e0f10")
+	data := []byte("crop mac vector")
+
+	for _, v := range []struct {
+		act  MsgAuthCodeType
+		want string
+	}{
+		{
+			act:  MsgAuthCodeTypeHMACBlake3,
+			want: "070102030405060708090a0b0c0d0e0f1073f39b04bffb16cbd68e97c5d0c0cfcab1a2fd745bd334b6f821bc7713cd9d37",
+		},
+		{
+			act:  MsgAuthCodeTypeBlake3,
+			want: "070102030405060708090a0b0c0d0e0f10d1bb830cde324ac8c88f6fa806160a9bb2e14edea216f96f3b80cc39aa65a20a",
+		},
+	} {
+		km, err := NewKeyMaker(KeyMakerTypeBlake3, []byte("crop key maker vector material!!"))
+		if err != nil {
+			t.Fatalf("%s: NewKeyMaker: %v", v.act, err)
+		}
+		// Alice's handler verifies with the key derived for Bob.
+		handler, err := NewAuthCodeHandlerFromKeyMaker(v.act, km, "vector", "alice", "bob", NewLooseSequenceChecker())
+		if err != nil {
+			t.Fatalf("%s: NewAuthCodeHandlerFromKeyMaker: %v", v.act, err)
+		}
+		mac := buildMAC(handler.(*HashBasedMAC), "vector", 7, nonce, data)
+		if !bytes.Equal(mac, mustHex(t, v.want)) {
+			t.Fatalf("%s: vector mismatch\n got: %x\nwant: %s", v.act, mac, v.want)
+		}
+	}
+}
+
 func TestVectors_MsgAuthCode(t *testing.T) {
 	t.Parallel()
 
@@ -179,5 +263,80 @@ func TestVectors_ChallengeResponse(t *testing.T) {
 	want := "9a115f191aed6292b4bb532d19ca05f6dfeb256859a72921170e2d2a596b51c0"
 	if !bytes.Equal(response, mustHex(t, want)) {
 		t.Fatalf("vector mismatch\n got: %x\nwant: %s", response, want)
+	}
+}
+
+// TestVectors_StoredKey pins the text, CBOR and JSON encodings of stored keys,
+// which keys saved by released versions are in, and checks that each loads
+// back to the same key. The key bytes are counting sequences, not valid keys:
+// the encodings do not look into the key.
+func TestVectors_StoredKey(t *testing.T) {
+	t.Parallel()
+
+	counting := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(i)
+		}
+		return b
+	}
+
+	for _, v := range []struct {
+		name             string
+		key              *StoredKey
+		text, cbor, json string
+	}{
+		{
+			name: "public",
+			key:  &StoredKey{Type: "Ed25519", Key: counting(32)},
+			text: "Ed25519:public:1thX6LZfHDZZKUs92febYZhYRcXddmzfzF2NvTkPNE",
+			cbor: "a261746745643235353139616b5820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+			json: `{"t":"Ed25519","k":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}`,
+		},
+		{
+			name: "private",
+			key:  &StoredKey{Type: "Ed25519", IsPrivate: true, Key: counting(64)},
+			text: "Ed25519:private:1GMkH3brNXiNNs1tiFZHu4yZSRrzJwxi5wB9bHFtMinfCXNnR1adh8Vo8NTheK4evneedH4qmvjeqcBBNAefgS",
+			cbor: "a3617467456432353531396170f5616b5840000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+			json: `{"t":"Ed25519","p":true,"k":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=="}`,
+		},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Encode.
+			if got := v.key.Text(); got != v.text {
+				t.Fatalf("text vector mismatch\n got: %s\nwant: %s", got, v.text)
+			}
+			cbor, err := v.key.Bytes()
+			if err != nil {
+				t.Fatalf("Bytes: %v", err)
+			}
+			if !bytes.Equal(cbor, mustHex(t, v.cbor)) {
+				t.Fatalf("CBOR vector mismatch\n got: %x\nwant: %s", cbor, v.cbor)
+			}
+			json, err := v.key.JSON()
+			if err != nil {
+				t.Fatalf("JSON: %v", err)
+			}
+			if string(json) != v.json {
+				t.Fatalf("JSON vector mismatch\n got: %s\nwant: %s", json, v.json)
+			}
+
+			// Decode.
+			for format, load := range map[string]func() (*StoredKey, error){
+				"text": func() (*StoredKey, error) { return LoadKeyFromText(v.text) },
+				"CBOR": func() (*StoredKey, error) { return LoadKeyFromBytes(mustHex(t, v.cbor)) },
+				"JSON": func() (*StoredKey, error) { return LoadKeyFromJSON([]byte(v.json)) },
+			} {
+				loaded, err := load()
+				if err != nil {
+					t.Fatalf("load %s vector: %v", format, err)
+				}
+				if !reflect.DeepEqual(loaded, v.key) {
+					t.Fatalf("%s vector loads as %+v, want %+v", format, loaded, v.key)
+				}
+			}
+		})
 	}
 }

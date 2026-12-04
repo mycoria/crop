@@ -46,7 +46,9 @@ const (
 	BLAKE3 Hash = "BLAKE3"
 )
 
-// New returns a new hash.Hash.
+// New returns a new hash.Hash, or nil if the hash is not valid. Check a hash
+// name from a peer or from storage with IsValid first, as calling a method of
+// the nil hash.Hash panics.
 func (h Hash) New() hash.Hash {
 	switch h {
 	// SHA2
@@ -102,7 +104,8 @@ func (h Hash) IsValid() bool {
 }
 
 // Digest calculates and returns the hash sum over the given data.
-// It panics if the hash is not valid.
+// It panics if the hash is not valid: check a hash name from a peer or from
+// storage with IsValid first.
 func (h Hash) Digest(data []byte) []byte {
 	hasher := h.New()
 	if hasher == nil {
@@ -117,7 +120,8 @@ func (h Hash) Digest(data []byte) []byte {
 }
 
 // Verify calculates the checksum of the given data and checks if it matches the given checksum.
-// It panics if the hash is not valid.
+// It panics if the hash is not valid: check a hash name from a peer or from
+// storage with IsValid first.
 func (h Hash) Verify(data, checksum []byte) error {
 	newChecksum := h.Digest(data)
 	if subtle.ConstantTimeCompare(checksum, newChecksum) != 1 {
@@ -127,6 +131,9 @@ func (h Hash) Verify(data, checksum []byte) error {
 }
 
 // NewValueHasher creates a structured hasher for multiple values.
+// The methods of the ValueHasher panic if h is nil, which [Hash.New] returns for
+// an invalid hash, or if a write to h fails, which hash.Hash promises never to
+// do: check a hash name from a peer or from storage with [Hash.IsValid] first.
 func NewValueHasher(h hash.Hash) *ValueHasher {
 	return &ValueHasher{
 		hasher: h,
