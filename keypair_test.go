@@ -716,3 +716,35 @@ func TestEd25519KeyPair_CopiesPublicKeys(t *testing.T) {
 		t.Fatalf("key pair changed with an accessor copy: %v", err)
 	}
 }
+
+// otherKeyPair is a KeyPair implementation outside crop.
+type otherKeyPair struct{ KeyPair }
+
+// TestWithSignatureOptions_Ed25519AndOthers checks that an Ed25519 key pair,
+// which has no context, rejects a context and is returned unchanged
+// otherwise, and that nil and other KeyPair implementations are rejected
+// instead of silently ignoring the options.
+func TestWithSignatureOptions_Ed25519AndOthers(t *testing.T) {
+	t.Parallel()
+
+	kp := mustNewKeyPair(t, KeyPairTypeEd25519)
+	if _, err := WithSignatureOptions(kp, SignatureOptions{Context: []byte("context")}); !errors.Is(err, ErrUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("Ed25519 with a context: %v, want ErrUnsupported", err)
+	}
+	for _, opts := range []SignatureOptions{{}, {RequireLowS: true}, {Context: []byte{}}} {
+		if got, err := WithSignatureOptions(kp, opts); err != nil || got != kp {
+			t.Fatalf("Ed25519 with %+v = %v, %v; want the key pair itself", opts, got, err)
+		}
+	}
+
+	for name, other := range map[string]KeyPair{
+		"nil":                   nil,
+		"nil *Ed25519KeyPair":   (*Ed25519KeyPair)(nil),
+		"nil *CompositeKeyPair": (*CompositeKeyPair)(nil),
+		"another KeyPair":       otherKeyPair{kp},
+	} {
+		if got, err := WithSignatureOptions(other, SignatureOptions{}); !errors.Is(err, ErrUnsupported) || got != nil {
+			t.Errorf("%s: WithSignatureOptions = %v, %v; want nil, ErrUnsupported", name, got, err)
+		}
+	}
+}

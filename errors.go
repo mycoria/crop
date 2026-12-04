@@ -1,6 +1,9 @@
 package crop
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	ErrAuthCodeInvalid            = errors.New("invalid message authentication code")
@@ -17,5 +20,8 @@ var (
 	// ErrSignatureInvalid is returned by Verify for a signature that is not
 	// valid for the data under the key pair's public key.
 	ErrSignatureInvalid = errors.New("invalid signature")
-	ErrZeroKey                    = errors.New("key is all zeros")
+	// ErrUnsupported is returned for an option that a key pair does not
+	// support. It wraps errors.ErrUnsupported, so errors.Is matches both.
+	ErrUnsupported = fmt.Errorf("%w", errors.ErrUnsupported)
+	ErrZeroKey     = errors.New("key is all zeros")
 )

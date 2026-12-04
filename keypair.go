@@ -109,6 +109,78 @@ func (kpt KeyPairType) String() string {
 	return string(kpt)
 }
 
+// maxSignatureContextSize bounds a signature context: RFC 10073 encodes its
+// length in one byte.
+const maxSignatureContextSize = 255
+
+// SignatureOptions configure how a key pair signs and verifies; see
+// WithSignatureOptions.
+type SignatureOptions struct {
+	// Context separates the signatures of different uses of one key: a
+	// signature made with a context verifies only with the same context. It
+	// is at most 255 bytes; the default is the empty context. Only composite
+	// key pairs support a context, as RFC 10073 defines it.
+	Context []byte
+	// RequireLowS makes Verify reject a signature whose ECDSA half has an s
+	// above half the curve order: the high-s twin that anyone can make from a
+	// valid signature. RFC 10073 accepts both forms, so with this option an
+	// MLDSA87-ECDSA-P521-SHA512 key pair rejects signatures that other
+	// implementations may make; crop itself always signs in low-s form. It
+	// does not make signatures unique (see CompositeKeyPair). For the other
+	// types it changes nothing: Ed25519 verification already rejects an s
+	// that is not reduced.
+	RequireLowS bool
+}
+
+// WithSignatureOptions returns a key pair that applies the options to every
+// Sign and Verify, so that they are set once, where the key is created or
+// loaded, and every user of the KeyPair works unchanged. It copies the
+// context.
+//
+// For a CompositeKeyPair, the result shares the keys of kp, so Burn on either
+// burns both. ToPublic keeps the options; Export does not store them, so set
+// them again after LoadKeyPair. A key pair that already has options fails with
+// ErrUnsupported, as replacing them would drop its context: configure the
+// original key pair instead.
+//
+// For an Ed25519KeyPair, which has no context, a non-empty Context fails with
+// ErrUnsupported, and otherwise kp itself is returned. Any other KeyPair, and
+// nil, fails with ErrUnsupported. A Context longer than 255 bytes fails with
+// ErrInvalidFormat.
+func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
+	if len(opts.Context) > maxSignatureContextSize {
+		return nil, fmt.Errorf("%w: signature context longer than %d bytes", ErrInvalidFormat, maxSignatureContextSize)
+	}
+
+	switch kp := kp.(type) {
+	case *CompositeKeyPair:
+		if kp == nil {
+			break
+		}
+		if kp.configured {
+			return nil, fmt.Errorf("%w: key pair already has signature options", ErrUnsupported)
+		}
+		return &CompositeKeyPair{
+			keys:        kp.keys,
+			context:     bytes.Clone(opts.Context),
+			requireLowS: opts.RequireLowS,
+			configured:  true,
+		}, nil
+
+	case *Ed25519KeyPair:
+		if kp == nil {
+			break
+		}
+		// Pure Ed25519 has no context, and Go's verification rejects a
+		// non-canonical s, so RequireLowS needs nothing.
+		if len(opts.Context) > 0 {
+			return nil, fmt.Errorf("%w: Ed25519 signatures have no context", ErrUnsupported)
+		}
+		return kp, nil
+	}
+	return nil, fmt.Errorf("%w: signature options for %T", ErrUnsupported, kp)
+}
+
 // LoadKeyPair loads a key pair of any supported type from a StoredKey, so
 // check the Type of the result where a protocol expects one. It copies the
 // key and checks its size, that private keys are consistent, and that public

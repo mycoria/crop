@@ -27,7 +27,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `hash.go` | `Hash` names, `Digest`/`Verify`, `ValueHasher` (field-separated hashing) |
 | `keymaker.go` | `KeyMaker`: key derivation (BLAKE3, HKDF-SHA512) |
 | `key_exchange.go` | `KeyExchange`: key agreement (X25519; ML-KEM hybrids through HPKE) |
-| `keypair.go` | `KeyPair`: signatures (Ed25519) and public key validation |
+| `keypair.go` | `KeyPair`: signatures (Ed25519), signature options and public key validation |
 | `keypair_composite.go` | `CompositeKeyPair`: RFC 10073 composite signatures (ML-DSA with Ed25519 or ECDSA P-521) |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
 | `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |

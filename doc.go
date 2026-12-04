@@ -33,7 +33,9 @@
 //     [ValueHasher], together with a context unique to the protocol, and sign
 //     the hash. That keeps other uses of the key pair from being made to sign
 //     the same bytes only if they too sign nothing but such hashes with their
-//     own context, never bytes that a peer chooses.
+//     own context, never bytes that a peer chooses. A composite key pair can
+//     also bind every signature to a context of its use, with
+//     [WithSignatureOptions].
 //   - Verify signatures through crop. [LoadKeyPair] rejects malformed keys and
 //     public keys for which anyone can forge signatures: Ed25519 keys of small
 //     order, and composite keys whose ML-DSA half is degenerate (a t1 close

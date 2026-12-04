@@ -80,6 +80,17 @@ func splitCompositeSignature(kpt KeyPairType, sig []byte) (mldsaSig, classicalSi
 	return sig[:size], sig[size:]
 }
 
+// mustWithOptions configures the key pair and fails the test on error.
+func mustWithOptions(tb testing.TB, kp KeyPair, opts SignatureOptions) KeyPair {
+	tb.Helper()
+
+	configured, err := WithSignatureOptions(kp, opts)
+	if err != nil {
+		tb.Fatalf("%s: WithSignatureOptions: %v", kp.Type(), err)
+	}
+	return configured
+}
+
 // newChallengePair creates a requester's challenge and the matching
 // responder's, with the contexts swapped.
 func newChallengePair(t *testing.T, ct ChallengeType) (requester, responder Challenge) {

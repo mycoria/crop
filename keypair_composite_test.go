@@ -778,3 +778,129 @@ func TestCompositeMessage_ContextLength(t *testing.T) {
 	}
 }
 
+// TestCompositeKeyPair_Context checks that a signature verifies only with the
+// context it was made with, the empty one included, also through ToPublic and
+// with the longest context, so that signatures of one use of a key cannot be
+// passed off as another's.
+func TestCompositeKeyPair_Context(t *testing.T) {
+	t.Parallel()
+
+	for _, kpt := range compositeKeyPairTypes {
+		kp := mustNewKeyPair(t, kpt)
+		contexts := map[string][]byte{
+			"none":    nil,
+			"A":       []byte("context A"),
+			"B":       []byte("context B"),
+			"longest": bytes.Repeat([]byte{0xC}, 255),
+		}
+		configured := map[string]KeyPair{}
+		for name, ctx := range contexts {
+			configured[name] = mustWithOptions(t, kp, SignatureOptions{Context: ctx})
+		}
+		configured["none"] = kp // The unconfigured key pair has the empty context.
+
+		for signName, signer := range configured {
+			sig := mustSignWith(t, signer, signTestData)
+			for verifyName, verifier := range configured {
+				for _, kp := range []KeyPair{verifier, verifier.ToPublic()} {
+					err := kp.Verify(signTestData, sig)
+					switch {
+					case signName == verifyName && err != nil:
+						t.Errorf("%s: signed with %s, does not verify: %v", kpt, signName, err)
+					case signName != verifyName && !errors.Is(err, ErrSignatureInvalid):
+						t.Errorf("%s: signed with %s, verified with %s: %v, want ErrSignatureInvalid", kpt, signName, verifyName, err)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestWithSignatureOptions_Composite checks that WithSignatureOptions copies
+// the context, rejects a context longer than 255 bytes and a key pair that
+// already has options, shares Burn with the original, and works on a zero
+// CompositeKeyPair without panicking.
+func TestWithSignatureOptions_Composite(t *testing.T) {
+	t.Parallel()
+
+	kp := mustNewKeyPair(t, KeyPairTypeMLDSA65Ed25519)
+	ctx := []byte("context A")
+	configured := mustWithOptions(t, kp, SignatureOptions{Context: ctx})
+	sig := mustSignWith(t, configured, signTestData)
+	clear(ctx)
+	if err := configured.Verify(signTestData, sig); err != nil {
+		t.Fatalf("context changed with the caller's slice: %v", err)
+	}
+
+	if _, err := WithSignatureOptions(kp, SignatureOptions{Context: make([]byte, 256)}); !errors.Is(err, ErrInvalidFormat) {
+		t.Fatalf("256-byte context: %v, want ErrInvalidFormat", err)
+	}
+	for _, again := range []KeyPair{configured, configured.ToPublic(), mustWithOptions(t, kp, SignatureOptions{})} {
+		_, err := WithSignatureOptions(again, SignatureOptions{Context: []byte("context B")})
+		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("configuring a configured key pair: %v, want ErrUnsupported", err)
+		}
+	}
+
+	// A zero CompositeKeyPair stays one, without panicking.
+	zero := mustWithOptions(t, &CompositeKeyPair{}, SignatureOptions{Context: []byte("context")})
+	if _, err := zero.Sign(signTestData); !errors.Is(err, ErrNoPrivateKey) {
+		t.Fatalf("Sign on a configured zero key pair: %v, want ErrNoPrivateKey", err)
+	}
+	if err := zero.Verify(signTestData, sig); !errors.Is(err, ErrNoPublicKey) {
+		t.Fatalf("Verify on a configured zero key pair: %v, want ErrNoPublicKey", err)
+	}
+
+	// Burn on either burns both.
+	for _, burnConfigured := range []bool{false, true} {
+		kp := mustNewKeyPair(t, KeyPairTypeMLDSA65Ed25519)
+		configured := mustWithOptions(t, kp, SignatureOptions{Context: []byte("context")})
+		if burnConfigured {
+			configured.Burn()
+		} else {
+			kp.Burn()
+		}
+		for _, kp := range []KeyPair{kp, configured} {
+			if _, err := kp.Sign(signTestData); !errors.Is(err, ErrBurned) {
+				t.Fatalf("Sign on a key pair whose shared keys were burned: %v, want ErrBurned", err)
+			}
+		}
+	}
+}
+
+// TestCompositeKeyPair_RequireLowS checks that RequireLowS rejects the high-s
+// twin of an MLDSA87-ECDSA-P521-SHA512 signature, which verifies by default,
+// still accepts crop's own signatures, and changes nothing for
+// MLDSA65-Ed25519-SHA512.
+func TestCompositeKeyPair_RequireLowS(t *testing.T) {
+	t.Parallel()
+
+	kp := mustNewKeyPair(t, KeyPairTypeMLDSA87ECDSAP521)
+	strict := mustWithOptions(t, kp, SignatureOptions{RequireLowS: true})
+	sig := mustSignWith(t, strict, signTestData)
+	if err := strict.Verify(signTestData, sig); err != nil {
+		t.Fatalf("low-s signature rejected: %v", err)
+	}
+
+	mldsaSig, classicalSig := splitCompositeSignature(KeyPairTypeMLDSA87ECDSAP521, sig)
+	r, s := parseECDSASignature(t, classicalSig)
+	highS, err := asn1.Marshal(ecdsaSignature{R: r, S: new(big.Int).Sub(elliptic.P521().Params().N, s)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	twin := slices.Concat(mldsaSig, highS)
+	if err := kp.Verify(signTestData, twin); err != nil {
+		t.Fatalf("high-s twin does not verify by default: %v", err)
+	}
+	for _, strict := range []KeyPair{strict, strict.ToPublic()} {
+		if err := strict.Verify(signTestData, twin); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("high-s twin with RequireLowS: %v, want ErrSignatureInvalid", err)
+		}
+	}
+
+	edKP := mustNewKeyPair(t, KeyPairTypeMLDSA65Ed25519)
+	edSig := mustSignWith(t, edKP, signTestData)
+	if err := mustWithOptions(t, edKP, SignatureOptions{RequireLowS: true}).Verify(signTestData, edSig); err != nil {
+		t.Fatalf("RequireLowS changes MLDSA65-Ed25519-SHA512: %v", err)
+	}
+}

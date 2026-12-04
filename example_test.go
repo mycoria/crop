@@ -122,6 +122,52 @@ func ExampleNewKeyPair() {
 	// verifier can sign: false
 }
 
+// A signature context binds every signature of a key to one use of it, so
+// that a signature made for one use is not valid for another. The options are
+// not stored with the key: the verifier sets the same context after loading.
+func ExampleWithSignatureOptions() {
+	key, err := crop.NewKeyPair(crop.LiteV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer key.Burn()
+	releaseCtx := crop.SignatureOptions{Context: []byte("example.org release signing")}
+	signer, err := crop.WithSignatureOptions(key, releaseCtx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	sig, err := signer.Sign([]byte("release v1.2.3"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// The verifier loads the public key and sets the context of the use.
+	stored, err := signer.ToPublic().Export()
+	if err != nil {
+		log.Fatal(err)
+	}
+	loaded, err := crop.LoadKeyPair(stored)
+	if err != nil {
+		log.Fatal(err)
+	}
+	verifier, err := crop.WithSignatureOptions(loaded, releaseCtx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	loginVerifier, err := crop.WithSignatureOptions(loaded, crop.SignatureOptions{Context: []byte("example.org login")})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("valid release signature:", verifier.Verify([]byte("release v1.2.3"), sig) == nil)
+	fmt.Println("valid login signature:", loginVerifier.Verify([]byte("release v1.2.3"), sig) == nil)
+	fmt.Println("valid without context:", loaded.Verify([]byte("release v1.2.3"), sig) == nil)
+
+	// Output:
+	// valid release signature: true
+	// valid login signature: false
+	// valid without context: false
+}
+
 // A peer proves to another that it knows the secret they share, without sending
 // the secret. For mutual authentication, run it in both directions.
 func ExampleNewChallenge() {
