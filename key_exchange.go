@@ -48,13 +48,16 @@ func (kmt KeyExchangeType) IsValid() bool {
 
 // NewKeyExchange creates a new key exchange of the specified type, in the
 // initiator role (see [KeyExchange]). X25519 has no roles, so for it
-// NewKeyExchange and [NewKeyExchangeResponder] create the same.
+// NewKeyExchange and [NewKeyExchangeResponder] create the same. It returns
+// [ErrNotAllowed] for a type that the allow list does not allow (see
+// [SetAllowedSuites]).
 func NewKeyExchange(kmt KeyExchangeType) (KeyExchange, error) {
 	return kmt.New()
 }
 
 // NewKeyExchangeResponder creates a new key exchange of the specified type, in
-// the responder role (see [KeyExchange]).
+// the responder role (see [KeyExchange]). It returns [ErrNotAllowed] for a type
+// that the allow list does not allow (see [SetAllowedSuites]).
 func NewKeyExchangeResponder(kxt KeyExchangeType) (KeyExchange, error) {
 	return kxt.NewResponder()
 }
@@ -62,6 +65,9 @@ func NewKeyExchangeResponder(kxt KeyExchangeType) (KeyExchange, error) {
 func (kmt KeyExchangeType) New() (KeyExchange, error) {
 	if !kmt.IsValid() {
 		return nil, fmt.Errorf("invalid key exchange type: %q", kmt)
+	}
+	if err := checkAllowed(kmt); err != nil {
+		return nil, err
 	}
 
 	switch kmt {
@@ -91,10 +97,14 @@ func (kmt KeyExchangeType) New() (KeyExchange, error) {
 }
 
 // NewResponder creates a new key exchange of this type, in the responder role
-// (see [KeyExchange]).
+// (see [KeyExchange]). It returns [ErrNotAllowed] for a type that the allow
+// list does not allow (see [SetAllowedSuites]).
 func (kxt KeyExchangeType) NewResponder() (KeyExchange, error) {
 	switch kxt {
 	case KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384:
+		if err := checkAllowed(kxt); err != nil {
+			return nil, err
+		}
 		kex := newHybridKEMKeyExchange(kxt)
 		kex.responder = true
 		return kex, nil
@@ -134,10 +144,11 @@ type KeyExchange interface {
 	// It succeeds only once per key exchange; a failed call leaves the key
 	// exchange unused. After a successful call it fails with ErrCannotReuse,
 	// and after Burn with ErrBurned, before it checks its arguments.
-	// Otherwise it returns ErrInvalidFormat for an exchange message that is
-	// malformed or unsafe to use, such as a low-order point, and ErrZeroKey
-	// for a hybrid KEM public key that is valid except that its ML-KEM part
-	// is all zeros.
+	// Otherwise it returns ErrNotAllowed for a key maker type that the allow
+	// list does not allow (see SetAllowedSuites), ErrInvalidFormat for an
+	// exchange message that is malformed or unsafe to use, such as a
+	// low-order point, and ErrZeroKey for a hybrid KEM public key that is
+	// valid except that its ML-KEM part is all zeros.
 	MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error)
 	// Burn makes the key exchange unusable: it fails with ErrBurned
 	// afterwards. Key material is cleared or released for garbage collection
@@ -179,6 +190,9 @@ func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType
 		return nil, ErrBurned
 	case xke.used:
 		return nil, ErrCannotReuse
+	}
+	if err := keyMakerType.check(); err != nil {
+		return nil, err
 	}
 
 	remotePubKey, err := ecdh.X25519().NewPublicKey(exchMsg)
@@ -296,6 +310,9 @@ func (hke *HybridKEMKeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerT
 		return nil, ErrBurned
 	case hke.used:
 		return nil, ErrCannotReuse
+	}
+	if err := keyMakerType.check(); err != nil {
+		return nil, err
 	}
 
 	var secret, reply []byte

@@ -174,6 +174,24 @@ func ExampleNewKeyExchangeResponder() {
 	// message sizes: 1665 1665
 }
 
+// A package that still uses the classic algorithms allows them in an init
+// function, as the default allow list holds only the post-quantum suites.
+func ExampleAddAllowedSuites() {
+	// In a package, this goes into func init(), which runs in its tests too.
+	if err := crop.AddAllowedSuites(crop.ClassicV1); err != nil {
+		log.Fatal(err)
+	}
+
+	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("key pair:", signer.Type())
+
+	// Output:
+	// key pair: Ed25519
+}
+
 // A signature context binds every signature of a key to one use of it, so
 // that a signature made for one use is not valid for another. The options are
 // not stored with the key: the verifier sets the same context after loading.

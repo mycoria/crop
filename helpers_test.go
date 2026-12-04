@@ -4,9 +4,61 @@ package crop
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/binary"
+	"maps"
+	"os"
 	"testing"
 )
+
+// startAllowList is the allow list crop starts with, before TestMain changes
+// it.
+var startAllowList map[allowedKey]struct{}
+
+// TestMain allows every algorithm in the test lists, so that the tests, the
+// fuzz targets (whose workers run TestMain too) and the examples cover every
+// algorithm, not only those the default allow list allows. The allow list
+// tests change the list, and restore this one.
+func TestMain(m *testing.M) {
+	startAllowList = maps.Clone(allowed.algorithms)
+	if err := SetAllowedAlgorithms(everyAlgorithm()...); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+// everyAlgorithm returns every algorithm in the test lists.
+func everyAlgorithm() []Algorithm {
+	algorithms := make([]Algorithm, 0, len(allKeyExchangeTypes)+len(allKeyMakers)+
+		len(AllKeyPairTypes())+len(allChallengeTypes)+len(allAuthCodeTypes))
+	for _, kxt := range allKeyExchangeTypes {
+		algorithms = append(algorithms, kxt)
+	}
+	for _, km := range allKeyMakers {
+		algorithms = append(algorithms, km.kmt)
+	}
+	for _, kpt := range AllKeyPairTypes() {
+		algorithms = append(algorithms, kpt)
+	}
+	for _, ch := range allChallengeTypes {
+		algorithms = append(algorithms, ch.ct)
+	}
+	for _, act := range allAuthCodeTypes {
+		algorithms = append(algorithms, act)
+	}
+	return algorithms
+}
+
+// mustMakeEd25519KeyPair is MakeEd25519KeyPair for tests, which allow Ed25519.
+func mustMakeEd25519KeyPair(tb testing.TB, privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) *Ed25519KeyPair {
+	tb.Helper()
+
+	kp, err := MakeEd25519KeyPair(privKey, pubKey)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return kp
+}
 
 // testSignKey and testVerifyKey are distinct keys for tests.
 var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]byte{0xB}, 32)

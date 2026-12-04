@@ -217,7 +217,7 @@ func TestMakeEd25519KeyPair(t *testing.T) {
 	}
 
 	// The public key is derived from the private key if missing.
-	kp := MakeEd25519KeyPair(priv, nil)
+	kp := mustMakeEd25519KeyPair(t, priv, nil)
 	if !bytes.Equal(kp.PublicKeyData(), pub) || !bytes.Equal(kp.PrivateKeyData(), priv) {
 		t.Fatalf("MakeEd25519KeyPair did not use or derive the given keys")
 	}
@@ -228,7 +228,7 @@ func TestMakeEd25519KeyPair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := MakeEd25519KeyPair(nil, pub).Verify(signTestData, sig); err != nil {
+	if err := mustMakeEd25519KeyPair(t, nil, pub).Verify(signTestData, sig); err != nil {
 		t.Fatalf("Verify with public key only: %v", err)
 	}
 	if err := kp.Verify([]byte("other data"), sig); err == nil {
@@ -241,7 +241,7 @@ func TestEd25519KeyPair_InvalidKeysReturnErrors(t *testing.T) {
 
 	// Keys of invalid sizes return errors instead of panicking.
 	for _, size := range []int{10, 31, 33, 63, 65} {
-		bad := MakeEd25519KeyPair(bytes.Repeat([]byte{0x42}, size), bytes.Repeat([]byte{0x42}, size))
+		bad := mustMakeEd25519KeyPair(t, bytes.Repeat([]byte{0x42}, size), bytes.Repeat([]byte{0x42}, size))
 		if _, err := bad.Sign(signTestData); !errors.Is(err, ErrInvalidFormat) {
 			t.Fatalf("Sign with %d byte private key: expected size error, got %v", size, err)
 		}
@@ -251,12 +251,12 @@ func TestEd25519KeyPair_InvalidKeysReturnErrors(t *testing.T) {
 	}
 
 	// A public key is not derived from an invalid private key.
-	if kp := MakeEd25519KeyPair(make(ed25519.PrivateKey, 10), nil); kp.PublicKeyData() != nil {
+	if kp := mustMakeEd25519KeyPair(t, make(ed25519.PrivateKey, 10), nil); kp.PublicKeyData() != nil {
 		t.Fatalf("public key derived from invalid private key: %x", kp.PublicKeyData())
 	}
 
 	// Missing keys.
-	empty := MakeEd25519KeyPair(nil, nil)
+	empty := mustMakeEd25519KeyPair(t, nil, nil)
 	if _, err := empty.Sign(signTestData); !errors.Is(err, ErrNoPrivateKey) {
 		t.Fatalf("Sign without private key: expected ErrNoPrivateKey, got %v", err)
 	}
@@ -281,10 +281,10 @@ func TestEd25519KeyPair_SignRejectsInconsistentKey(t *testing.T) {
 	corrupted := bytes.Clone(priv)
 	corrupted[ed25519.SeedSize] ^= 0x01 // Flip a bit in the embedded public key.
 
-	if _, err := MakeEd25519KeyPair(corrupted, nil).Sign(signTestData); !errors.Is(err, ErrInvalidFormat) {
+	if _, err := mustMakeEd25519KeyPair(t, corrupted, nil).Sign(signTestData); !errors.Is(err, ErrInvalidFormat) {
 		t.Fatalf("Sign with inconsistent private key: expected ErrInvalidFormat, got %v", err)
 	}
-	if _, err := MakeEd25519KeyPair(priv, nil).Sign(signTestData); err != nil {
+	if _, err := mustMakeEd25519KeyPair(t, priv, nil).Sign(signTestData); err != nil {
 		t.Fatalf("Sign with consistent private key: %v", err)
 	}
 }
@@ -365,7 +365,7 @@ func TestEd25519KeyPair_BurnKeepsAliasedPublicKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	pubKey := ed25519.PublicKey(privKey[ed25519.SeedSize:])
-	kp := MakeEd25519KeyPair(privKey, pubKey)
+	kp := mustMakeEd25519KeyPair(t, privKey, pubKey)
 	sig, err := kp.Sign(signTestData)
 	if err != nil {
 		t.Fatal(err)
@@ -387,7 +387,7 @@ func TestEd25519KeyPair_BurnClearsOddSizedPrivateKey(t *testing.T) {
 	t.Parallel()
 
 	privKey := bytes.Repeat([]byte{0xAB}, 40)
-	MakeEd25519KeyPair(privKey, nil).Burn()
+	mustMakeEd25519KeyPair(t, privKey, nil).Burn()
 	if !allZero(privKey) {
 		t.Fatalf("private key of %d bytes not fully cleared by Burn", len(privKey))
 	}
@@ -448,7 +448,7 @@ func TestLoadKeyPair_RejectsInvalidPoints(t *testing.T) {
 			t.Fatalf("non-canonical point y=%d+p: expected ErrInvalidFormat, got %v", y, err)
 		}
 		// Verify also rejects non-canonical keys that did not go through LoadKeyPair.
-		nonCanonical := MakeEd25519KeyPair(nil, encode(new(big.Int).Add(big.NewInt(y), p)))
+		nonCanonical := mustMakeEd25519KeyPair(t, nil, encode(new(big.Int).Add(big.NewInt(y), p)))
 		if err := nonCanonical.Verify(signTestData, make([]byte, ed25519.SignatureSize)); !errors.Is(err, ErrInvalidFormat) {
 			t.Fatalf("Verify with non-canonical point y=%d+p: expected ErrInvalidFormat, got %v", y, err)
 		}
@@ -519,7 +519,7 @@ func TestEd25519KeyPair_ValidationMemoization(t *testing.T) {
 
 	// A pair made from raw material is validated on every use.
 	pubKey := bytes.Clone(generated.(*Ed25519KeyPair).pubKey)
-	made := MakeEd25519KeyPair(nil, pubKey)
+	made := mustMakeEd25519KeyPair(t, nil, pubKey)
 	if made.pubKeyValid {
 		t.Fatal("made key pair: public key marked as validated")
 	}
@@ -528,7 +528,7 @@ func TestEd25519KeyPair_ValidationMemoization(t *testing.T) {
 	if !made.ToPublic().(*Ed25519KeyPair).pubKeyValid {
 		t.Fatal("ToPublic of valid made key pair: public key not marked as validated")
 	}
-	badPub := MakeEd25519KeyPair(nil, ed25519SmallOrderKeys[2][:]).ToPublic().(*Ed25519KeyPair)
+	badPub := mustMakeEd25519KeyPair(t, nil, ed25519SmallOrderKeys[2][:]).ToPublic().(*Ed25519KeyPair)
 	if badPub.pubKeyValid {
 		t.Fatal("ToPublic of small-order key pair: public key marked as validated")
 	}
@@ -592,7 +592,7 @@ func TestEd25519_SmallOrderPublicKeysAreRejected(t *testing.T) {
 			if kp, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), Key: key}); !errors.Is(err, ErrInvalidFormat) || kp != nil {
 				t.Fatalf("LoadKeyPair(%x) = %v, %v; want nil, ErrInvalidFormat", key, kp, err)
 			}
-			if err := MakeEd25519KeyPair(nil, key).Verify(msg, forged); !errors.Is(err, ErrInvalidFormat) {
+			if err := mustMakeEd25519KeyPair(t, nil, key).Verify(msg, forged); !errors.Is(err, ErrInvalidFormat) {
 				t.Fatalf("Verify with small order key %x: expected ErrInvalidFormat, got %v", key, err)
 			}
 		}

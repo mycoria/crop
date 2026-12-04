@@ -32,6 +32,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
 | `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
 | `sequence.go` | `SequenceChecker`: strict and windowed replay checks |
+| `allow.go` | the process-wide allow list: `SetAllowedSuites`, `AddAllowedSuites`, `SetAllowedAlgorithms`, `AddAllowedAlgorithms`, `DefaultAllowedSuites`; `checkAllowed` |
 | `storage.go` | `StoredKey`: text, CBOR and JSON key encodings |
 | `secret.go`, `errors.go` | random secrets and helpers; sentinel errors |
 | `doc.go` | package documentation: what CROP guarantees, what callers must do, what `Burn` wipes |
@@ -112,6 +113,10 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   message that RFC 10073 composite signatures sign, whose fixed layout the RFC prescribes for
   interoperability. Bind the algorithm into derived keys, as
   `NewAuthCodeHandlerFromKeyMaker` does with the MAC type.
+- **Check the allow list.** Every constructor and loader of a key exchange, key maker, key
+  pair, MAC handler or challenge calls `checkAllowed` right after its name check, so that a
+  program can refuse an algorithm, also one that a peer or a stored key brings. A new entry
+  point gets a case in `allowListEntryPoints` (allow_test.go).
 - **Never reuse what must be single-use:** nonces come from `crypto/rand`; challenges, key
   exchanges and sequence numbers are accepted once. Check a MAC before it may change any
   state, such as the sequence window.
@@ -143,6 +148,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   - the algorithms of a suite (`ClassicV1`, `LiteV1`, `SolidV1`; `Default` is `ClassicV1`):
     peers that name the same suite must get the same algorithms, so a new set of algorithms
     is a new suite version;
+  - the default allow list (`DefaultAllowedSuites`): changing it changes what every program
+    accepts;
   - removing an algorithm or changing its type name (both break stored keys and peers);
   - committed Claude Code configuration other than skills: `.mcp.json`, every file under
     `.claude/` outside `.claude/skills/`, such as `settings.json` or a subagent in
@@ -164,7 +171,10 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
     `hybridKEMTypes` for hybrid KEMs, `allKeyMakers`, `allChallengeTypes`,
     `compositeKeyPairTypes` for composite key pairs, and `allAuthCodeTypes` and
     `typedParties` for MACs — whose keys must also fit `macDerivedKeySize`. The fuzz
-    targets loop over these lists; a new one does too, rather than naming a type;
+    targets loop over these lists; a new one does too, rather than naming a type. The
+    tests' `TestMain` allows every algorithm in these lists, and the allow list tests
+    cover each; outside the tests, a new algorithm is allowed by default only through a
+    suite in `DefaultAllowedSuites`;
   - add round-trip, error, burn and concurrency tests, a fuzz target for every new input
     parser, and a case in `TestTypeStrings`;
   - test the primitive against published vectors (an RFC, NIST, or its reference
@@ -200,13 +210,17 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 
 - **Every behaviour change comes with a test that fails without it.** Every security check
   gets a test that feeds it the attack: the forged MAC, the small-order key, the replay.
-- Use table-driven subtests, call `t.Parallel()` in every test and subtest, and put new shared
-  helpers in `helpers_test.go`. Tests use only the standard library's `testing` package.
+- Use table-driven subtests, call `t.Parallel()` in every test and subtest — except in the
+  tests that change the process-wide allow list, which Go then runs before any parallel
+  test, and which restore it — and put new shared helpers in `helpers_test.go`. Tests use only the standard library's `testing` package.
 - A test's doc comment states the invariant it guards and the failure it prevents, in the
   present tense — not the story of the bug that led to it.
 - New code that parses or verifies untrusted input gets a fuzz target; `scripts/fuzz.sh` picks
   up every `Fuzz` function on its own.
 - Show new public API in `example_test.go`, with an `// Output:` block so that it is tested.
+  Examples use only algorithms that the default allow list allows, or show the opt-in: they
+  run under `TestMain`'s allow-everything list, so no test catches an example that fails for
+  the user who copies it.
 - CI fails when total coverage drops below the floor in `scripts/coverage.sh`. Raise the floor
   when coverage rises; never lower it to make a change pass.
 

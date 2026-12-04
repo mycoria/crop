@@ -34,6 +34,14 @@ pairs ML-KEM-1024 with no stronger curve. Peers must authenticate which suite th
 that an attacker cannot make them fall back to a weaker one; the
 [package documentation](https://pkg.go.dev/github.com/mycoria/crop) says how.
 
+By default, crop accepts only post-quantum hybrid key exchanges and signatures: it allows the
+algorithms of `LiteV1` and `SolidV1`, and returns `ErrNotAllowed` for any other key exchange,
+key maker, key pair, MAC or challenge. Hashes (`Hash`, `ValueHasher`) are not on the list: a
+protocol that takes a hash name from a peer or from storage checks it itself. Code that
+still needs the classic algorithms allows them with `crop.AddAllowedSuites(crop.ClassicV1)`
+in an `init` function of each package that uses them; `crop.SetAllowedSuites` sets a
+stricter list.
+
 ## Built on Go's standard library
 
 Every algorithm of `LiteV1` and `SolidV1` comes from Go's standard library; only crop's

@@ -32,16 +32,20 @@ func (ct ChallengeType) IsValid() bool {
 // NewChallenge creates a new challenge for authentication.
 // Each side passes its own context as requesterContext and the peer's context
 // as responderContext. The contexts must differ, as a challenge could otherwise
-// be answered by sending it back to its creator.
+// be answered by sending it back to its creator. It returns [ErrNotAllowed] for
+// a type that the allow list does not allow (see [SetAllowedSuites]).
 func NewChallenge(ct ChallengeType, purpose, requesterContext, responderContext string) (Challenge, error) {
 	return ct.New(purpose, requesterContext, responderContext)
 }
 
 func (ct ChallengeType) New(purpose, requesterContext, responderContext string) (Challenge, error) {
-	switch {
-	case !ct.IsValid():
+	if !ct.IsValid() {
 		return nil, fmt.Errorf("invalid challenge type: %q", ct)
-	case requesterContext == responderContext:
+	}
+	if err := checkAllowed(ct); err != nil {
+		return nil, err
+	}
+	if requesterContext == responderContext {
 		return nil, errors.New("requester and responder context must differ")
 	}
 

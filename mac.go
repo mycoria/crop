@@ -62,7 +62,8 @@ func (act MsgAuthCodeType) IsValid() bool {
 // The keys must differ, e.g. by deriving them for different key parties, as a
 // handler would otherwise accept its own MACs sent back to it. Neither key may
 // be all zeros: that is what a cleared key buffer holds, and anyone could make
-// MACs with it.
+// MACs with it. It returns [ErrNotAllowed] for a type that the allow list does
+// not allow (see [SetAllowedSuites]).
 func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	return act.New(signKey, verifyKey, seqChecker)
 }
@@ -73,8 +74,12 @@ func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqCheck
 // a matching handler pair by each passing their own name as localParty. The
 // parties must differ, so that the keys differ. Reserve the key context and
 // parties for these MAC keys, so that no other derived key equals them.
-// The derived keys are cleared before returning.
+// The derived keys are cleared before returning. It returns [ErrNotAllowed] for
+// a type that the allow list does not allow (see [SetAllowedSuites]).
 func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext, localParty, remoteParty string, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
+	if err := act.check(); err != nil {
+		return nil, err
+	}
 	if localParty == remoteParty {
 		return nil, errPartiesMustDiffer
 	}
@@ -101,11 +106,23 @@ func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext
 	return act.New(signKey, verifyKey, seqChecker)
 }
 
+// check returns an error for a MAC type that crop does not know or that the
+// allow list does not allow. Everything that makes a MAC handler calls it
+// before it checks its other arguments or does any work for the type, so that
+// a refused type fails alike whatever the other arguments, and unknown names
+// keep their own error.
+func (act MsgAuthCodeType) check() error {
+	if !act.IsValid() {
+		return fmt.Errorf("invalid auth code type: %q", act)
+	}
+	return checkAllowed(act)
+}
+
 func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
-	switch {
-	case !act.IsValid():
-		return nil, fmt.Errorf("invalid auth code type: %q", act)
-	case seqChecker == nil:
+	if err := act.check(); err != nil {
+		return nil, err
+	}
+	if seqChecker == nil {
 		return nil, errors.New("missing sequence checker")
 	}
 

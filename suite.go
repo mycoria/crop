@@ -41,7 +41,8 @@ var Default = ClassicV1
 //
 // Its post-quantum parts are NIST category 3. Its key exchange combines the
 // two secrets with Go's HPKE hybrid KEM, not with ETSI's CatKDF, its one
-// deviation from ETSI (see the README).
+// deviation from ETSI (see the README). The allow list allows it by default.
+// Its algorithms never change: a new set of algorithms is a new suite version.
 var LiteV1 = Suite{
 	keyExchange: KeyExchangeTypeMLKEM768X25519,
 	keyMaker:    KeyMakerTypeHKDFSHA512,
@@ -64,7 +65,9 @@ var LiteV1 = Suite{
 // Its weakest part is the classical half of the key exchange: P-384 gives
 // about 192 bits, as Go's standard library pairs ML-KEM-1024 with no stronger
 // curve. Like LiteV1, it combines the key exchange's secrets with Go's HPKE
-// hybrid KEM, not with ETSI's CatKDF (see the README).
+// hybrid KEM, not with ETSI's CatKDF (see the README). The allow list allows
+// it by default. Its algorithms never change: a new set of algorithms is a new
+// suite version.
 var SolidV1 = Suite{
 	keyExchange: KeyExchangeTypeMLKEM1024P384,
 	keyMaker:    KeyMakerTypeHKDFSHA512,
@@ -75,9 +78,9 @@ var SolidV1 = Suite{
 
 // Suite defines a collection of cryptographic algorithms to be used together.
 //
-// LiteV1, SolidV1 and Default are variables only because Go has no constant
-// structs: never assign to them. Peers that name a suite rely on their
-// algorithms.
+// ClassicV1, LiteV1, SolidV1 and Default are variables only because Go has no
+// constant structs: never assign to them. Peers that name a suite, and
+// DefaultAllowedSuites, rely on their algorithms.
 type Suite struct {
 	keyExchange KeyExchangeType
 	keyMaker    KeyMakerType
@@ -109,4 +112,9 @@ func (s Suite) ChallengeType() ChallengeType {
 // MsgAuthCodeType returns the message authentication code algorithm type for this suite.
 func (s Suite) MsgAuthCodeType() MsgAuthCodeType {
 	return s.msgAuthCode
+}
+
+// algorithms returns the suite's five algorithms.
+func (s Suite) algorithms() []Algorithm {
+	return []Algorithm{s.keyExchange, s.keyMaker, s.keyPair, s.challenge, s.msgAuthCode}
 }

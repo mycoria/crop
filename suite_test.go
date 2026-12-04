@@ -59,6 +59,22 @@ func TestSuites_WorkTogether(t *testing.T) {
 	}
 }
 
+// TestSuites_WorkUnderDefaultAllowList checks that the default suites work
+// under the default allow list, which every program starts with. The other
+// tests run under TestMain's list, which allows every algorithm, so they miss
+// a default suite that needs an algorithm outside it.
+func TestSuites_WorkUnderDefaultAllowList(t *testing.T) { //nolint:paralleltest // Changes the process-wide allow list.
+	restoreAllowList(t)
+	if err := SetAllowedSuites(DefaultAllowedSuites()...); err != nil {
+		t.Fatal(err)
+	}
+	for _, suite := range DefaultAllowedSuites() { //nolint:paralleltest // The subtests run under the allow list set above.
+		t.Run(suite.KeyPairType().String(), func(t *testing.T) {
+			checkSuiteWorks(t, suite)
+		})
+	}
+}
+
 // checkSuiteWorks runs the algorithms of the suite together, as a protocol
 // does: a key exchange, MACs from its keys, a signature over the exchange
 // messages, and a challenge-response.

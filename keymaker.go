@@ -61,14 +61,28 @@ func (kmt KeyMakerType) IsValid() bool {
 // The key maker uses the key material without copying it, and Burn clears it.
 // The key material must be at least 16 bytes long for BLAKE3 and 32 bytes for
 // HKDF-SHA512, and not all zeros, which is what a cleared buffer holds, e.g. one
-// a burned key maker used.
+// a burned key maker used. It returns [ErrNotAllowed] for a type that the allow
+// list does not allow (see [SetAllowedSuites]).
 func NewKeyMaker(kmt KeyMakerType, key []byte) (KeyMaker, error) {
 	return kmt.New(key)
 }
 
-func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
+// check returns an error for a key maker type that crop does not know or that
+// the allow list does not allow. Everything that makes a key maker calls it
+// before it checks its other arguments or does any work for the type, so that
+// a refused type fails alike whatever the other arguments, and unknown names
+// keep their own error. MakeKeys checks first that the key exchange is neither
+// burned nor used.
+func (kmt KeyMakerType) check() error {
 	if !kmt.IsValid() {
-		return nil, fmt.Errorf("invalid key maker type: %q", kmt)
+		return fmt.Errorf("invalid key maker type: %q", kmt)
+	}
+	return checkAllowed(kmt)
+}
+
+func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
+	if err := kmt.check(); err != nil {
+		return nil, err
 	}
 
 	minKeySize := keyMakerMinKeySize

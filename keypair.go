@@ -75,7 +75,9 @@ type KeyPair interface {
 	Burn()
 }
 
-// NewKeyPair generates a new key pair of the specified type.
+// NewKeyPair generates a new key pair of the specified type. It returns
+// [ErrNotAllowed] for a type that the allow list does not allow (see
+// [SetAllowedSuites]).
 func NewKeyPair(kpType KeyPairType) (KeyPair, error) {
 	return kpType.New()
 }
@@ -83,6 +85,9 @@ func NewKeyPair(kpType KeyPairType) (KeyPair, error) {
 func (kpType KeyPairType) New() (KeyPair, error) {
 	if !kpType.IsValid() {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidKeyPairType, kpType)
+	}
+	if err := checkAllowed(kpType); err != nil {
+		return nil, err
 	}
 
 	switch kpType {
@@ -181,15 +186,17 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 	return nil, fmt.Errorf("%w: signature options for %T", ErrUnsupported, kp)
 }
 
-// LoadKeyPair loads a key pair of any supported type from a StoredKey, so
-// check the Type of the result where a protocol expects one. It copies the
-// key and checks its size, that private keys are consistent, and that public
-// keys are canonically encoded points that are not of small order, for which
-// signatures can be forged. For composite key pairs, it accepts only the RFC
-// 10073 encodings, more strictly than the RFC (see [CompositeKeyPair]),
-// rejects all-zero seeds and scalars, which a cleared buffer holds, and
-// rejects public keys whose ML-DSA half is degenerate (see
-// [CompositeKeyPair]), for which signatures can be forged too.
+// LoadKeyPair loads a key pair of any type that crop supports and the allow
+// list allows from a StoredKey, so check the Type of the result where a
+// protocol expects one. It returns [ErrNotAllowed] for a type that the allow
+// list does not allow (see [SetAllowedSuites]), before it parses the key. It
+// copies the key and checks its size, that private keys are consistent, and
+// that public keys are canonically encoded points that are not of small order,
+// for which signatures can be forged. For composite key pairs, it accepts only
+// the RFC 10073 encodings, more strictly than the RFC (see [CompositeKeyPair]),
+// rejects all-zero seeds and scalars, which a cleared buffer holds, and rejects
+// public keys whose ML-DSA half is degenerate (see [CompositeKeyPair]), for
+// which signatures can be forged too.
 func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
 	if stored == nil {
 		return nil, ErrInvalidFormat
@@ -199,6 +206,9 @@ func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
 	kpType, ok := FindStoredKeyType(stored, AllKeyPairTypes())
 	if !ok {
 		return nil, ErrInvalidKeyPairType
+	}
+	if err := checkAllowed(kpType); err != nil {
+		return nil, err
 	}
 
 	// Load key.
@@ -337,15 +347,20 @@ type Ed25519KeyPair struct {
 // valid sized privKey. Use LoadKeyPair for keys that are not known to be
 // valid: signing with a corrupted private key would leak it, so Sign rejects
 // private keys whose embedded public key does not match their seed, and
-// Verify rejects invalid public keys.
-func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) *Ed25519KeyPair {
+// Verify rejects invalid public keys. Its only error is [ErrNotAllowed], for
+// when the allow list does not allow Ed25519 (see [SetAllowedSuites]).
+func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) (*Ed25519KeyPair, error) {
+	if err := checkAllowed(KeyPairTypeEd25519); err != nil {
+		return nil, err
+	}
+
 	if len(pubKey) == 0 && len(privKey) == ed25519.PrivateKeySize {
 		pubKey = privKey.Public().(ed25519.PublicKey)
 	}
 	return &Ed25519KeyPair{
 		pubKey:  pubKey,
 		privKey: privKey,
-	}
+	}, nil
 }
 
 func (edkp *Ed25519KeyPair) Type() KeyPairType {

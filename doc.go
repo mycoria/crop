@@ -16,6 +16,19 @@
 // key exchanges and signatures stay secure against quantum computers: LiteV1
 // for light devices with a 128-bit target, SolidV1 with a 256-bit target.
 //
+// By default, crop accepts only post-quantum hybrid key exchanges and
+// signatures: its allow list starts with the algorithms of LiteV1 and SolidV1
+// ([DefaultAllowedSuites]), and every constructor and loader of a key
+// exchange, key maker, key pair, MAC handler or challenge returns
+// [ErrNotAllowed] for any other algorithm. Hashes ([Hash], [ValueHasher]) are
+// not on the list: a protocol that takes a hash name from a peer or from
+// storage checks it against the one it expects. A package that still needs the
+// classic algorithms allows them from an init function, which runs in its
+// tests too, with [AddAllowedSuites](ClassicV1), or [AddAllowedAlgorithms] for
+// single algorithms. A program sets a stricter list from main with
+// [SetAllowedSuites] or [SetAllowedAlgorithms]. The list is process-wide;
+// objects made before a change keep working.
+//
 // Crop validates what it receives and fails closed: an invalid key, MAC,
 // signature, challenge response or encoding returns an error.
 //
@@ -51,10 +64,12 @@
 //     known to be valid.
 //   - Check that a key pair has the type you expect, with [KeyPair.Type], and
 //     authenticate which [Suite] the peers use, e.g. by hashing its type names
-//     into what is signed. [LoadKeyPair] accepts every key pair type, so a
-//     store or a peer can hold old and new keys side by side; without these
-//     checks, an attacker can swap in a weaker key, or make both peers fall
-//     back to an older suite.
+//     into what is signed. [LoadKeyPair] accepts every key pair type that the
+//     allow list allows, so a store or a peer can hold old and new keys side
+//     by side; without these checks, an attacker can swap in a weaker key, or
+//     make both peers fall back to an older suite. The allow list rules this
+//     out only for the algorithms it does not allow, so allow no more than
+//     the program needs.
 //   - Check the name of a [Hash] that comes from a peer or from storage with
 //     [Hash.IsValid] before use: [Hash.New] returns nil for an unknown name,
 //     and [Hash.Digest] and [Hash.Verify] panic. The constructors of the other
