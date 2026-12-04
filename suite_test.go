@@ -1,24 +1,113 @@
 package crop
 
-import "testing"
+import (
+	"testing"
+)
 
-func TestDefaultSuite(t *testing.T) {
+// TestSuites pins the algorithms of every suite: peers that name the same
+// suite must get the same algorithms, so changing them needs the maintainer's
+// approval, and a new set of algorithms is a new suite version.
+func TestSuites(t *testing.T) {
 	t.Parallel()
 
-	if got := Default.KeyExchangeType(); got != KeyExchangeTypeX25519 || !got.IsValid() {
-		t.Fatalf("KeyExchangeType() = %q", got)
+	for _, tc := range []struct {
+		name  string
+		suite Suite
+		kx    KeyExchangeType
+		km    KeyMakerType
+		kp    KeyPairType
+		ch    ChallengeType
+		mac   MsgAuthCodeType
+	}{
+		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBlake3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBlake3},
+		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
+		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
+	} {
+		s := tc.suite
+		if got := s.KeyExchangeType(); got != tc.kx || !got.IsValid() {
+			t.Fatalf("%s: KeyExchangeType() = %q", tc.name, got)
+		}
+		if got := s.KeyMakerType(); got != tc.km || !got.IsValid() {
+			t.Fatalf("%s: KeyMakerType() = %q", tc.name, got)
+		}
+		if got := s.KeyPairType(); got != tc.kp || !got.IsValid() {
+			t.Fatalf("%s: KeyPairType() = %q", tc.name, got)
+		}
+		if got := s.ChallengeType(); got != tc.ch || !got.IsValid() {
+			t.Fatalf("%s: ChallengeType() = %q", tc.name, got)
+		}
+		if got := s.MsgAuthCodeType(); got != tc.mac || !got.IsValid() {
+			t.Fatalf("%s: MsgAuthCodeType() = %q", tc.name, got)
+		}
 	}
-	if got := Default.KeyMakerType(); got != KeyMakerTypeBlake3 || !got.IsValid() {
-		t.Fatalf("KeyMakerType() = %q", got)
+}
+
+// TestSuites_WorkTogether checks that the algorithms of each suite work
+// together in a protocol: a key exchange in both roles whose key maker feeds
+// the MAC handlers, a signature over the exchange messages, and a
+// challenge-response.
+func TestSuites_WorkTogether(t *testing.T) {
+	t.Parallel()
+
+	for name, suite := range map[string]Suite{"Default": Default, "LiteV1": LiteV1, "SolidV1": SolidV1} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			checkSuiteWorks(t, suite)
+		})
 	}
-	if got := Default.KeyPairType(); got != KeyPairTypeEd25519 || !got.IsValid() {
-		t.Fatalf("KeyPairType() = %q", got)
+}
+
+// checkSuiteWorks runs the algorithms of the suite together, as a protocol
+// does: a key exchange, MACs from its keys, a signature over the exchange
+// messages, and a challenge-response.
+func checkSuiteWorks(t *testing.T, suite Suite) {
+	t.Helper()
+
+	alice := newKeyExchange(t, suite.KeyExchangeType(), false)
+	bob := newKeyExchange(t, suite.KeyExchangeType(), true)
+	aliceMsg := mustExchangeMsg(t, alice)
+	bobKeys, err := bob.MakeKeys(aliceMsg, suite.KeyMakerType())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := Default.ChallengeType(); got != ChallengeTypeContextHashBl3 || !got.IsValid() {
-		t.Fatalf("ChallengeType() = %q", got)
+	bobMsg := mustExchangeMsg(t, bob)
+	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := Default.MsgAuthCodeType(); got != MsgAuthCodeTypeHMACBlake3 || !got.IsValid() {
-		t.Fatalf("MsgAuthCodeType() = %q", got)
+
+	aliceMAC, err := NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), aliceKeys, "suite test", "alice", "bob", NewStrictSequenceChecker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobMAC, err := NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), bobKeys, "suite test", "bob", "alice", NewStrictSequenceChecker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bobMAC.Verify("hello", []byte("hi bob"), mustSign(t, aliceMAC, "hello", []byte("hi bob"))); err != nil {
+		t.Fatalf("MAC from the shared keys does not verify: %v", err)
+	}
+
+	signer := mustNewKeyPair(t, suite.KeyPairType())
+	// Sign a context, both exchange messages and the peer, hashed field by
+	// field, as doc.go tells protocols to.
+	vh := NewValueHasher(SHA2_512.New())
+	vh.AddString("crop suite test")
+	vh.Add(aliceMsg)
+	vh.Add(bobMsg)
+	vh.AddString("bob")
+	transcript := vh.Sum(nil)
+	if err := signer.ToPublic().Verify(transcript, mustSignWith(t, signer, transcript)); err != nil {
+		t.Fatalf("signature over the exchange messages does not verify: %v", err)
+	}
+
+	requester, responder := newChallengePair(t, suite.ChallengeType())
+	response, err := responder.MakeResponse(requester.GetChallenge())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requester.CheckResponse(response); err != nil {
+		t.Fatalf("challenge response rejected: %v", err)
 	}
 }
 

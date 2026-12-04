@@ -23,7 +23,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 
 | File | What it holds |
 |---|---|
-| `suite.go` | `Suite`: the algorithms used together; `Default` |
+| `suite.go` | `Suite`: the algorithms used together; `Default`, `LiteV1` and `SolidV1` |
 | `hash.go` | `Hash` names, `Digest`/`Verify`, `ValueHasher` (field-separated hashing) |
 | `keymaker.go` | `KeyMaker`: key derivation (BLAKE3, HKDF-SHA512) |
 | `key_exchange.go` | `KeyExchange`: key agreement (X25519; ML-KEM hybrids through HPKE) |
@@ -140,7 +140,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   own:
   - the existing vectors in `vectors_test.go` (adding vectors for a new algorithm is fine);
   - the `retract` block in `go.mod` (retracting a version is a release decision);
-  - the algorithms of `Default` (changing them changes what every user negotiates);
+  - the algorithms of a suite (`Default`, `LiteV1`, `SolidV1`): peers that name the same
+    suite must get the same algorithms, so a new set of algorithms is a new suite version;
   - removing an algorithm or changing its type name (both break stored keys and peers);
   - committed Claude Code configuration other than skills: `.mcp.json`, every file under
     `.claude/` outside `.claude/skills/`, such as `settings.json` or a subagent in

@@ -9,8 +9,11 @@
 //   - challenge-response: [Challenge];
 //   - key storage: [StoredKey].
 //
-// A [Suite] names the algorithms that a protocol uses together, and [Default]
-// is the recommended one.
+// A [Suite] names the algorithms that a protocol uses together. [Default] uses
+// classical algorithms only. [LiteV1] and [SolidV1] pair post-quantum
+// algorithms with classical ones, so that their key exchanges and signatures
+// stay secure against quantum computers: LiteV1 for light devices with a
+// 128-bit target, SolidV1 with a 256-bit target.
 //
 // Crop validates what it receives and fails closed: an invalid key, MAC,
 // signature, challenge response or encoding returns an error.

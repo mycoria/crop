@@ -122,6 +122,58 @@ func ExampleNewKeyPair() {
 	// verifier can sign: false
 }
 
+// With a KEM key exchange, such as SolidV1's, one peer initiates and the other
+// responds to the initiator's message, and both end with the same keys. A real
+// protocol must authenticate both messages (see the package documentation).
+func ExampleNewKeyExchangeResponder() {
+	suite := crop.SolidV1
+
+	alice, err := crop.NewKeyExchange(suite.KeyExchangeType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	bob, err := crop.NewKeyExchangeResponder(suite.KeyExchangeType())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Alice sends her public key; Bob makes his keys from it and replies with
+	// the ciphertext that only Alice can open.
+	aliceMsg, err := alice.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+	bobKeys, err := bob.MakeKeys(aliceMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer bobKeys.Burn()
+	bobMsg, err := bob.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer aliceKeys.Burn()
+
+	aliceKey, err := aliceKeys.DeriveKey("example", "session", 32)
+	if err != nil {
+		log.Fatal(err)
+	}
+	bobKey, err := bobKeys.DeriveKey("example", "session", 32)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("same key:", subtle.ConstantTimeCompare(aliceKey, bobKey) == 1)
+	fmt.Println("message sizes:", len(aliceMsg), len(bobMsg))
+
+	// Output:
+	// same key: true
+	// message sizes: 1665 1665
+}
+
 // A signature context binds every signature of a key to one use of it, so
 // that a signature made for one use is not valid for another. The options are
 // not stored with the key: the verifier sets the same context after loading.
