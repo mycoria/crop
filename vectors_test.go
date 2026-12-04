@@ -12,6 +12,7 @@ package crop
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"encoding/hex"
 	"reflect"
 	"testing"
@@ -340,3 +341,101 @@ func TestVectors_StoredKey(t *testing.T) {
 		})
 	}
 }
+
+// TestVectors_Ed25519StoredKey pins that a real Ed25519 key stored as text,
+// CBOR or JSON loads as the same key, signs as RFC 8032 specifies and exports
+// to the same bytes, so that keys stored by earlier versions keep working. The
+// key is RFC 8032, Section 7.1, TEST 2; TestVectors_StoredKey pins only the
+// encodings, with bytes that are not a valid key.
+func TestVectors_Ed25519StoredKey(t *testing.T) {
+	t.Parallel()
+
+	const (
+		public    = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+		message   = "72"
+		signature = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da" +
+			"085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+	)
+
+	for _, v := range []struct {
+		name             string
+		private          bool
+		text, cbor, json string
+	}{
+		{
+			name: "public",
+			text: "Ed25519:public:586Z7H2vpX9qNhN2T4e9Utugie3ogjbxzGaMtM3E6HR5",
+			cbor: "a261746745643235353139616b58203d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+			json: `{"t":"Ed25519","k":"PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="}`,
+		},
+		{
+			name:    "private",
+			private: true,
+			text:    "Ed25519:private:2Y4QjyJVZf9tTmTPP1SY9ACpFYTo7brW9iCQ8SunQht5yQ2r1U9KsVv5aMsCGnzj3NR8KG9P3NY7FKBiYbbTJ2no",
+			cbor: "a3617467456432353531396170f5616b58404ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb" +
+				"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+			json: `{"t":"Ed25519","p":true,"k":"TM0Imyj/ltqdtsNG7BFOD1uKMZ81q6Yk2oz27U+4pvs9QBfD6EOJWpK3CqdNG368nJgszy7ElozAzVXxKvRmDA=="}`,
+		},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			t.Parallel()
+
+			for format, load := range map[string]func() (*StoredKey, error){
+				"text": func() (*StoredKey, error) { return LoadKeyFromText(v.text) },
+				"CBOR": func() (*StoredKey, error) { return LoadKeyFromBytes(mustHex(t, v.cbor)) },
+				"JSON": func() (*StoredKey, error) { return LoadKeyFromJSON([]byte(v.json)) },
+			} {
+				stored, err := load()
+				if err != nil {
+					t.Fatalf("load %s vector: %v", format, err)
+				}
+				kp, err := LoadKeyPair(stored)
+				if err != nil {
+					t.Fatalf("LoadKeyPair from %s: %v", format, err)
+				}
+				if kp.HasPrivate() != v.private {
+					t.Fatalf("%s: HasPrivate() = %v, want %v", format, kp.HasPrivate(), v.private)
+				}
+				if pub, ok := kp.PublicKey().(ed25519.PublicKey); !ok || !bytes.Equal(pub, mustHex(t, public)) {
+					t.Fatalf("%s: public key %x, want %s", format, kp.PublicKey(), public)
+				}
+
+				if v.private {
+					sig, err := kp.Sign(mustHex(t, message))
+					if err != nil {
+						t.Fatalf("%s: Sign: %v", format, err)
+					}
+					if !bytes.Equal(sig, mustHex(t, signature)) {
+						t.Fatalf("%s: signature %x, want %s", format, sig, signature)
+					}
+				}
+				if err := kp.Verify(mustHex(t, message), mustHex(t, signature)); err != nil {
+					t.Fatalf("%s: Verify: %v", format, err)
+				}
+
+				exported, err := kp.Export()
+				if err != nil {
+					t.Fatalf("%s: Export: %v", format, err)
+				}
+				if got := exported.Text(); got != v.text {
+					t.Fatalf("%s: exports as text %s, want %s", format, got, v.text)
+				}
+				cbor, err := exported.Bytes()
+				if err != nil {
+					t.Fatalf("%s: Bytes: %v", format, err)
+				}
+				if !bytes.Equal(cbor, mustHex(t, v.cbor)) {
+					t.Fatalf("%s: exports as CBOR %x, want %s", format, cbor, v.cbor)
+				}
+				json, err := exported.JSON()
+				if err != nil {
+					t.Fatalf("%s: JSON: %v", format, err)
+				}
+				if string(json) != v.json {
+					t.Fatalf("%s: exports as JSON %s, want %s", format, json, v.json)
+				}
+			}
+		})
+	}
+}
+

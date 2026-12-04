@@ -22,18 +22,34 @@ func TestDefaultSuite(t *testing.T) {
 	}
 }
 
+// TestTypeStrings pins every type name as a literal. The names are part of
+// the wire formats: stored keys carry them, and programs send them to peers
+// and hash them into identifiers, so a renamed constant must fail a test.
 func TestTypeStrings(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct{ got, want string }{
-		{BLAKE3.String(), string(BLAKE3)},
-		{SHA2_256.String(), string(SHA2_256)},
-		{KeyExchangeTypeX25519.String(), string(KeyExchangeTypeX25519)},
-		{KeyMakerTypeBlake3.String(), string(KeyMakerTypeBlake3)},
-		{KeyPairTypeEd25519.String(), string(KeyPairTypeEd25519)},
-		{ChallengeTypeContextHashBl3.String(), string(ChallengeTypeContextHashBl3)},
-		{MsgAuthCodeTypeHMACBlake3.String(), string(MsgAuthCodeTypeHMACBlake3)},
-		{MsgAuthCodeTypeBlake3.String(), string(MsgAuthCodeTypeBlake3)},
+		{SHA2_224.String(), "SHA2_224"},
+		{SHA2_256.String(), "SHA2_256"},
+		{SHA2_384.String(), "SHA2_384"},
+		{SHA2_512.String(), "SHA2_512"},
+		{SHA2_512_224.String(), "SHA2_512_224"},
+		{SHA2_512_256.String(), "SHA2_512_256"},
+		{SHA3_224.String(), "SHA3_224"},
+		{SHA3_256.String(), "SHA3_256"},
+		{SHA3_384.String(), "SHA3_384"},
+		{SHA3_512.String(), "SHA3_512"},
+		{BLAKE2s_256.String(), "BLAKE2s_256"},
+		{BLAKE2b_256.String(), "BLAKE2b_256"},
+		{BLAKE2b_384.String(), "BLAKE2b_384"},
+		{BLAKE2b_512.String(), "BLAKE2b_512"},
+		{BLAKE3.String(), "BLAKE3"},
+		{KeyExchangeTypeX25519.String(), "X25519"},
+		{KeyMakerTypeBlake3.String(), "BLAKE3"},
+		{KeyPairTypeEd25519.String(), "Ed25519"},
+		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
+		{MsgAuthCodeTypeHMACBlake3.String(), "HMAC-BLAKE3"},
+		{MsgAuthCodeTypeBlake3.String(), "BLAKE3"},
 	} {
 		if tc.got != tc.want {
 			t.Fatalf("String() = %q, want %q", tc.got, tc.want)
