@@ -4,13 +4,17 @@ package crop
 
 import (
 	"bytes"
+	"crypto/fips140"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"math"
 	mathRand "math/rand"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -62,11 +66,6 @@ func TestAuthCode_SignVerify_Simple(t *testing.T) {
 func TestAuthCode_SignVerify_Randomized_BothDirections(t *testing.T) {
 	t.Parallel()
 
-	acts := []MsgAuthCodeType{
-		MsgAuthCodeTypeHMACBlake3,
-		MsgAuthCodeTypeBlake3,
-	}
-
 	type entry struct {
 		id   string
 		data []byte
@@ -75,7 +74,7 @@ func TestAuthCode_SignVerify_Randomized_BothDirections(t *testing.T) {
 
 	const messages = 64
 
-	for _, act := range acts {
+	for _, act := range allAuthCodeTypes {
 		t.Run(string(act), func(t *testing.T) {
 			t.Parallel()
 
@@ -364,22 +363,41 @@ func TestNewAuthCodeHandler_Validation(t *testing.T) {
 		valid      bool
 		wantErr    error
 	}{
-		{name: "hmac valid", act: MsgAuthCodeTypeHMACBlake3, signKey: key[:macMinKeySize], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), valid: true},
-		{name: "hmac empty sign key", act: MsgAuthCodeTypeHMACBlake3, signKey: nil, verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
-		{name: "hmac short sign key", act: MsgAuthCodeTypeHMACBlake3, signKey: key[:macMinKeySize-1], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
-		{name: "hmac short verify key", act: MsgAuthCodeTypeHMACBlake3, signKey: key, verifyKey: otherKey[:macMinKeySize-1], seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
-		{name: "hmac zero sign key", act: MsgAuthCodeTypeHMACBlake3, signKey: make([]byte, 32), verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
-		{name: "hmac zero verify key", act: MsgAuthCodeTypeHMACBlake3, signKey: key, verifyKey: make([]byte, 100), seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
-		{name: "hmac equal keys", act: MsgAuthCodeTypeHMACBlake3, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker()},
-		{name: "hmac zero-padded equivalent keys", act: MsgAuthCodeTypeHMACBlake3, signKey: key[:macMinKeySize], verifyKey: append(bytes.Clone(key[:macMinKeySize]), 0, 0), seqChecker: NewStrictSequenceChecker()},
-		{name: "hmac hashed equivalent keys", act: MsgAuthCodeTypeHMACBlake3, signKey: bytes.Repeat(key, 3), verifyKey: BLAKE3.Digest(bytes.Repeat(key, 3)), seqChecker: NewStrictSequenceChecker()},
-		{name: "blake3 valid", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), valid: true},
-		{name: "blake3 short sign key", act: MsgAuthCodeTypeBlake3, signKey: key[:31], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
-		{name: "blake3 long verify key", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: make([]byte, 33), seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
-		{name: "blake3 zero sign key", act: MsgAuthCodeTypeBlake3, signKey: make([]byte, 32), verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
-		{name: "blake3 zero verify key", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: make([]byte, 32), seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
-		{name: "blake3 equal keys", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker()},
-		{name: "missing sequence checker", act: MsgAuthCodeTypeBlake3, signKey: key, verifyKey: otherKey},
+		{name: "hmac valid", act: MsgAuthCodeTypeHMACBLAKE3, signKey: key[:macMinKeySize], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), valid: true},
+		{name: "hmac empty sign key", act: MsgAuthCodeTypeHMACBLAKE3, signKey: nil, verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac short sign key", act: MsgAuthCodeTypeHMACBLAKE3, signKey: key[:macMinKeySize-1], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac short verify key", act: MsgAuthCodeTypeHMACBLAKE3, signKey: key, verifyKey: otherKey[:macMinKeySize-1], seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac zero sign key", act: MsgAuthCodeTypeHMACBLAKE3, signKey: make([]byte, 32), verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
+		{name: "hmac zero verify key", act: MsgAuthCodeTypeHMACBLAKE3, signKey: key, verifyKey: make([]byte, 100), seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
+		{name: "hmac equal keys", act: MsgAuthCodeTypeHMACBLAKE3, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker()},
+		{name: "hmac zero-padded equivalent keys", act: MsgAuthCodeTypeHMACBLAKE3, signKey: key[:macMinKeySize], verifyKey: append(bytes.Clone(key[:macMinKeySize]), 0, 0), seqChecker: NewStrictSequenceChecker()},
+		{name: "hmac hashed equivalent keys", act: MsgAuthCodeTypeHMACBLAKE3, signKey: bytes.Repeat(key, 3), verifyKey: BLAKE3.Digest(bytes.Repeat(key, 3)), seqChecker: NewStrictSequenceChecker()},
+		// HMAC-BLAKE3 hashes both 100 and 101 byte keys, as BLAKE3 has a
+		// 64-byte block, so a trailing zero byte makes them differ.
+		{name: "hmac 100 and 101 byte keys", act: MsgAuthCodeTypeHMACBLAKE3, signKey: bytes.Repeat(key, 4)[:100], verifyKey: append(bytes.Repeat(key, 4)[:100], 0), seqChecker: NewStrictSequenceChecker(), valid: true},
+		{name: "hmac-sha512 valid", act: MsgAuthCodeTypeHMACSHA512, signKey: key[:hmacSHA512MinKeySize], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), valid: true},
+		{name: "hmac-sha512 short sign key", act: MsgAuthCodeTypeHMACSHA512, signKey: key[:hmacSHA512MinKeySize-1], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac-sha512 short verify key", act: MsgAuthCodeTypeHMACSHA512, signKey: key, verifyKey: otherKey[:hmacSHA512MinKeySize-1], seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "hmac-sha512 zero sign key", act: MsgAuthCodeTypeHMACSHA512, signKey: make([]byte, 32), verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
+		{name: "hmac-sha512 zero verify key", act: MsgAuthCodeTypeHMACSHA512, signKey: key, verifyKey: make([]byte, 200), seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
+		{name: "hmac-sha512 equal keys", act: MsgAuthCodeTypeHMACSHA512, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker(), wantErr: errKeysMustDiffer},
+		// HMAC-SHA512 hashes keys longer than its 128-byte block with SHA-512.
+		{name: "hmac-sha512 hashed equivalent keys", act: MsgAuthCodeTypeHMACSHA512, signKey: bytes.Repeat(key, 5)[:129], verifyKey: SHA512.Digest(bytes.Repeat(key, 5)[:129]), seqChecker: NewStrictSequenceChecker(), wantErr: errKeysMustDiffer},
+		// HMAC-SHA512 zero-pads keys up to its 128-byte block, so a trailing
+		// zero byte on a 100-byte key gives an equivalent key.
+		{name: "hmac-sha512 zero-padded equivalent keys", act: MsgAuthCodeTypeHMACSHA512, signKey: bytes.Repeat(key, 4)[:100], verifyKey: append(bytes.Repeat(key, 4)[:100], 0), seqChecker: NewStrictSequenceChecker(), wantErr: errKeysMustDiffer},
+		// A key of exactly the 128-byte block is padded, not hashed: one that
+		// ends in a zero byte equals its 127-byte prefix, and differs from
+		// its own digest.
+		{name: "hmac-sha512 block-size key and its zero-padded prefix", act: MsgAuthCodeTypeHMACSHA512, signKey: append(bytes.Repeat(key, 5)[:127], 0), verifyKey: bytes.Repeat(key, 5)[:127], seqChecker: NewStrictSequenceChecker(), wantErr: errKeysMustDiffer},
+		{name: "hmac-sha512 block-size key and its digest", act: MsgAuthCodeTypeHMACSHA512, signKey: bytes.Repeat(key, 5)[:128], verifyKey: SHA512.Digest(bytes.Repeat(key, 5)[:128]), seqChecker: NewStrictSequenceChecker(), valid: true},
+		{name: "blake3 valid", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), valid: true},
+		{name: "blake3 short sign key", act: MsgAuthCodeTypeBLAKE3, signKey: key[:31], verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "blake3 long verify key", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: make([]byte, 33), seqChecker: NewStrictSequenceChecker(), wantErr: ErrInvalidKeySize},
+		{name: "blake3 zero sign key", act: MsgAuthCodeTypeBLAKE3, signKey: make([]byte, 32), verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
+		{name: "blake3 zero verify key", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: make([]byte, 32), seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
+		{name: "blake3 equal keys", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker()},
+		{name: "missing sequence checker", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: otherKey},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -405,7 +423,7 @@ func TestNewAuthCodeHandler_Validation(t *testing.T) {
 func TestAuthCode_RejectsNonCanonicalSequence(t *testing.T) {
 	t.Parallel()
 
-	signer, verifier := newMACPair(t, MsgAuthCodeTypeBlake3, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+	signer, verifier := newMACPair(t, MsgAuthCodeTypeBLAKE3, NewLooseSequenceChecker(), NewLooseSequenceChecker())
 
 	mac := mustSign(t, signer, "ctx", []byte("data"))
 	seq, seqSize := binary.Uvarint(mac)
@@ -433,7 +451,7 @@ func TestAuthCode_MaxSequenceNumber(t *testing.T) {
 	for _, act := range allAuthCodeTypes {
 		signer, verifier := newMACPair(t, act, fixedSequenceChecker(math.MaxUint64), fixedSequenceChecker(math.MaxUint64))
 		mac := mustSign(t, signer, "ctx", []byte("data"))
-		if want := binary.MaxVarintLen64 + macNonceSize + 32; len(mac) != want {
+		if want := binary.MaxVarintLen64 + macNonceSize + verifier.(*HashBasedMAC).verifier.Size(); len(mac) != want {
 			t.Fatalf("%s: mac len %d, want %d", act, len(mac), want)
 		}
 		if err := verifier.Verify("ctx", []byte("data"), mac); err != nil {
@@ -509,8 +527,9 @@ func TestAuthCode_RejectsReflectedMAC(t *testing.T) {
 // parties are prefixed with the type name, and renaming a type changes every
 // key derived for it. Add a pin for every new MAC type.
 var typedParties = map[MsgAuthCodeType][2]string{
-	MsgAuthCodeTypeHMACBlake3: {"HMAC-BLAKE3 alice", "HMAC-BLAKE3 bob"},
-	MsgAuthCodeTypeBlake3:     {"BLAKE3 alice", "BLAKE3 bob"},
+	MsgAuthCodeTypeHMACBLAKE3: {"HMAC-BLAKE3 alice", "HMAC-BLAKE3 bob"},
+	MsgAuthCodeTypeBLAKE3:     {"BLAKE3 alice", "BLAKE3 bob"},
+	MsgAuthCodeTypeHMACSHA512: {"HMAC-SHA512 alice", "HMAC-SHA512 bob"},
 }
 
 // TestNewAuthCodeHandlerFromKeyMaker checks that two peers each deriving
@@ -521,7 +540,7 @@ func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 	t.Parallel()
 
 	for _, act := range allAuthCodeTypes {
-		km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+		km, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 		if err != nil {
 			t.Fatalf("%s: NewKeyMaker: %v", act, err)
 		}
@@ -597,7 +616,7 @@ func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 
 	for _, act := range allAuthCodeTypes {
 		// A burned key maker fails at the first key, the sign key.
-		burned, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+		burned, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 		if err != nil {
 			t.Fatalf("%s: NewKeyMaker: %v", act, err)
 		}
@@ -609,7 +628,7 @@ func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 		// A key maker that fails at one key only: the sign key, then the
 		// verify key.
 		for _, failParty := range typedParties[act] {
-			km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+			km, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 			if err != nil {
 				t.Fatalf("%s: NewKeyMaker: %v", act, err)
 			}
@@ -669,13 +688,125 @@ func TestAuthCode_ChecksumBeforeSequence(t *testing.T) {
 			signer, verifier := newMACPair(t, act, newChecker(), newChecker())
 
 			// A forged MAC with the highest sequence number and a zero nonce and checksum.
-			forged := append(binary.AppendUvarint(nil, math.MaxUint64), make([]byte, macNonceSize+32)...)
+			checksumSize := verifier.(*HashBasedMAC).verifier.Size()
+			forged := append(binary.AppendUvarint(nil, math.MaxUint64), make([]byte, macNonceSize+checksumSize)...)
 			if err := verifier.Verify("ctx", []byte("data"), forged); !errors.Is(err, ErrChecksumMismatch) {
 				t.Fatalf("%s/%s: expected checksum mismatch for forged mac, got: %v", act, name, err)
 			}
 			if err := verifier.Verify("ctx", []byte("data"), mustSign(t, signer, "ctx", []byte("data"))); err != nil {
 				t.Fatalf("%s/%s: valid mac rejected after forged mac: %v", act, name, err)
 			}
+		}
+	}
+}
+
+// TestAuthCode_BurnDuringUse checks that burning a MAC handler while it signs
+// and verifies has no data race, and that every call either works or fails
+// with ErrBurned. Run with -race.
+func TestAuthCode_BurnDuringUse(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		t.Run(string(act), func(t *testing.T) {
+			t.Parallel()
+
+			// The loose checker accepts the pre-signed MACs in any order, as
+			// all 64 fit into its window; a strict checker would reject the
+			// ones that arrive late.
+			signer, verifier := newMACPair(t, act, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+			macs := make([][]byte, 64)
+			for i := range macs {
+				macs[i] = mustSign(t, signer, "ctx", []byte("data"))
+			}
+
+			var wg sync.WaitGroup
+			for _, mac := range macs {
+				wg.Go(func() {
+					if err := verifier.Verify("ctx", []byte("data"), mac); err != nil && !errors.Is(err, ErrBurned) {
+						t.Errorf("Verify during Burn: %v", err)
+					}
+					if _, err := signer.Sign("ctx", []byte("data")); err != nil && !errors.Is(err, ErrBurned) {
+						t.Errorf("Sign during Burn: %v", err)
+					}
+				})
+			}
+			wg.Go(verifier.Burn)
+			wg.Go(signer.Burn)
+			wg.Wait()
+		})
+	}
+}
+
+// TestHMACSHA512_RFC4231 checks that an HMAC-SHA512 handler computes HMAC with
+// SHA-512, against the test cases of RFC 4231 whose key is long enough for
+// it: 6 and 7, whose 131-byte key HMAC first hashes.
+func TestHMACSHA512_RFC4231(t *testing.T) {
+	t.Parallel()
+
+	key := bytes.Repeat([]byte{0xaa}, 131)
+	for _, v := range []struct {
+		data, want string
+	}{
+		{
+			data: "Test Using Larger Than Block-Size Key - Hash Key First",
+			want: "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f352" +
+				"6b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+		},
+		{
+			data: "This is a test using a larger than block-size key and a larger than block-size data. " +
+				"The key needs to be hashed before being used by the HMAC algorithm.",
+			want: "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944" +
+				"b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58",
+		},
+	} {
+		handler, err := NewAuthCodeHandler(MsgAuthCodeTypeHMACSHA512, key, testVerifyKey, NewStrictSequenceChecker())
+		if err != nil {
+			t.Fatalf("NewAuthCodeHandler: %v", err)
+		}
+		signer := handler.(*HashBasedMAC).signer
+		signer.Write([]byte(v.data)) // Writing to a hash never returns an error.
+		if got := signer.Sum(nil); !bytes.Equal(got, mustHex(t, v.want)) {
+			t.Fatalf("HMAC-SHA512(%q)\n got: %x\nwant: %s", v.data, got, v.want)
+		}
+	}
+}
+
+// TestHMACBLAKE3_FIPS140OnlyMode checks that making an HMAC-BLAKE3 handler
+// fails with an error in Go's FIPS 140-only mode, in which crypto/hmac panics
+// for BLAKE3, so that a peer that picks the MAC type cannot crash the program,
+// and that HMAC-SHA512 still works there. GODEBUG=fips140=only takes effect
+// only at startup, so the test runs itself again in that mode.
+func TestHMACBLAKE3_FIPS140OnlyMode(t *testing.T) {
+	t.Parallel()
+
+	const childEnv = "CROP_TEST_FIPS140_ONLY_CHILD"
+	if !fips140.Enforced() {
+		if os.Getenv(childEnv) != "" {
+			t.Fatal("the test process does not run in FIPS 140-only mode")
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v") //nolint:gosec // Runs this test binary again.
+		cmd.Env = append(os.Environ(), "GODEBUG=fips140=only", childEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		// Require the PASS line, so that a child that runs no test fails.
+		if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+			t.Fatalf("in FIPS 140-only mode: %v\n%s", err, out)
+		}
+		return
+	}
+
+	signKey, verifyKey := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	keyMaker, err := NewKeyMaker(KeyMakerTypeHKDFSHA512, bytes.Repeat([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, act := range []MsgAuthCodeType{MsgAuthCodeTypeHMACBLAKE3, MsgAuthCodeTypeHMACSHA512} {
+		_, errKeys := NewAuthCodeHandler(act, signKey, verifyKey, NewLooseSequenceChecker())
+		_, errKeyMaker := NewAuthCodeHandlerFromKeyMaker(act, keyMaker, "test", "a", "b", NewLooseSequenceChecker())
+		switch {
+		case act == MsgAuthCodeTypeHMACSHA512 && (errKeys != nil || errKeyMaker != nil):
+			t.Errorf("%s: got %v and %v, want no errors", act, errKeys, errKeyMaker)
+		case act == MsgAuthCodeTypeHMACBLAKE3 && (!errors.Is(errKeys, errHMACBLAKE3FIPS140Only) || !errors.Is(errKeyMaker, errHMACBLAKE3FIPS140Only)):
+			t.Errorf("%s: got %v and %v, want errHMACBLAKE3FIPS140Only", act, errKeys, errKeyMaker)
 		}
 	}
 }

@@ -7,28 +7,30 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 
 	"github.com/mycoria/crop"
 )
 
-// Two peers agree on keys with the default suite, and then exchange messages
+// Two peers agree on keys with the LiteV1 suite, and then exchange messages
 // that only the other peer can verify, once.
 func Example() {
-	suite := crop.Default
+	suite := crop.LiteV1
 
-	// Each peer starts a key exchange and sends its exchange message to the
-	// other. A real protocol must authenticate these messages: an
-	// unauthenticated key exchange is open to a man in the middle. With
-	// signatures, each peer signs both exchange messages, the identity of the
-	// other peer and a context unique to the protocol with its KeyPair (see
-	// the package documentation).
+	// Alice starts the key exchange as the initiator and sends Bob her
+	// exchange message; Bob, the responder, makes his keys from it and replies
+	// with his exchange message. This order works for every suite. A real
+	// protocol must authenticate these messages: an unauthenticated key
+	// exchange is open to a man in the middle. With signatures, each peer signs
+	// both exchange messages, the identity of the other peer and a context
+	// unique to the protocol with its KeyPair (see the package documentation).
 	alice, err := crop.NewKeyExchange(suite.KeyExchangeType())
 	if err != nil {
 		log.Fatal(err)
 	}
-	bob, err := crop.NewKeyExchange(suite.KeyExchangeType())
+	bob, err := crop.NewKeyExchangeResponder(suite.KeyExchangeType())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -36,22 +38,22 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	bobMsg, err := bob.ExchangeMsg()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// Each peer turns the other's exchange message into the same key maker.
-	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer aliceKeys.Burn()
 	bobKeys, err := bob.MakeKeys(aliceMsg, suite.KeyMakerType())
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer bobKeys.Burn()
+	bobMsg, err := bob.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Alice turns Bob's reply into the same key maker.
+	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer aliceKeys.Burn()
 
 	// Each peer derives its MAC handler, passing its own name as the local
 	// party, so that the two directions use different keys.
@@ -83,7 +85,7 @@ func Example() {
 // A signer shares its public key in the text format; a verifier loads it,
 // which validates the key, and checks signatures with it.
 func ExampleNewKeyPair() {
-	signer, err := crop.NewKeyPair(crop.Default.KeyPairType())
+	signer, err := crop.NewKeyPair(crop.LiteV1.KeyPairType())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -98,7 +100,7 @@ func ExampleNewKeyPair() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	text := stored.Text() // "Ed25519:public:<base58>"
+	text := stored.Text() // "MLDSA65-Ed25519-SHA512:public:<base58>"
 
 	// Load it on the verifying side.
 	loaded, err := crop.LoadKeyFromText(text)
@@ -110,13 +112,130 @@ func ExampleNewKeyPair() {
 		log.Fatal(err)
 	}
 	fmt.Println("signature valid:", verifier.Verify([]byte("release v1.2.3"), sig) == nil)
-	fmt.Println("valid for other data:", verifier.Verify([]byte("release v1.2.4"), sig) == nil)
+	err = verifier.Verify([]byte("release v1.2.4"), sig)
+	fmt.Println("invalid for other data:", errors.Is(err, crop.ErrSignatureInvalid))
 	fmt.Println("verifier can sign:", verifier.HasPrivate())
 
 	// Output:
 	// signature valid: true
-	// valid for other data: false
+	// invalid for other data: true
 	// verifier can sign: false
+}
+
+// With a KEM key exchange, such as SolidV1's, one peer initiates and the other
+// responds to the initiator's message, and both end with the same keys. A real
+// protocol must authenticate both messages (see the package documentation).
+func ExampleNewKeyExchangeResponder() {
+	suite := crop.SolidV1
+
+	alice, err := crop.NewKeyExchange(suite.KeyExchangeType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	bob, err := crop.NewKeyExchangeResponder(suite.KeyExchangeType())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Alice sends her public key; Bob makes his keys from it and replies with
+	// the ciphertext that only Alice can open.
+	aliceMsg, err := alice.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+	bobKeys, err := bob.MakeKeys(aliceMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer bobKeys.Burn()
+	bobMsg, err := bob.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer aliceKeys.Burn()
+
+	aliceKey, err := aliceKeys.DeriveKey("example", "session", 32)
+	if err != nil {
+		log.Fatal(err)
+	}
+	bobKey, err := bobKeys.DeriveKey("example", "session", 32)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("same key:", subtle.ConstantTimeCompare(aliceKey, bobKey) == 1)
+	fmt.Println("message sizes:", len(aliceMsg), len(bobMsg))
+
+	// Output:
+	// same key: true
+	// message sizes: 1665 1665
+}
+
+// A package that still uses the classic algorithms allows them in an init
+// function, as the default allow list holds only the post-quantum suites.
+func ExampleAddAllowedSuites() {
+	// In a package, this goes into func init(), which runs in its tests too.
+	if err := crop.AddAllowedSuites(crop.ClassicV1); err != nil {
+		log.Fatal(err)
+	}
+
+	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("key pair:", signer.Type())
+
+	// Output:
+	// key pair: Ed25519
+}
+
+// A signature context binds every signature of a key to one use of it, so
+// that a signature made for one use is not valid for another. The options are
+// not stored with the key: the verifier sets the same context after loading.
+func ExampleWithSignatureOptions() {
+	key, err := crop.NewKeyPair(crop.LiteV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer key.Burn()
+	releaseCtx := crop.SignatureOptions{Context: []byte("example.org release signing")}
+	signer, err := crop.WithSignatureOptions(key, releaseCtx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	sig, err := signer.Sign([]byte("release v1.2.3"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// The verifier loads the public key and sets the context of the use.
+	stored, err := signer.ToPublic().Export()
+	if err != nil {
+		log.Fatal(err)
+	}
+	loaded, err := crop.LoadKeyPair(stored)
+	if err != nil {
+		log.Fatal(err)
+	}
+	verifier, err := crop.WithSignatureOptions(loaded, releaseCtx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	loginVerifier, err := crop.WithSignatureOptions(loaded, crop.SignatureOptions{Context: []byte("example.org login")})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("valid release signature:", verifier.Verify([]byte("release v1.2.3"), sig) == nil)
+	fmt.Println("valid login signature:", loginVerifier.Verify([]byte("release v1.2.3"), sig) == nil)
+	fmt.Println("valid without context:", loaded.Verify([]byte("release v1.2.3"), sig) == nil)
+
+	// Output:
+	// valid release signature: true
+	// valid login signature: false
+	// valid without context: false
 }
 
 // A peer proves to another that it knows the secret they share, without sending
@@ -129,11 +248,11 @@ func ExampleNewChallenge() {
 	purpose := "unlock " + secret
 
 	// Each side passes its own context first.
-	door, err := crop.NewChallenge(crop.Default.ChallengeType(), purpose, "door", "phone")
+	door, err := crop.NewChallenge(crop.LiteV1.ChallengeType(), purpose, "door", "phone")
 	if err != nil {
 		log.Fatal(err)
 	}
-	phone, err := crop.NewChallenge(crop.Default.ChallengeType(), purpose, "phone", "door")
+	phone, err := crop.NewChallenge(crop.LiteV1.ChallengeType(), purpose, "phone", "door")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -154,7 +273,7 @@ func ExampleNewChallenge() {
 // A key maker derives independent keys for different purposes from the same
 // key material.
 func ExampleNewKeyMaker() {
-	km, err := crop.NewKeyMaker(crop.Default.KeyMakerType(), crop.NewSecret(32))
+	km, err := crop.NewKeyMaker(crop.LiteV1.KeyMakerType(), crop.NewSecret(32))
 	if err != nil {
 		log.Fatal(err)
 	}

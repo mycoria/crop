@@ -12,14 +12,31 @@ import (
 type ChallengeType string
 
 const (
-	// ChallengeTypeContextHashBl3 uses context-bound hashing with BLAKE3.
+	// ChallengeTypeContextHashBLAKE3 uses context-bound hashing with BLAKE3.
+	ChallengeTypeContextHashBLAKE3 ChallengeType = "context-hash-blake3"
+	// ChallengeTypeContextHashSHA512 uses context-bound hashing with SHA-512,
+	// of the SHA-2 family (FIPS 180-4).
+	ChallengeTypeContextHashSHA512 ChallengeType = "context-hash-sha512"
+
+	// TODO(v2): remove ChallengeTypeContextHashBl3 and its value — crop's v2
+	// release.
+
+	// ChallengeTypeContextHashBl3 is ChallengeTypeContextHashBLAKE3 under the
+	// name it had before v0.4.0, which ClassicV1 and Default keep. Responses do
+	// not depend on the name, so a challenge under either name accepts the
+	// responses of the other, and the allow list treats both as one algorithm.
+	//
+	// Deprecated: Use ChallengeTypeContextHashBLAKE3. crop accepts this name
+	// until its v2 release.
 	ChallengeTypeContextHashBl3 ChallengeType = "context-hash-bl3"
 )
 
 // IsValid returns whether this challenge type is supported.
 func (ct ChallengeType) IsValid() bool {
 	switch ct {
-	case ChallengeTypeContextHashBl3:
+	case ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3:
+		return true
+	case ChallengeTypeContextHashSHA512:
 		return true
 	}
 	return false
@@ -28,25 +45,32 @@ func (ct ChallengeType) IsValid() bool {
 // NewChallenge creates a new challenge for authentication.
 // Each side passes its own context as requesterContext and the peer's context
 // as responderContext. The contexts must differ, as a challenge could otherwise
-// be answered by sending it back to its creator.
+// be answered by sending it back to its creator. It returns [ErrNotAllowed] for
+// a type that the allow list does not allow (see [SetAllowedSuites]).
 func NewChallenge(ct ChallengeType, purpose, requesterContext, responderContext string) (Challenge, error) {
 	return ct.New(purpose, requesterContext, responderContext)
 }
 
 func (ct ChallengeType) New(purpose, requesterContext, responderContext string) (Challenge, error) {
-	switch {
-	case !ct.IsValid():
+	if !ct.IsValid() {
 		return nil, fmt.Errorf("invalid challenge type: %q", ct)
-	case requesterContext == responderContext:
+	}
+	if err := checkAllowed(ct); err != nil {
+		return nil, err
+	}
+	if requesterContext == responderContext {
 		return nil, errors.New("requester and responder context must differ")
 	}
 
-	// Get HMAC-based auth code.
 	switch ct {
-	case ChallengeTypeContextHashBl3:
+	case ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3, ChallengeTypeContextHashSHA512:
+		h := BLAKE3
+		if ct == ChallengeTypeContextHashSHA512 {
+			h = SHA512
+		}
 		return &HashedContextChallenge{
-			challengeType:    ChallengeTypeContextHashBl3,
-			hash:             BLAKE3,
+			challengeType:    ct,
+			hash:             h,
 			challengeData:    NewSecret(32),
 			purpose:          purpose,
 			requesterContext: requesterContext,

@@ -20,19 +20,27 @@ type KeyPairType string
 const (
 	// KeyPairTypeEd25519 is the Ed25519 signature scheme.
 	KeyPairTypeEd25519 KeyPairType = "Ed25519"
+	// KeyPairTypeMLDSA65Ed25519 is the composite signature of ML-DSA-65 and
+	// Ed25519 of RFC 10073, MLDSA65-Ed25519-SHA512.
+	KeyPairTypeMLDSA65Ed25519 KeyPairType = "MLDSA65-Ed25519-SHA512"
+	// KeyPairTypeMLDSA87ECDSAP521 is the composite signature of ML-DSA-87 and
+	// ECDSA on P-521 of RFC 10073, MLDSA87-ECDSA-P521-SHA512.
+	KeyPairTypeMLDSA87ECDSAP521 KeyPairType = "MLDSA87-ECDSA-P521-SHA512"
 )
 
 // AllKeyPairTypes returns all supported key pair types.
 func AllKeyPairTypes() []KeyPairType {
 	return []KeyPairType{
 		KeyPairTypeEd25519,
+		KeyPairTypeMLDSA65Ed25519,
+		KeyPairTypeMLDSA87ECDSAP521,
 	}
 }
 
 // IsValid returns whether this key pair type is supported.
 func (kpt KeyPairType) IsValid() bool {
 	switch kpt {
-	case KeyPairTypeEd25519:
+	case KeyPairTypeEd25519, KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
 		return true
 	}
 	return false
@@ -53,7 +61,10 @@ type KeyPair interface {
 
 	// Sign creates a signature over the data using the private key.
 	Sign(data []byte) (sig []byte, err error)
-	// Verify checks that the signature is valid for the data.
+	// Verify checks that the signature is valid for the data. It returns
+	// ErrSignatureInvalid for a signature that is not, ErrInvalidFormat for
+	// an invalid public key (see MakeEd25519KeyPair), ErrNoPublicKey for a
+	// key pair without one, and ErrBurned after Burn.
 	Verify(data, sig []byte) error
 
 	// Export serializes the key pair to a StoredKey.
@@ -64,7 +75,9 @@ type KeyPair interface {
 	Burn()
 }
 
-// NewKeyPair generates a new key pair of the specified type.
+// NewKeyPair generates a new key pair of the specified type. It returns
+// [ErrNotAllowed] for a type that the allow list does not allow (see
+// [SetAllowedSuites]).
 func NewKeyPair(kpType KeyPairType) (KeyPair, error) {
 	return kpType.New()
 }
@@ -72,6 +85,9 @@ func NewKeyPair(kpType KeyPairType) (KeyPair, error) {
 func (kpType KeyPairType) New() (KeyPair, error) {
 	if !kpType.IsValid() {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidKeyPairType, kpType)
+	}
+	if err := checkAllowed(kpType); err != nil {
+		return nil, err
 	}
 
 	switch kpType {
@@ -86,6 +102,9 @@ func (kpType KeyPairType) New() (KeyPair, error) {
 			pubKeyValid: true,
 		}, nil
 
+	case KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
+		return newCompositeKeyPair(kpType)
+
 	default:
 		return nil, fmt.Errorf("key pair type %s not yet implemented", kpType)
 	}
@@ -95,26 +114,129 @@ func (kpt KeyPairType) String() string {
 	return string(kpt)
 }
 
-// LoadKeyPair loads a key pair from a StoredKey. It checks the key size, that
-// private keys are consistent, and that public keys are canonically encoded
-// points that are not of small order, for which signatures can be forged.
+// maxSignatureContextSize bounds a signature context: RFC 10073 encodes its
+// length in one byte.
+const maxSignatureContextSize = 255
+
+// SignatureOptions configure how a key pair signs and verifies; see
+// WithSignatureOptions.
+type SignatureOptions struct {
+	// Context separates the signatures of different uses of one key: a
+	// signature made with a context verifies only with the same context. It
+	// is at most 255 bytes; the default is the empty context. Only composite
+	// key pairs support a context, as RFC 10073 defines it.
+	Context []byte
+	// RequireLowS makes Verify reject a signature whose ECDSA half has an s
+	// above half the curve order: the high-s twin that anyone can make from a
+	// valid signature. RFC 10073 accepts both forms, so with this option an
+	// MLDSA87-ECDSA-P521-SHA512 key pair rejects signatures that other
+	// implementations may make; crop itself always signs in low-s form. It
+	// does not make signatures unique (see CompositeKeyPair). For the other
+	// types it changes nothing: Ed25519 verification already rejects an s
+	// that is not reduced.
+	RequireLowS bool
+}
+
+// WithSignatureOptions returns a key pair that applies the options to every
+// Sign and Verify, so that they are set once, where the key is created or
+// loaded, and every user of the KeyPair works unchanged. It copies the
+// context.
+//
+// For a CompositeKeyPair, the result shares the keys of kp, so Burn on either
+// burns both. ToPublic keeps the options; Export does not store them, so set
+// them again after LoadKeyPair. A key pair that already has options fails with
+// ErrUnsupported, as replacing them would drop its context: configure the
+// original key pair instead.
+//
+// For an Ed25519KeyPair, which has no context, a non-empty Context fails with
+// ErrUnsupported, and otherwise kp itself is returned. Any other KeyPair, and
+// nil, fails with ErrUnsupported. A Context longer than 255 bytes fails with
+// ErrInvalidFormat, and a key pair after Burn with ErrBurned.
+func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
+	if len(opts.Context) > maxSignatureContextSize {
+		return nil, fmt.Errorf("%w: signature context longer than %d bytes", ErrInvalidFormat, maxSignatureContextSize)
+	}
+
+	switch kp := kp.(type) {
+	case *CompositeKeyPair:
+		if kp == nil {
+			break
+		}
+		// A burned key pair fails here, as every call on it that can fail
+		// does, rather than at the first use of the result.
+		if keys := kp.keys; keys != nil {
+			keys.lock.RLock()
+			burned := keys.burned
+			keys.lock.RUnlock()
+			if burned {
+				return nil, ErrBurned
+			}
+		}
+		if kp.configured {
+			return nil, fmt.Errorf("%w: key pair already has signature options", ErrUnsupported)
+		}
+		return &CompositeKeyPair{
+			keys:        kp.keys,
+			context:     bytes.Clone(opts.Context),
+			requireLowS: opts.RequireLowS,
+			configured:  true,
+		}, nil
+
+	case *Ed25519KeyPair:
+		if kp == nil {
+			break
+		}
+		kp.lock.RLock()
+		burned := kp.burned
+		kp.lock.RUnlock()
+		if burned {
+			return nil, ErrBurned
+		}
+		// Pure Ed25519 has no context, and Go's verification rejects a
+		// non-canonical s, so RequireLowS needs nothing.
+		if len(opts.Context) > 0 {
+			return nil, fmt.Errorf("%w: Ed25519 signatures have no context", ErrUnsupported)
+		}
+		return kp, nil
+	}
+	return nil, fmt.Errorf("%w: signature options for %T", ErrUnsupported, kp)
+}
+
+// LoadKeyPair loads a key pair of any type that crop supports and the allow
+// list allows from a StoredKey, so check the Type of the result where a
+// protocol expects one. It returns [ErrNotAllowed] for a type that the allow
+// list does not allow (see [SetAllowedSuites]), before it parses the key. It
+// copies the key and checks its size, that private keys are consistent, and
+// that public keys are canonically encoded points that are not of small order,
+// for which signatures can be forged. For composite key pairs, it accepts only
+// the RFC 10073 encodings, more strictly than the RFC (see [CompositeKeyPair]),
+// rejects all-zero seeds and scalars, which a cleared buffer holds, and rejects
+// public keys whose ML-DSA half is degenerate (see [CompositeKeyPair]), for
+// which signatures can be forged too.
 func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
 	if stored == nil {
 		return nil, ErrInvalidFormat
 	}
 
 	// Get and check key type.
-	kpType, ok := FindStoredKeyType(stored, []KeyPairType{
-		KeyPairTypeEd25519,
-	})
+	kpType, ok := FindStoredKeyType(stored, AllKeyPairTypes())
 	if !ok {
 		return nil, ErrInvalidKeyPairType
+	}
+	if err := checkAllowed(kpType); err != nil {
+		return nil, err
 	}
 
 	// Load key.
 	switch kpType {
 	case KeyPairTypeEd25519:
 		return loadEd25519KeyPair(stored)
+
+	case KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
+		if stored.IsPrivate {
+			return loadCompositePrivateKey(kpType, stored.Key)
+		}
+		return loadCompositePublicKey(kpType, stored.Key)
 
 	default:
 		return nil, fmt.Errorf("key pair type %s not yet implemented", kpType)
@@ -241,15 +363,20 @@ type Ed25519KeyPair struct {
 // valid sized privKey. Use LoadKeyPair for keys that are not known to be
 // valid: signing with a corrupted private key would leak it, so Sign rejects
 // private keys whose embedded public key does not match their seed, and
-// Verify rejects invalid public keys.
-func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) *Ed25519KeyPair {
+// Verify rejects invalid public keys. Its only error is [ErrNotAllowed], for
+// when the allow list does not allow Ed25519 (see [SetAllowedSuites]).
+func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) (*Ed25519KeyPair, error) {
+	if err := checkAllowed(KeyPairTypeEd25519); err != nil {
+		return nil, err
+	}
+
 	if len(pubKey) == 0 && len(privKey) == ed25519.PrivateKeySize {
 		pubKey = privKey.Public().(ed25519.PublicKey)
 	}
 	return &Ed25519KeyPair{
 		pubKey:  pubKey,
 		privKey: privKey,
-	}
+	}, nil
 }
 
 func (edkp *Ed25519KeyPair) Type() KeyPairType {
@@ -330,7 +457,12 @@ func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
 			return err
 		}
 	}
-	return ed25519.VerifyWithOptions(edkp.pubKey, data, sig, &ed25519.Options{})
+	// The public key is valid and the options are fixed, so every error is
+	// about the signature.
+	if err := ed25519.VerifyWithOptions(edkp.pubKey, data, sig, &ed25519.Options{}); err != nil {
+		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+	}
+	return nil
 }
 
 // PublicKeyData returns a copy of the raw public key bytes, so that no caller

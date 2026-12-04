@@ -1,6 +1,7 @@
 package crop
 
 import (
+	"crypto/fips140"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/subtle"
@@ -17,38 +18,65 @@ import (
 type MsgAuthCodeType string
 
 const (
-	// MsgAuthCodeTypeHMACBlake3 uses HMAC with BLAKE3.
-	MsgAuthCodeTypeHMACBlake3 MsgAuthCodeType = "HMAC-BLAKE3"
-	// MsgAuthCodeTypeBlake3 uses keyed BLAKE3.
-	MsgAuthCodeTypeBlake3 MsgAuthCodeType = "BLAKE3"
+	// MsgAuthCodeTypeHMACBLAKE3 uses HMAC with BLAKE3. In Go's FIPS 140-only
+	// mode (GODEBUG=fips140=only), whose HMAC allows only SHA-2 and SHA-3,
+	// creating a handler of this type fails with an error.
+	MsgAuthCodeTypeHMACBLAKE3 MsgAuthCodeType = "HMAC-BLAKE3"
+	// MsgAuthCodeTypeBLAKE3 uses keyed BLAKE3.
+	MsgAuthCodeTypeBLAKE3 MsgAuthCodeType = "BLAKE3"
+	// MsgAuthCodeTypeHMACSHA512 uses HMAC with SHA-512, of the SHA-2 family
+	// (FIPS 180-4).
+	MsgAuthCodeTypeHMACSHA512 MsgAuthCodeType = "HMAC-SHA512"
+
+	// TODO(v2): remove MsgAuthCodeTypeHMACBlake3 and MsgAuthCodeTypeBlake3 —
+	// crop's v2 release.
+
+	// MsgAuthCodeTypeHMACBlake3 is MsgAuthCodeTypeHMACBLAKE3.
+	//
+	// Deprecated: Use MsgAuthCodeTypeHMACBLAKE3, which has the same value.
+	MsgAuthCodeTypeHMACBlake3 = MsgAuthCodeTypeHMACBLAKE3
+	// MsgAuthCodeTypeBlake3 is MsgAuthCodeTypeBLAKE3.
+	//
+	// Deprecated: Use MsgAuthCodeTypeBLAKE3, which has the same value.
+	MsgAuthCodeTypeBlake3 = MsgAuthCodeTypeBLAKE3
 
 	macMinKeySize   = 16
 	blake3KeySize   = 32
 	macMinNonceSize = 8
 	macNonceSize    = 16
 
+	// hmacSHA512MinKeySize is 32 bytes, the 256-bit security level that
+	// HMAC-SHA512 is meant for. It checks the length only: how strong a key
+	// is depends on where it comes from.
+	hmacSHA512MinKeySize = 32
+
 	// macDerivedKeySize satisfies every MAC type's key rule: at least the
-	// HMAC minimum, exactly the keyed BLAKE3 size.
+	// HMAC minimums of HMAC-BLAKE3 and HMAC-SHA512, exactly the keyed BLAKE3
+	// size.
 	macDerivedKeySize = blake3KeySize
 )
 
 // IsValid returns whether this MAC type is supported.
 func (act MsgAuthCodeType) IsValid() bool {
 	switch act {
-	case MsgAuthCodeTypeHMACBlake3:
+	case MsgAuthCodeTypeHMACBLAKE3:
 		return true
-	case MsgAuthCodeTypeBlake3:
+	case MsgAuthCodeTypeBLAKE3:
+		return true
+	case MsgAuthCodeTypeHMACSHA512:
 		return true
 	}
 	return false
 }
 
 // NewAuthCodeHandler creates a new MAC handler with separate keys for signing and verification.
-// HMAC keys must be at least 16 bytes long, and keyed BLAKE3 keys exactly 32 bytes long.
+// HMAC-BLAKE3 keys must be at least 16 bytes long, HMAC-SHA512 keys at least 32
+// bytes, and keyed BLAKE3 keys exactly 32 bytes.
 // The keys must differ, e.g. by deriving them for different key parties, as a
 // handler would otherwise accept its own MACs sent back to it. Neither key may
 // be all zeros: that is what a cleared key buffer holds, and anyone could make
-// MACs with it.
+// MACs with it. It returns [ErrNotAllowed] for a type that the allow list does
+// not allow (see [SetAllowedSuites]).
 func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	return act.New(signKey, verifyKey, seqChecker)
 }
@@ -59,8 +87,12 @@ func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqCheck
 // a matching handler pair by each passing their own name as localParty. The
 // parties must differ, so that the keys differ. Reserve the key context and
 // parties for these MAC keys, so that no other derived key equals them.
-// The derived keys are cleared before returning.
+// The derived keys are cleared before returning. It returns [ErrNotAllowed] for
+// a type that the allow list does not allow (see [SetAllowedSuites]).
 func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext, localParty, remoteParty string, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
+	if err := act.check(); err != nil {
+		return nil, err
+	}
 	if localParty == remoteParty {
 		return nil, errPartiesMustDiffer
 	}
@@ -87,35 +119,57 @@ func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext
 	return act.New(signKey, verifyKey, seqChecker)
 }
 
+// check returns an error for a MAC type that crop does not know or that the
+// allow list does not allow. Everything that makes a MAC handler calls it
+// before it checks its other arguments or does any work for the type, so that
+// a refused type fails alike whatever the other arguments, and unknown names
+// keep their own error.
+func (act MsgAuthCodeType) check() error {
+	if !act.IsValid() {
+		return fmt.Errorf("invalid auth code type: %q", act)
+	}
+	return checkAllowed(act)
+}
+
 func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
-	switch {
-	case !act.IsValid():
-		return nil, fmt.Errorf("invalid auth code type: %q", act)
-	case seqChecker == nil:
+	if err := act.check(); err != nil {
+		return nil, err
+	}
+	if seqChecker == nil {
 		return nil, errors.New("missing sequence checker")
 	}
 
 	// Create handler based on type.
 	switch act {
-	case MsgAuthCodeTypeHMACBlake3:
+	case MsgAuthCodeTypeHMACBLAKE3, MsgAuthCodeTypeHMACSHA512:
+		// crypto/hmac panics for BLAKE3 in FIPS 140-only mode. Fail with an
+		// error instead, so that a peer that picks the MAC type cannot crash
+		// the program.
+		if act == MsgAuthCodeTypeHMACBLAKE3 && fips140.Enforced() {
+			return nil, errHMACBLAKE3FIPS140Only
+		}
+		h, minKeySize := BLAKE3, macMinKeySize
+		if act == MsgAuthCodeTypeHMACSHA512 {
+			h, minKeySize = SHA512, hmacSHA512MinKeySize
+		}
 		// HMAC accepts keys of any length, even empty ones, so enforce a minimum.
-		if len(signKey) < macMinKeySize || len(verifyKey) < macMinKeySize {
-			return nil, fmt.Errorf("%w: HMAC keys must be at least %d bytes", ErrInvalidKeySize, macMinKeySize)
+		if len(signKey) < minKeySize || len(verifyKey) < minKeySize {
+			return nil, fmt.Errorf("%w: HMAC keys must be at least %d bytes", ErrInvalidKeySize, minKeySize)
 		}
 		if allZero(signKey) || allZero(verifyKey) {
 			return nil, ErrZeroKey
 		}
-		if hmacKeysEquivalent(signKey, verifyKey) {
+		if hmacKeysEquivalent(h, signKey, verifyKey) {
 			return nil, errKeysMustDiffer
 		}
 		return &HashBasedMAC{
-			handlerType: MsgAuthCodeTypeHMACBlake3,
+			handlerType: act,
 			seqChecker:  seqChecker,
-			signer:      hmac.New(BLAKE3.New, signKey),
-			verifier:    hmac.New(BLAKE3.New, verifyKey),
+			signer:      hmac.New(h.New, signKey),
+			verifier:    hmac.New(h.New, verifyKey),
 		}, nil
 
-	case MsgAuthCodeTypeBlake3:
+	case MsgAuthCodeTypeBLAKE3:
 		if len(signKey) != blake3KeySize || len(verifyKey) != blake3KeySize {
 			return nil, fmt.Errorf("%w: keyed BLAKE3 keys must be %d bytes", ErrInvalidKeySize, blake3KeySize)
 		}
@@ -134,7 +188,7 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 			return nil, err
 		}
 		return &HashBasedMAC{
-			handlerType: MsgAuthCodeTypeBlake3,
+			handlerType: MsgAuthCodeTypeBLAKE3,
 			seqChecker:  seqChecker,
 			signer:      signer,
 			verifier:    verifier,
@@ -149,32 +203,37 @@ func (act MsgAuthCodeType) String() string {
 	return string(act)
 }
 
+// errHMACBLAKE3FIPS140Only is returned for an HMAC-BLAKE3 handler in Go's FIPS
+// 140-only mode, in which crypto/hmac panics for BLAKE3.
+var errHMACBLAKE3FIPS140Only = errors.New("HMAC-BLAKE3 is not allowed in FIPS 140-only mode")
+
 // errKeysMustDiffer rejects handlers whose MACs could be reflected back to them.
 var errKeysMustDiffer = errors.New("sign and verify keys must differ")
 
 // errPartiesMustDiffer rejects handlers whose derived keys would be equal.
 var errPartiesMustDiffer = errors.New("local and remote party must differ")
 
-// hmacKeysEquivalent returns whether HMAC applies the two keys identically:
-// it hashes keys longer than the hash block size and zero-pads shorter ones,
-// so keys with different bytes can still be equivalent.
+// hmacKeysEquivalent returns whether HMAC with the hash h applies the two keys
+// identically: it hashes keys longer than the hash block size and zero-pads
+// shorter ones, so keys with different bytes can still be equivalent.
 // The normalized key copies are cleared before returning; hashing a key
 // longer than the block size leaves residue in the hasher state, which Go
 // cannot wipe.
-func hmacKeysEquivalent(a, b []byte) bool {
-	normA, normB := hmacNormalizedKey(a), hmacNormalizedKey(b)
+func hmacKeysEquivalent(h Hash, a, b []byte) bool {
+	normA, normB := hmacNormalizedKey(h, a), hmacNormalizedKey(h, b)
 	equivalent := subtle.ConstantTimeCompare(normA, normB) == 1
 	clear(normA)
 	clear(normB)
 	return equivalent
 }
 
-// hmacNormalizedKey returns the key as HMAC applies it: a key longer than the
-// hash block size is hashed, and every key is zero-padded to the block size.
-func hmacNormalizedKey(key []byte) []byte {
-	normalized := make([]byte, BLAKE3.New().BlockSize())
+// hmacNormalizedKey returns the key as HMAC with the hash h applies it: a key
+// longer than the hash block size is hashed, and every key is zero-padded to
+// the block size.
+func hmacNormalizedKey(h Hash, key []byte) []byte {
+	normalized := make([]byte, h.New().BlockSize())
 	if len(key) > len(normalized) {
-		digest := BLAKE3.Digest(key)
+		digest := h.Digest(key)
 		copy(normalized, digest)
 		clear(digest)
 	} else {

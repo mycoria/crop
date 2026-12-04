@@ -3,7 +3,9 @@ package crop
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hpke"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -15,6 +17,20 @@ type KeyExchangeType string
 const (
 	// KeyExchangeTypeX25519 is the X25519 Diffie-Hellman key exchange.
 	KeyExchangeTypeX25519 KeyExchangeType = "X25519"
+	// KeyExchangeTypeMLKEM768X25519 is the hybrid of ML-KEM-768 and X25519
+	// (X-Wing), used through HPKE (draft-ietf-hpke-pq).
+	KeyExchangeTypeMLKEM768X25519 KeyExchangeType = "MLKEM768-X25519"
+	// KeyExchangeTypeMLKEM1024P384 is the hybrid of ML-KEM-1024 and ECDH with
+	// P-384, used through HPKE (draft-ietf-hpke-pq).
+	KeyExchangeTypeMLKEM1024P384 KeyExchangeType = "MLKEM1024-P384"
+
+	// hybridKEMInfo is the HPKE info of the hybrid KEM key exchanges. It keeps
+	// their secrets apart from other uses of HPKE with the same keys; HPKE
+	// binds the KEM and KDF into the secret itself.
+	hybridKEMInfo = "github.com/mycoria/crop 2026-12-04 hybrid KEM key exchange"
+	// hybridKEMSecretSize is the size of the secret exported from HPKE, which
+	// becomes the key material of the key maker.
+	hybridKEMSecretSize = 64
 )
 
 // IsValid returns whether this key exchange type is supported.
@@ -22,18 +38,36 @@ func (kmt KeyExchangeType) IsValid() bool {
 	switch kmt {
 	case KeyExchangeTypeX25519:
 		return true
+	case KeyExchangeTypeMLKEM768X25519:
+		return true
+	case KeyExchangeTypeMLKEM1024P384:
+		return true
 	}
 	return false
 }
 
-// NewKeyExchange creates a new key exchange instance of the specified type.
+// NewKeyExchange creates a new key exchange of the specified type, in the
+// initiator role (see [KeyExchange]). X25519 has no roles, so for it
+// NewKeyExchange and [NewKeyExchangeResponder] create the same. It returns
+// [ErrNotAllowed] for a type that the allow list does not allow (see
+// [SetAllowedSuites]).
 func NewKeyExchange(kmt KeyExchangeType) (KeyExchange, error) {
 	return kmt.New()
+}
+
+// NewKeyExchangeResponder creates a new key exchange of the specified type, in
+// the responder role (see [KeyExchange]). It returns [ErrNotAllowed] for a type
+// that the allow list does not allow (see [SetAllowedSuites]).
+func NewKeyExchangeResponder(kxt KeyExchangeType) (KeyExchange, error) {
+	return kxt.NewResponder()
 }
 
 func (kmt KeyExchangeType) New() (KeyExchange, error) {
 	if !kmt.IsValid() {
 		return nil, fmt.Errorf("invalid key exchange type: %q", kmt)
+	}
+	if err := checkAllowed(kmt); err != nil {
+		return nil, err
 	}
 
 	switch kmt {
@@ -47,8 +81,36 @@ func (kmt KeyExchangeType) New() (KeyExchange, error) {
 			pubKey:  privKey.PublicKey().Bytes(),
 		}, nil
 
+	case KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384:
+		kex := newHybridKEMKeyExchange(kmt)
+		privKey, err := kex.kem.GenerateKey()
+		if err != nil {
+			return nil, err
+		}
+		kex.privKey = privKey
+		kex.msg = privKey.PublicKey().Bytes()
+		return kex, nil
+
 	default:
 		return nil, fmt.Errorf("key exchange type %s not yet implemented", kmt)
+	}
+}
+
+// NewResponder creates a new key exchange of this type, in the responder role
+// (see [KeyExchange]). It returns [ErrNotAllowed] for a type that the allow
+// list does not allow (see [SetAllowedSuites]).
+func (kxt KeyExchangeType) NewResponder() (KeyExchange, error) {
+	switch kxt {
+	case KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384:
+		if err := checkAllowed(kxt); err != nil {
+			return nil, err
+		}
+		kex := newHybridKEMKeyExchange(kxt)
+		kex.responder = true
+		return kex, nil
+	default:
+		// X25519 has no roles; New also rejects invalid types.
+		return kxt.New()
 	}
 }
 
@@ -56,14 +118,37 @@ func (kxt KeyExchangeType) String() string {
 	return string(kxt)
 }
 
-// KeyExchange performs key agreement between two parties.
+// KeyExchange performs key agreement between two parties, an initiator and a
+// responder, in this order, which works for every type:
+//
+//  1. The initiator, made by [NewKeyExchange], sends its exchange message.
+//  2. The responder, made by [NewKeyExchangeResponder], calls MakeKeys with it
+//     and sends its own exchange message, the reply.
+//  3. The initiator calls MakeKeys with the reply.
+//
+// X25519 has no roles: both sides may also send their messages at once.
+//
+// A key exchange does not authenticate the peer, and a tampered message can
+// lead to a different key without an error: authenticate the exchange, as the
+// package documentation describes. That includes the own exchange message
+// reflected back, with which a key exchange can complete with itself and get
+// a key that no peer has.
 type KeyExchange interface {
 	// Type returns the key exchange algorithm type.
 	Type() KeyExchangeType
-	// ExchangeMsg returns the public key to send to the peer.
+	// ExchangeMsg returns the exchange message to send to the peer: a public
+	// key, or for the responder of a KEM, the reply that MakeKeys makes, so
+	// it fails before MakeKeys.
 	ExchangeMsg() ([]byte, error)
-	// MakeKeys derives shared keys from the peer's public key.
-	// It succeeds only once per key exchange.
+	// MakeKeys derives shared keys from the peer's exchange message.
+	// It succeeds only once per key exchange; a failed call leaves the key
+	// exchange unused. After a successful call it fails with ErrCannotReuse,
+	// and after Burn with ErrBurned, before it checks its arguments.
+	// Otherwise it returns ErrNotAllowed for a key maker type that the allow
+	// list does not allow (see SetAllowedSuites), ErrInvalidFormat for an
+	// exchange message that is malformed or unsafe to use, such as a
+	// low-order point, and ErrZeroKey for a hybrid KEM public key that is
+	// valid except that its ML-KEM part is all zeros.
 	MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error)
 	// Burn makes the key exchange unusable: it fails with ErrBurned
 	// afterwards. Key material is cleared or released for garbage collection
@@ -106,14 +191,19 @@ func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType
 	case xke.used:
 		return nil, ErrCannotReuse
 	}
+	if err := keyMakerType.check(); err != nil {
+		return nil, err
+	}
 
 	remotePubKey, err := ecdh.X25519().NewPublicKey(exchMsg)
 	if err != nil {
-		return nil, err
+		// A message that is not 32 bytes long.
+		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
 	sharedSecret, err := xke.privKey.ECDH(remotePubKey)
 	if err != nil {
-		return nil, err
+		// A low-order point, which would make the shared secret all zeros.
+		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
 
 	// Bind the key material to both public keys, as several public keys lead to
@@ -146,4 +236,153 @@ func (xke *X25519KeyExchange) Burn() {
 	// The ecdh package cannot clear private keys, so drop the reference instead.
 	xke.privKey = nil
 	xke.pubKey = nil
+}
+
+// errNoReplyYet is returned by the ExchangeMsg of a KEM responder before
+// MakeKeys: its exchange message is its reply to the initiator's.
+var errNoReplyYet = errors.New("the responder's exchange message is made by MakeKeys")
+
+// HybridKEMKeyExchange implements KeyExchange with a hybrid of ML-KEM and an
+// elliptic curve, used through HPKE in export-only mode: the initiator sends
+// its public key, the responder encapsulates a secret to it and replies with
+// the encapsulation, and both export the same secret from HPKE.
+//
+// Like every KEM, it does not detect a tampered reply: a reply with a changed
+// ML-KEM part gives the initiator a different key without an error. With
+// MLKEM1024-P384, two initiators that send each other their public keys also
+// get different keys without an error, as a public key and a reply have the
+// same size. Authenticating the exchange catches both.
+//
+// All methods are safe for concurrent use. A zero HybridKEMKeyExchange is
+// unusable, like a burned one: make one with NewKeyExchange or
+// NewKeyExchangeResponder.
+type HybridKEMKeyExchange struct {
+	lock         sync.Mutex
+	exchangeType KeyExchangeType
+	// kem is nil once the key exchange is burned, and in a zero
+	// HybridKEMKeyExchange: both fail with ErrBurned.
+	kem hpke.KEM
+	// mlkemKeySize is the size of the ML-KEM t̂ that starts a public key.
+	mlkemKeySize int
+	responder    bool
+	// privKey is the initiator's private key, dropped after MakeKeys.
+	privKey hpke.PrivateKey
+	// msg is the exchange message: the initiator's public key, or the
+	// responder's reply once MakeKeys made it.
+	msg  []byte
+	used bool
+}
+
+// newHybridKEMKeyExchange creates a hybrid KEM key exchange of a hybrid KEM
+// type, without a role.
+func newHybridKEMKeyExchange(kxt KeyExchangeType) *HybridKEMKeyExchange {
+	// An ML-KEM public key starts with t̂, 384 bytes for each of its k
+	// polynomials: k is 3 for ML-KEM-768 and 4 for ML-KEM-1024.
+	if kxt == KeyExchangeTypeMLKEM1024P384 {
+		return &HybridKEMKeyExchange{exchangeType: kxt, kem: hpke.MLKEM1024P384(), mlkemKeySize: 4 * 384}
+	}
+	return &HybridKEMKeyExchange{exchangeType: kxt, kem: hpke.MLKEM768X25519(), mlkemKeySize: 3 * 384}
+}
+
+func (hke *HybridKEMKeyExchange) Type() KeyExchangeType {
+	return hke.exchangeType
+}
+
+func (hke *HybridKEMKeyExchange) ExchangeMsg() ([]byte, error) {
+	hke.lock.Lock()
+	defer hke.lock.Unlock()
+
+	switch {
+	case hke.kem == nil:
+		return nil, ErrBurned
+	case hke.msg == nil:
+		return nil, errNoReplyYet
+	}
+	return bytes.Clone(hke.msg), nil
+}
+
+func (hke *HybridKEMKeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error) {
+	hke.lock.Lock()
+	defer hke.lock.Unlock()
+
+	switch {
+	case hke.kem == nil:
+		return nil, ErrBurned
+	case hke.used:
+		return nil, ErrCannotReuse
+	}
+	if err := keyMakerType.check(); err != nil {
+		return nil, err
+	}
+
+	var secret, reply []byte
+	var err error
+	if hke.responder {
+		secret, reply, err = hke.encapsulate(exchMsg)
+	} else {
+		secret, err = hke.decapsulate(exchMsg)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	keyMaker, err := keyMakerType.New(secret)
+	if err != nil {
+		clear(secret)
+		return nil, err
+	}
+
+	hke.used = true
+	// The private key can never derive keys again, so drop it for forward
+	// secrecy; crypto/hpke cannot clear it.
+	hke.privKey = nil
+	if hke.responder {
+		hke.msg = reply
+	}
+	return keyMaker, nil
+}
+
+// encapsulate makes the responder's reply to the initiator's public key, and
+// the secret exported for it.
+func (hke *HybridKEMKeyExchange) encapsulate(pubKeyMsg []byte) (secret, reply []byte, err error) {
+	pubKey, err := hke.kem.NewPublicKey(pubKeyMsg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
+	}
+	// NewPublicKey checked the length. Reject an all-zero ML-KEM key, which a
+	// cleared buffer holds and which NewPublicKey accepts, as X25519 rejects
+	// low-order points.
+	if allZero(pubKeyMsg[:hke.mlkemKeySize]) {
+		return nil, nil, ErrZeroKey
+	}
+	reply, sender, err := hpke.NewSender(pubKey, hpke.HKDFSHA512(), hpke.ExportOnly(), []byte(hybridKEMInfo))
+	if err != nil {
+		// E.g. a low-order X25519 part, which NewPublicKey accepts.
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
+	}
+	// Export fails only for lengths above 65535.
+	secret, err = sender.Export("", hybridKEMSecretSize)
+	return secret, reply, err
+}
+
+// decapsulate returns the secret exported for the responder's reply.
+func (hke *HybridKEMKeyExchange) decapsulate(reply []byte) ([]byte, error) {
+	recipient, err := hpke.NewRecipient(reply, hke.privKey, hpke.HKDFSHA512(), hpke.ExportOnly(), []byte(hybridKEMInfo))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
+	}
+	// Export fails only for lengths above 65535.
+	return recipient.Export("", hybridKEMSecretSize)
+}
+
+// Burn makes the key exchange unusable: it fails with ErrBurned afterwards.
+// It drops the private key and the exchange message, as crypto/hpke cannot
+// clear private keys.
+func (hke *HybridKEMKeyExchange) Burn() {
+	hke.lock.Lock()
+	defer hke.lock.Unlock()
+
+	hke.kem = nil
+	hke.privKey = nil
+	hke.msg = nil
 }

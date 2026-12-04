@@ -28,12 +28,12 @@ func TestHash_New_IsValid_AndDigestAgainstReference(t *testing.T) {
 
 	algos := []algoCase{
 		// SHA2
-		{"SHA2_224", SHA2_224, func(b []byte) []byte { sum := sha256.Sum224(b); return sum[:] }},
-		{"SHA2_256", SHA2_256, func(b []byte) []byte { sum := sha256.Sum256(b); return sum[:] }},
-		{"SHA2_384", SHA2_384, func(b []byte) []byte { sum := sha512.Sum384(b); return sum[:] }},
-		{"SHA2_512", SHA2_512, func(b []byte) []byte { sum := sha512.Sum512(b); return sum[:] }},
-		{"SHA2_512_224", SHA2_512_224, func(b []byte) []byte { sum := sha512.Sum512_224(b); return sum[:] }},
-		{"SHA2_512_256", SHA2_512_256, func(b []byte) []byte { sum := sha512.Sum512_256(b); return sum[:] }},
+		{"SHA224", SHA224, func(b []byte) []byte { sum := sha256.Sum224(b); return sum[:] }},
+		{"SHA256", SHA256, func(b []byte) []byte { sum := sha256.Sum256(b); return sum[:] }},
+		{"SHA384", SHA384, func(b []byte) []byte { sum := sha512.Sum384(b); return sum[:] }},
+		{"SHA512", SHA512, func(b []byte) []byte { sum := sha512.Sum512(b); return sum[:] }},
+		{"SHA512_224", SHA512_224, func(b []byte) []byte { sum := sha512.Sum512_224(b); return sum[:] }},
+		{"SHA512_256", SHA512_256, func(b []byte) []byte { sum := sha512.Sum512_256(b); return sum[:] }},
 
 		// SHA3
 		{"SHA3_224", SHA3_224, func(b []byte) []byte { sum := sha3.Sum224(b); return sum[:] }},
@@ -90,6 +90,54 @@ func TestHash_New_IsValid_AndDigestAgainstReference(t *testing.T) {
 	}
 }
 
+// TestHash_OldValues checks that crop reads every hash name that versions
+// before v0.4.0 wrote as the same hash as its current name, and keeps the name
+// as given, so that names that older versions stored or sent keep working.
+func TestHash_OldValues(t *testing.T) {
+	t.Parallel()
+
+	oldValues := []struct {
+		old, current Hash
+	}{
+		{"SHA2_224", SHA224},
+		{"SHA2_256", SHA256},
+		{"SHA2_384", SHA384},
+		{"SHA2_512", SHA512},
+		{"SHA2_512_224", SHA512_224},
+		{"SHA2_512_256", SHA512_256},
+		{"SHA3_224", SHA3_224},
+		{"SHA3_256", SHA3_256},
+		{"SHA3_384", SHA3_384},
+		{"SHA3_512", SHA3_512},
+		{"BLAKE2s_256", BLAKE2s_256},
+		{"BLAKE2b_256", BLAKE2b_256},
+		{"BLAKE2b_384", BLAKE2b_384},
+		{"BLAKE2b_512", BLAKE2b_512},
+	}
+	if len(oldValues) != len(oldHashNames) {
+		t.Fatalf("the test covers %d old values, crop maps %d", len(oldValues), len(oldHashNames))
+	}
+	data := []byte("old hash names")
+	for _, tc := range oldValues {
+		t.Run(string(tc.old), func(t *testing.T) {
+			t.Parallel()
+
+			if !tc.old.IsValid() {
+				t.Fatalf("%s is not valid", tc.old)
+			}
+			if got, want := tc.old.Digest(data), tc.current.Digest(data); !bytes.Equal(got, want) {
+				t.Fatalf("%s digest = %x, want the %s digest %x", tc.old, got, tc.current, want)
+			}
+			if err := tc.old.Verify(data, tc.current.Digest(data)); err != nil {
+				t.Fatalf("%s rejects the %s digest: %v", tc.old, tc.current, err)
+			}
+			if tc.old.String() != string(tc.old) {
+				t.Fatalf("String() = %q, want the name as given, %q", tc.old.String(), string(tc.old))
+			}
+		})
+	}
+}
+
 func TestHash_IsValid_FalseForUnknown(t *testing.T) {
 	t.Parallel()
 
@@ -117,7 +165,7 @@ func TestHash_Verify(t *testing.T) {
 	data := []byte("some payload to hash and verify")
 
 	algos := []Hash{
-		SHA2_224, SHA2_256, SHA2_384, SHA2_512, SHA2_512_224, SHA2_512_256,
+		SHA224, SHA256, SHA384, SHA512, SHA512_224, SHA512_256,
 		SHA3_224, SHA3_256, SHA3_384, SHA3_512,
 		BLAKE2s_256, BLAKE2b_256, BLAKE2b_384, BLAKE2b_512,
 		BLAKE3,
@@ -162,7 +210,7 @@ func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
 	}
 
 	algos := []Hash{
-		SHA2_256, SHA2_512, SHA3_256, SHA3_512,
+		SHA256, SHA512, SHA3_256, SHA3_512,
 		BLAKE2s_256, BLAKE2b_256, BLAKE2b_512,
 		BLAKE3,
 	}
@@ -219,7 +267,7 @@ func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
 func TestValueHasher_FieldTypesAreSeparate(t *testing.T) {
 	t.Parallel()
 
-	algo := SHA2_256
+	algo := SHA256
 	data := binary.BigEndian.AppendUint64(nil, 42)
 
 	vh1 := NewValueHasher(algo.New())

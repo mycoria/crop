@@ -9,8 +9,25 @@
 //   - challenge-response: [Challenge];
 //   - key storage: [StoredKey].
 //
-// A [Suite] names the algorithms that a protocol uses together, and [Default]
-// is the recommended one.
+// A [Suite] names the algorithms that a protocol uses together, and they never
+// change: a new set of algorithms is a new suite version. [ClassicV1] uses
+// classical algorithms only; [Default] is its deprecated alias. [LiteV1] and
+// [SolidV1] pair post-quantum algorithms with classical ones, so that their
+// key exchanges and signatures stay secure against quantum computers: LiteV1
+// for light devices with a 128-bit target, SolidV1 with a 256-bit target.
+//
+// By default, crop accepts only post-quantum hybrid key exchanges and
+// signatures: its allow list starts with the algorithms of LiteV1 and SolidV1
+// ([DefaultAllowedSuites]), and every constructor and loader of a key
+// exchange, key maker, key pair, MAC handler or challenge returns
+// [ErrNotAllowed] for any other algorithm. Hashes ([Hash], [ValueHasher]) are
+// not on the list: a protocol that takes a hash name from a peer or from
+// storage checks it against the one it expects. A package that still needs the
+// classic algorithms allows them from an init function, which runs in its
+// tests too, with [AddAllowedSuites](ClassicV1), or [AddAllowedAlgorithms] for
+// single algorithms. A program sets a stricter list from main with
+// [SetAllowedSuites] or [SetAllowedAlgorithms]. The list is process-wide;
+// objects made before a change keep working.
 //
 // Crop validates what it receives and fails closed: an invalid key, MAC,
 // signature, challenge response or encoding returns an error.
@@ -20,9 +37,11 @@
 // Crop checks what it can see. The protocol built on it is responsible for the
 // rest:
 //
-//   - Authenticate key exchanges. A [KeyExchange] message is a bare public key.
-//     Unless each side checks that the peer's message comes from the peer, an
-//     attacker in the middle can run one key exchange with each side. A
+//   - Authenticate key exchanges. A [KeyExchange] message is a bare public key,
+//     or a KEM responder's reply to one, and a tampered reply can give the
+//     initiator a different key without an error. Unless each side checks that
+//     the peer's message comes from the peer, an attacker in the middle can run
+//     one key exchange with each side. A
 //     signature by a [KeyPair] the other side trusts does this only if it
 //     covers both exchange messages and the identity of the peer it is meant
 //     for: a signature over a side's own message alone can be stripped and
@@ -31,12 +50,26 @@
 //     [ValueHasher], together with a context unique to the protocol, and sign
 //     the hash. That keeps other uses of the key pair from being made to sign
 //     the same bytes only if they too sign nothing but such hashes with their
-//     own context, never bytes that a peer chooses.
+//     own context, never bytes that a peer chooses. A composite key pair can
+//     also bind every signature to a context of its use, with
+//     [WithSignatureOptions].
 //   - Verify signatures through crop. [LoadKeyPair] rejects malformed keys and
-//     public keys for which anyone can forge signatures, and [KeyPair.Verify]
-//     checks the public key too. Verifying with crypto/ed25519 directly skips
-//     these checks. [MakeEd25519KeyPair] does not check its input up front;
-//     use [LoadKeyPair] for keys that are not known to be valid.
+//     public keys for which anyone can forge signatures: Ed25519 keys of small
+//     order, and composite keys whose ML-DSA half is degenerate (a t1 close
+//     to 0 or to q/2 after scaling; this check does not catch every weak
+//     ML-DSA key).
+//     [KeyPair.Verify] checks the public key too. Verifying with crypto/ed25519
+//     or crypto/mldsa directly skips these checks. [MakeEd25519KeyPair] does
+//     not check its input up front; use [LoadKeyPair] for keys that are not
+//     known to be valid.
+//   - Check that a key pair has the type you expect, with [KeyPair.Type], and
+//     authenticate which [Suite] the peers use, e.g. by hashing its type names
+//     into what is signed. [LoadKeyPair] accepts every key pair type that the
+//     allow list allows, so a store or a peer can hold old and new keys side
+//     by side; without these checks, an attacker can swap in a weaker key, or
+//     make both peers fall back to an older suite. The allow list rules this
+//     out only for the algorithms it does not allow, so allow no more than
+//     the program needs.
 //   - Check the name of a [Hash] that comes from a peer or from storage with
 //     [Hash.IsValid] before use: [Hash.New] returns nil for an unknown name,
 //     and [Hash.Digest] and [Hash.Verify] panic. The constructors of the other
@@ -63,10 +96,13 @@
 // afterwards. What it wipes differs:
 //
 //   - A [KeyMaker] clears its key material.
-//   - A [KeyPair] clears the secret part of its private key.
+//   - A [KeyPair] clears the secret part of its private key where it can: a
+//     composite key pair clears its encoded private key and its Ed25519 key,
+//     and drops its ML-DSA and ECDSA keys, which crypto/mldsa and crypto/ecdsa
+//     cannot clear.
 //   - A [KeyExchange] and a [MsgAuthCodeHandler] only drop their references to
-//     the keys, as neither crypto/ecdh nor the hash packages can clear an X25519
-//     private key or a hash state.
+//     the keys, as neither crypto/ecdh, crypto/hpke nor the hash packages can
+//     clear a private key or a hash state.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop

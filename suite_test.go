@@ -1,39 +1,184 @@
 package crop
 
-import "testing"
+import (
+	"testing"
+)
 
-func TestDefaultSuite(t *testing.T) {
+// TestSuites pins the algorithms of every suite: peers that name the same
+// suite must get the same algorithms, so changing them needs the maintainer's
+// approval, and a new set of algorithms is a new suite version.
+func TestSuites(t *testing.T) {
 	t.Parallel()
 
-	if got := Default.KeyExchangeType(); got != KeyExchangeTypeX25519 || !got.IsValid() {
-		t.Fatalf("KeyExchangeType() = %q", got)
-	}
-	if got := Default.KeyMakerType(); got != KeyMakerTypeBlake3 || !got.IsValid() {
-		t.Fatalf("KeyMakerType() = %q", got)
-	}
-	if got := Default.KeyPairType(); got != KeyPairTypeEd25519 || !got.IsValid() {
-		t.Fatalf("KeyPairType() = %q", got)
-	}
-	if got := Default.ChallengeType(); got != ChallengeTypeContextHashBl3 || !got.IsValid() {
-		t.Fatalf("ChallengeType() = %q", got)
-	}
-	if got := Default.MsgAuthCodeType(); got != MsgAuthCodeTypeHMACBlake3 || !got.IsValid() {
-		t.Fatalf("MsgAuthCodeType() = %q", got)
+	for _, tc := range []struct {
+		name  string
+		suite Suite
+		kx    KeyExchangeType
+		km    KeyMakerType
+		kp    KeyPairType
+		ch    ChallengeType
+		mac   MsgAuthCodeType
+	}{
+		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3},
+		// Default stays ClassicV1, for the callers that still use it.
+		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3},
+		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
+		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
+	} {
+		s := tc.suite
+		if got := s.KeyExchangeType(); got != tc.kx || !got.IsValid() {
+			t.Fatalf("%s: KeyExchangeType() = %q", tc.name, got)
+		}
+		if got := s.KeyMakerType(); got != tc.km || !got.IsValid() {
+			t.Fatalf("%s: KeyMakerType() = %q", tc.name, got)
+		}
+		if got := s.KeyPairType(); got != tc.kp || !got.IsValid() {
+			t.Fatalf("%s: KeyPairType() = %q", tc.name, got)
+		}
+		if got := s.ChallengeType(); got != tc.ch || !got.IsValid() {
+			t.Fatalf("%s: ChallengeType() = %q", tc.name, got)
+		}
+		if got := s.MsgAuthCodeType(); got != tc.mac || !got.IsValid() {
+			t.Fatalf("%s: MsgAuthCodeType() = %q", tc.name, got)
+		}
 	}
 }
 
+// TestSuites_WorkTogether checks that the algorithms of each suite work
+// together in a protocol: a key exchange in both roles whose key maker feeds
+// the MAC handlers, a signature over the exchange messages, and a
+// challenge-response.
+func TestSuites_WorkTogether(t *testing.T) {
+	t.Parallel()
+
+	for name, suite := range map[string]Suite{"ClassicV1": ClassicV1, "LiteV1": LiteV1, "SolidV1": SolidV1} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			checkSuiteWorks(t, suite)
+		})
+	}
+}
+
+// TestSuites_WorkUnderDefaultAllowList checks that the default suites work
+// under the default allow list, which every program starts with. The other
+// tests run under TestMain's list, which allows every algorithm, so they miss
+// a default suite that needs an algorithm outside it.
+func TestSuites_WorkUnderDefaultAllowList(t *testing.T) { //nolint:paralleltest // Changes the process-wide allow list.
+	restoreAllowList(t)
+	if err := SetAllowedSuites(DefaultAllowedSuites()...); err != nil {
+		t.Fatal(err)
+	}
+	for _, suite := range DefaultAllowedSuites() { //nolint:paralleltest // The subtests run under the allow list set above.
+		t.Run(suite.KeyPairType().String(), func(t *testing.T) {
+			checkSuiteWorks(t, suite)
+		})
+	}
+}
+
+// checkSuiteWorks runs the algorithms of the suite together, as a protocol
+// does: a key exchange, MACs from its keys, a signature over the exchange
+// messages, and a challenge-response.
+func checkSuiteWorks(t *testing.T, suite Suite) {
+	t.Helper()
+
+	alice := newKeyExchange(t, suite.KeyExchangeType(), false)
+	bob := newKeyExchange(t, suite.KeyExchangeType(), true)
+	aliceMsg := mustExchangeMsg(t, alice)
+	bobKeys, err := bob.MakeKeys(aliceMsg, suite.KeyMakerType())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobMsg := mustExchangeMsg(t, bob)
+	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceMAC, err := NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), aliceKeys, "suite test", "alice", "bob", NewStrictSequenceChecker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobMAC, err := NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), bobKeys, "suite test", "bob", "alice", NewStrictSequenceChecker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bobMAC.Verify("hello", []byte("hi bob"), mustSign(t, aliceMAC, "hello", []byte("hi bob"))); err != nil {
+		t.Fatalf("MAC from the shared keys does not verify: %v", err)
+	}
+
+	signer := mustNewKeyPair(t, suite.KeyPairType())
+	// Sign a context, both exchange messages and the peer, hashed field by
+	// field, as doc.go tells protocols to.
+	vh := NewValueHasher(SHA512.New())
+	vh.AddString("crop suite test")
+	vh.Add(aliceMsg)
+	vh.Add(bobMsg)
+	vh.AddString("bob")
+	transcript := vh.Sum(nil)
+	if err := signer.ToPublic().Verify(transcript, mustSignWith(t, signer, transcript)); err != nil {
+		t.Fatalf("signature over the exchange messages does not verify: %v", err)
+	}
+
+	requester, responder := newChallengePair(t, suite.ChallengeType())
+	response, err := responder.MakeResponse(requester.GetChallenge())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requester.CheckResponse(response); err != nil {
+		t.Fatalf("challenge response rejected: %v", err)
+	}
+}
+
+// TestTypeStrings pins every type name as a literal. The names are part of
+// the wire formats: stored keys carry them, and programs send them to peers
+// and hash them into identifiers, so a renamed constant must fail a test. The
+// deprecated names must keep the values that their doc comments promise: the
+// SHA-2 ones the current values, so that their users write the current names,
+// and the others their own values.
 func TestTypeStrings(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct{ got, want string }{
-		{BLAKE3.String(), string(BLAKE3)},
-		{SHA2_256.String(), string(SHA2_256)},
-		{KeyExchangeTypeX25519.String(), string(KeyExchangeTypeX25519)},
-		{KeyMakerTypeBlake3.String(), string(KeyMakerTypeBlake3)},
-		{KeyPairTypeEd25519.String(), string(KeyPairTypeEd25519)},
-		{ChallengeTypeContextHashBl3.String(), string(ChallengeTypeContextHashBl3)},
-		{MsgAuthCodeTypeHMACBlake3.String(), string(MsgAuthCodeTypeHMACBlake3)},
-		{MsgAuthCodeTypeBlake3.String(), string(MsgAuthCodeTypeBlake3)},
+		{SHA224.String(), "SHA-224"},
+		{SHA256.String(), "SHA-256"},
+		{SHA384.String(), "SHA-384"},
+		{SHA512.String(), "SHA-512"},
+		{SHA512_224.String(), "SHA-512/224"},
+		{SHA512_256.String(), "SHA-512/256"},
+		{SHA3_224.String(), "SHA3-224"},
+		{SHA3_256.String(), "SHA3-256"},
+		{SHA3_384.String(), "SHA3-384"},
+		{SHA3_512.String(), "SHA3-512"},
+		{BLAKE2s_256.String(), "BLAKE2s-256"},
+		{BLAKE2b_256.String(), "BLAKE2b-256"},
+		{BLAKE2b_384.String(), "BLAKE2b-384"},
+		{BLAKE2b_512.String(), "BLAKE2b-512"},
+		{BLAKE3.String(), "BLAKE3"},
+		{KeyExchangeTypeX25519.String(), "X25519"},
+		{KeyExchangeTypeMLKEM768X25519.String(), "MLKEM768-X25519"},
+		{KeyExchangeTypeMLKEM1024P384.String(), "MLKEM1024-P384"},
+		{KeyMakerTypeBLAKE3.String(), "BLAKE3"},
+		{KeyMakerTypeHKDFSHA512.String(), "HKDF-SHA512"},
+		{KeyPairTypeEd25519.String(), "Ed25519"},
+		{KeyPairTypeMLDSA65Ed25519.String(), "MLDSA65-Ed25519-SHA512"},
+		{KeyPairTypeMLDSA87ECDSAP521.String(), "MLDSA87-ECDSA-P521-SHA512"},
+		{ChallengeTypeContextHashBLAKE3.String(), "context-hash-blake3"},
+		{ChallengeTypeContextHashSHA512.String(), "context-hash-sha512"},
+		{MsgAuthCodeTypeHMACBLAKE3.String(), "HMAC-BLAKE3"},
+		{MsgAuthCodeTypeBLAKE3.String(), "BLAKE3"},
+		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},
+
+		// Deprecated names.
+		{SHA2_224.String(), "SHA-224"},
+		{SHA2_256.String(), "SHA-256"},
+		{SHA2_384.String(), "SHA-384"},
+		{SHA2_512.String(), "SHA-512"},
+		{SHA2_512_224.String(), "SHA-512/224"},
+		{SHA2_512_256.String(), "SHA-512/256"},
+		{KeyMakerTypeBlake3.String(), "BLAKE3"},
+		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
+		{MsgAuthCodeTypeHMACBlake3.String(), "HMAC-BLAKE3"},
+		{MsgAuthCodeTypeBlake3.String(), "BLAKE3"},
 	} {
 		if tc.got != tc.want {
 			t.Fatalf("String() = %q, want %q", tc.got, tc.want)
