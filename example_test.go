@@ -5,6 +5,7 @@ package crop_test
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"log"
@@ -168,7 +169,7 @@ func ExampleNewKeyMaker() {
 		log.Fatal(err)
 	}
 	fmt.Println("key length:", len(encryptionKey))
-	fmt.Println("keys equal:", bytes.Equal(encryptionKey, signingKey))
+	fmt.Println("keys equal:", subtle.ConstantTimeCompare(encryptionKey, signingKey) == 1)
 
 	// Output:
 	// key length: 32
