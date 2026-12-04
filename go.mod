@@ -9,7 +9,7 @@ retract (
 	[v0.0.0-0, v0.2.0]
 )
 
-go 1.26
+go 1.27
 
 require (
 	filippo.io/edwards25519 v1.2.0

@@ -6,7 +6,7 @@
 // (tidy drops the old version from go.sum, which `just modules` requires).
 module github.com/mycoria/crop/tools/govulncheck
 
-go 1.26.0
+go 1.27
 
 tool golang.org/x/vuln/cmd/govulncheck
 
