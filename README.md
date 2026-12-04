@@ -11,11 +11,13 @@ examples, starting with a full key exchange and message authentication between t
 
 ## Suites
 
-A `Suite` names the algorithms that a protocol uses together. `LiteV1` and `SolidV1` pair a
-post-quantum algorithm with a proven classical one wherever crop uses public keys, so that
-key exchanges and signatures stay secure as long as either algorithm holds.
+A `Suite` names the algorithms that a protocol uses together, and they never change: a new
+set of algorithms is a new suite version. `ClassicV1`, formerly `Default`, uses classical
+algorithms only. `LiteV1` and `SolidV1` pair a post-quantum algorithm with a proven classical
+one wherever crop uses public keys, so that key exchanges and signatures stay secure as long
+as either algorithm holds.
 
-| Part | `Default` | `LiteV1` | `SolidV1` |
+| Part | `ClassicV1` | `LiteV1` | `SolidV1` |
 |---|---|---|---|
 | Security target | 128-bit, classical only | 128-bit (post-quantum: NIST category 3) | 256-bit (NIST category 5) |
 | Key exchange | X25519 | `MLKEM768-X25519` (X-Wing) | `MLKEM1024-P384` |
@@ -50,7 +52,7 @@ post-quantum and the classical secret, so the key stays secure as long as either
 ## Conformity
 
 How the suites conform to the main cryptography standards and guidelines, as of December
-2026. `Default` predates them and conforms to none that requires post-quantum algorithms.
+2026. `ClassicV1` predates them and conforms to none that requires post-quantum algorithms.
 
 | Framework | `LiteV1` | `SolidV1` | Notes |
 |---|---|---|---|

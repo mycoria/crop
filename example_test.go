@@ -14,10 +14,10 @@ import (
 	"github.com/mycoria/crop"
 )
 
-// Two peers agree on keys with the default suite, and then exchange messages
+// Two peers agree on keys with the LiteV1 suite, and then exchange messages
 // that only the other peer can verify, once.
 func Example() {
-	suite := crop.Default
+	suite := crop.LiteV1
 
 	// Alice starts the key exchange as the initiator and sends Bob her
 	// exchange message; Bob, the responder, makes his keys from it and replies
@@ -85,7 +85,7 @@ func Example() {
 // A signer shares its public key in the text format; a verifier loads it,
 // which validates the key, and checks signatures with it.
 func ExampleNewKeyPair() {
-	signer, err := crop.NewKeyPair(crop.Default.KeyPairType())
+	signer, err := crop.NewKeyPair(crop.LiteV1.KeyPairType())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func ExampleNewKeyPair() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	text := stored.Text() // "Ed25519:public:<base58>"
+	text := stored.Text() // "MLDSA65-Ed25519-SHA512:public:<base58>"
 
 	// Load it on the verifying side.
 	loaded, err := crop.LoadKeyFromText(text)
@@ -230,11 +230,11 @@ func ExampleNewChallenge() {
 	purpose := "unlock " + secret
 
 	// Each side passes its own context first.
-	door, err := crop.NewChallenge(crop.Default.ChallengeType(), purpose, "door", "phone")
+	door, err := crop.NewChallenge(crop.LiteV1.ChallengeType(), purpose, "door", "phone")
 	if err != nil {
 		log.Fatal(err)
 	}
-	phone, err := crop.NewChallenge(crop.Default.ChallengeType(), purpose, "phone", "door")
+	phone, err := crop.NewChallenge(crop.LiteV1.ChallengeType(), purpose, "phone", "door")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func ExampleNewChallenge() {
 // A key maker derives independent keys for different purposes from the same
 // key material.
 func ExampleNewKeyMaker() {
-	km, err := crop.NewKeyMaker(crop.Default.KeyMakerType(), crop.NewSecret(32))
+	km, err := crop.NewKeyMaker(crop.LiteV1.KeyMakerType(), crop.NewSecret(32))
 	if err != nil {
 		log.Fatal(err)
 	}

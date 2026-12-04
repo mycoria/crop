@@ -19,6 +19,8 @@ func TestSuites(t *testing.T) {
 		ch    ChallengeType
 		mac   MsgAuthCodeType
 	}{
+		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBlake3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBlake3},
+		// Default stays ClassicV1, for the callers that still use it.
 		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBlake3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBlake3},
 		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
 		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
@@ -49,7 +51,7 @@ func TestSuites(t *testing.T) {
 func TestSuites_WorkTogether(t *testing.T) {
 	t.Parallel()
 
-	for name, suite := range map[string]Suite{"Default": Default, "LiteV1": LiteV1, "SolidV1": SolidV1} {
+	for name, suite := range map[string]Suite{"ClassicV1": ClassicV1, "LiteV1": LiteV1, "SolidV1": SolidV1} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			checkSuiteWorks(t, suite)

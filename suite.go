@@ -1,13 +1,32 @@
 package crop
 
-// Default is the default cryptographic suite using X25519, BLAKE3, Ed25519, context hashing, and HMAC-BLAKE3.
-var Default = Suite{
+// ClassicV1 is the classical suite, without post-quantum algorithms:
+//
+//   - key exchange: X25519;
+//   - key maker: BLAKE3;
+//   - key pair: Ed25519;
+//   - challenge: context-hash-bl3;
+//   - MAC: HMAC-BLAKE3.
+//
+// An attacker with a quantum computer can break its key exchange and
+// signatures. Use it only where peers or stored keys need the classic
+// algorithms. The allow list does not allow it by default: a package that
+// needs it calls AddAllowedSuites(ClassicV1) from an init function. Its
+// algorithms never change: a new set of algorithms is a new suite version.
+var ClassicV1 = Suite{
 	keyExchange: KeyExchangeTypeX25519,
 	keyMaker:    KeyMakerTypeBlake3,
 	keyPair:     KeyPairTypeEd25519,
 	challenge:   ChallengeTypeContextHashBl3,
 	msgAuthCode: MsgAuthCodeTypeHMACBlake3,
 }
+
+// Default is ClassicV1, the suite crop had before its post-quantum suites.
+//
+// Deprecated: Default has no post-quantum algorithms. Use LiteV1 or SolidV1,
+// or name ClassicV1 where the classic algorithms are needed. Default stays
+// ClassicV1.
+var Default = ClassicV1
 
 // LiteV1 is the post-quantum suite for light devices, with a 128-bit security
 // target. Its key exchange and signatures each pair a post-quantum algorithm
