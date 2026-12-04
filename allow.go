@@ -32,7 +32,12 @@ type allowedKey struct {
 }
 
 // keyOf returns the allow list key of an algorithm of one of the five types.
+// The two names of the BLAKE3 challenge share a key, as they are one
+// algorithm.
 func keyOf(alg Algorithm) allowedKey {
+	if alg == ChallengeTypeContextHashBl3 {
+		alg = ChallengeTypeContextHashBLAKE3
+	}
 	return allowedKey{family: alg.algorithmFamily(), name: alg.String()}
 }
 
@@ -119,7 +124,7 @@ func SetAllowedAlgorithms(algorithms ...Algorithm) error {
 }
 
 // AddAllowedAlgorithms adds the given algorithms to the allow list, e.g. an
-// algorithm that is in no suite, such as MsgAuthCodeTypeBlake3. It returns an
+// algorithm that is in no suite, such as MsgAuthCodeTypeBLAKE3. It returns an
 // error for an algorithm that crop does not know, or that is not a value of
 // one of the five algorithm types (see Algorithm), and then leaves the list
 // unchanged.

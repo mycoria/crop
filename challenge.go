@@ -12,16 +12,29 @@ import (
 type ChallengeType string
 
 const (
-	// ChallengeTypeContextHashBl3 uses context-bound hashing with BLAKE3.
-	ChallengeTypeContextHashBl3 ChallengeType = "context-hash-bl3"
-	// ChallengeTypeContextHashSHA512 uses context-bound hashing with SHA-512.
+	// ChallengeTypeContextHashBLAKE3 uses context-bound hashing with BLAKE3.
+	ChallengeTypeContextHashBLAKE3 ChallengeType = "context-hash-blake3"
+	// ChallengeTypeContextHashSHA512 uses context-bound hashing with SHA-512,
+	// of the SHA-2 family (FIPS 180-4).
 	ChallengeTypeContextHashSHA512 ChallengeType = "context-hash-sha512"
+
+	// TODO(v2): remove ChallengeTypeContextHashBl3 and its value — crop's v2
+	// release.
+
+	// ChallengeTypeContextHashBl3 is ChallengeTypeContextHashBLAKE3 under the
+	// name it had before v0.4.0, which ClassicV1 and Default keep. Responses do
+	// not depend on the name, so a challenge under either name accepts the
+	// responses of the other, and the allow list treats both as one algorithm.
+	//
+	// Deprecated: Use ChallengeTypeContextHashBLAKE3. crop accepts this name
+	// until its v2 release.
+	ChallengeTypeContextHashBl3 ChallengeType = "context-hash-bl3"
 )
 
 // IsValid returns whether this challenge type is supported.
 func (ct ChallengeType) IsValid() bool {
 	switch ct {
-	case ChallengeTypeContextHashBl3:
+	case ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3:
 		return true
 	case ChallengeTypeContextHashSHA512:
 		return true
@@ -50,10 +63,10 @@ func (ct ChallengeType) New(purpose, requesterContext, responderContext string) 
 	}
 
 	switch ct {
-	case ChallengeTypeContextHashBl3, ChallengeTypeContextHashSHA512:
+	case ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3, ChallengeTypeContextHashSHA512:
 		h := BLAKE3
 		if ct == ChallengeTypeContextHashSHA512 {
-			h = SHA2_512
+			h = SHA512
 		}
 		return &HashedContextChallenge{
 			challengeType:    ct,

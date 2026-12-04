@@ -13,10 +13,18 @@ import (
 type KeyMakerType string
 
 const (
-	// KeyMakerTypeBlake3 derives keys using BLAKE3.
-	KeyMakerTypeBlake3 KeyMakerType = "BLAKE3"
-	// KeyMakerTypeHKDFSHA512 derives keys using HKDF with SHA-512 (RFC 5869).
+	// KeyMakerTypeBLAKE3 derives keys using BLAKE3.
+	KeyMakerTypeBLAKE3 KeyMakerType = "BLAKE3"
+	// KeyMakerTypeHKDFSHA512 derives keys using HKDF (RFC 5869) with SHA-512,
+	// of the SHA-2 family (FIPS 180-4).
 	KeyMakerTypeHKDFSHA512 KeyMakerType = "HKDF-SHA512"
+
+	// TODO(v2): remove KeyMakerTypeBlake3 — crop's v2 release.
+
+	// KeyMakerTypeBlake3 is KeyMakerTypeBLAKE3.
+	//
+	// Deprecated: Use KeyMakerTypeBLAKE3, which has the same value.
+	KeyMakerTypeBlake3 = KeyMakerTypeBLAKE3
 
 	// keyMakerContext is the BLAKE3 key derivation context. BLAKE3 requires it
 	// to be a hardcoded constant, so the key context and party are hashed
@@ -49,7 +57,7 @@ const (
 // IsValid returns whether this key maker type is supported.
 func (kmt KeyMakerType) IsValid() bool {
 	switch kmt {
-	case KeyMakerTypeBlake3:
+	case KeyMakerTypeBLAKE3:
 		return true
 	case KeyMakerTypeHKDFSHA512:
 		return true
@@ -97,8 +105,8 @@ func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 	}
 
 	switch kmt {
-	case KeyMakerTypeBlake3:
-		return &Blake3Keymaker{
+	case KeyMakerTypeBLAKE3:
+		return &BLAKE3KeyMaker{
 			material: keyMaterial,
 		}, nil
 
@@ -133,18 +141,25 @@ type KeyMaker interface {
 	Burn()
 }
 
-// Blake3Keymaker implements KeyMaker using BLAKE3 key derivation.
-type Blake3Keymaker struct {
+// TODO(v2): remove Blake3Keymaker — crop's v2 release.
+
+// Blake3Keymaker is BLAKE3KeyMaker.
+//
+// Deprecated: Use BLAKE3KeyMaker.
+type Blake3Keymaker = BLAKE3KeyMaker
+
+// BLAKE3KeyMaker implements KeyMaker using BLAKE3 key derivation.
+type BLAKE3KeyMaker struct {
 	// lock keeps Burn from changing the material while deriving keys.
 	lock     sync.RWMutex
 	material []byte
 }
 
-func (b3km *Blake3Keymaker) Type() KeyMakerType {
-	return KeyMakerTypeBlake3
+func (b3km *BLAKE3KeyMaker) Type() KeyMakerType {
+	return KeyMakerTypeBLAKE3
 }
 
-func (b3km *Blake3Keymaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
+func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
 	// Clamp negative lengths, on which make panics, and allocate at most one
 	// byte more than the maximum, so that a huge length cannot crash the
 	// process. DeriveKeyInto checks for Burn first, then rejects lengths that
@@ -156,7 +171,7 @@ func (b3km *Blake3Keymaker) DeriveKey(keyContext, keyParty string, keyLength int
 	return dst, nil
 }
 
-func (b3km *Blake3Keymaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
+func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
 	b3km.lock.RLock()
 	defer b3km.lock.RUnlock()
 
@@ -185,7 +200,7 @@ func (b3km *Blake3Keymaker) DeriveKeyInto(keyContext, keyParty string, dst []byt
 	return nil
 }
 
-func (b3km *Blake3Keymaker) Burn() {
+func (b3km *BLAKE3KeyMaker) Burn() {
 	b3km.lock.Lock()
 	defer b3km.lock.Unlock()
 
@@ -206,7 +221,7 @@ func (hkm *HKDFSHA512KeyMaker) Type() KeyMakerType {
 }
 
 func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	// Allocate as Blake3Keymaker.DeriveKey does, so that a huge length cannot
+	// Allocate as BLAKE3KeyMaker.DeriveKey does, so that a huge length cannot
 	// crash the process; DeriveKeyInto decides the error.
 	dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
 	if err := hkm.DeriveKeyInto(keyContext, keyParty, dst); err != nil {

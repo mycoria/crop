@@ -18,14 +18,27 @@ import (
 type MsgAuthCodeType string
 
 const (
-	// MsgAuthCodeTypeHMACBlake3 uses HMAC with BLAKE3. In Go's FIPS 140-only
+	// MsgAuthCodeTypeHMACBLAKE3 uses HMAC with BLAKE3. In Go's FIPS 140-only
 	// mode (GODEBUG=fips140=only), whose HMAC allows only SHA-2 and SHA-3,
 	// creating a handler of this type fails with an error.
-	MsgAuthCodeTypeHMACBlake3 MsgAuthCodeType = "HMAC-BLAKE3"
-	// MsgAuthCodeTypeBlake3 uses keyed BLAKE3.
-	MsgAuthCodeTypeBlake3 MsgAuthCodeType = "BLAKE3"
-	// MsgAuthCodeTypeHMACSHA512 uses HMAC with SHA-512.
+	MsgAuthCodeTypeHMACBLAKE3 MsgAuthCodeType = "HMAC-BLAKE3"
+	// MsgAuthCodeTypeBLAKE3 uses keyed BLAKE3.
+	MsgAuthCodeTypeBLAKE3 MsgAuthCodeType = "BLAKE3"
+	// MsgAuthCodeTypeHMACSHA512 uses HMAC with SHA-512, of the SHA-2 family
+	// (FIPS 180-4).
 	MsgAuthCodeTypeHMACSHA512 MsgAuthCodeType = "HMAC-SHA512"
+
+	// TODO(v2): remove MsgAuthCodeTypeHMACBlake3 and MsgAuthCodeTypeBlake3 —
+	// crop's v2 release.
+
+	// MsgAuthCodeTypeHMACBlake3 is MsgAuthCodeTypeHMACBLAKE3.
+	//
+	// Deprecated: Use MsgAuthCodeTypeHMACBLAKE3, which has the same value.
+	MsgAuthCodeTypeHMACBlake3 = MsgAuthCodeTypeHMACBLAKE3
+	// MsgAuthCodeTypeBlake3 is MsgAuthCodeTypeBLAKE3.
+	//
+	// Deprecated: Use MsgAuthCodeTypeBLAKE3, which has the same value.
+	MsgAuthCodeTypeBlake3 = MsgAuthCodeTypeBLAKE3
 
 	macMinKeySize   = 16
 	blake3KeySize   = 32
@@ -46,9 +59,9 @@ const (
 // IsValid returns whether this MAC type is supported.
 func (act MsgAuthCodeType) IsValid() bool {
 	switch act {
-	case MsgAuthCodeTypeHMACBlake3:
+	case MsgAuthCodeTypeHMACBLAKE3:
 		return true
-	case MsgAuthCodeTypeBlake3:
+	case MsgAuthCodeTypeBLAKE3:
 		return true
 	case MsgAuthCodeTypeHMACSHA512:
 		return true
@@ -128,16 +141,16 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 
 	// Create handler based on type.
 	switch act {
-	case MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeHMACSHA512:
+	case MsgAuthCodeTypeHMACBLAKE3, MsgAuthCodeTypeHMACSHA512:
 		// crypto/hmac panics for BLAKE3 in FIPS 140-only mode. Fail with an
 		// error instead, so that a peer that picks the MAC type cannot crash
 		// the program.
-		if act == MsgAuthCodeTypeHMACBlake3 && fips140.Enforced() {
+		if act == MsgAuthCodeTypeHMACBLAKE3 && fips140.Enforced() {
 			return nil, errHMACBLAKE3FIPS140Only
 		}
 		h, minKeySize := BLAKE3, macMinKeySize
 		if act == MsgAuthCodeTypeHMACSHA512 {
-			h, minKeySize = SHA2_512, hmacSHA512MinKeySize
+			h, minKeySize = SHA512, hmacSHA512MinKeySize
 		}
 		// HMAC accepts keys of any length, even empty ones, so enforce a minimum.
 		if len(signKey) < minKeySize || len(verifyKey) < minKeySize {
@@ -156,7 +169,7 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 			verifier:    hmac.New(h.New, verifyKey),
 		}, nil
 
-	case MsgAuthCodeTypeBlake3:
+	case MsgAuthCodeTypeBLAKE3:
 		if len(signKey) != blake3KeySize || len(verifyKey) != blake3KeySize {
 			return nil, fmt.Errorf("%w: keyed BLAKE3 keys must be %d bytes", ErrInvalidKeySize, blake3KeySize)
 		}
@@ -175,7 +188,7 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 			return nil, err
 		}
 		return &HashBasedMAC{
-			handlerType: MsgAuthCodeTypeBlake3,
+			handlerType: MsgAuthCodeTypeBLAKE3,
 			seqChecker:  seqChecker,
 			signer:      signer,
 			verifier:    verifier,

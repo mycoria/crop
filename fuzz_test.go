@@ -221,13 +221,13 @@ func FuzzMakeKeys(f *testing.F) {
 	f.Fuzz(func(t *testing.T, responder bool, exchMsg []byte) {
 		for _, kxt := range allKeyExchangeTypes {
 			kx := newKeyExchange(t, kxt, responder)
-			if _, err := kx.MakeKeys(exchMsg, KeyMakerTypeBlake3); err != nil {
+			if _, err := kx.MakeKeys(exchMsg, KeyMakerTypeBLAKE3); err != nil {
 				if !errors.Is(err, ErrInvalidFormat) && !errors.Is(err, ErrZeroKey) {
 					t.Fatalf("%s: MakeKeys = %v, want ErrInvalidFormat or ErrZeroKey", kxt, err)
 				}
 				continue
 			}
-			if _, err := kx.MakeKeys(exchMsg, KeyMakerTypeBlake3); !errors.Is(err, ErrCannotReuse) {
+			if _, err := kx.MakeKeys(exchMsg, KeyMakerTypeBLAKE3); !errors.Is(err, ErrCannotReuse) {
 				t.Fatalf("%s: key exchange was not used up after a successful MakeKeys: %v", kxt, err)
 			}
 		}

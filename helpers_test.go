@@ -64,7 +64,7 @@ func mustMakeEd25519KeyPair(tb testing.TB, privKey ed25519.PrivateKey, pubKey ed
 var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]byte{0xB}, 32)
 
 // allAuthCodeTypes lists every MAC type, for tests that cover them all.
-var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3, MsgAuthCodeTypeHMACSHA512}
+var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBLAKE3, MsgAuthCodeTypeBLAKE3, MsgAuthCodeTypeHMACSHA512}
 
 // allKeyExchangeTypes lists every key exchange type, for tests that cover them all.
 var allKeyExchangeTypes = []KeyExchangeType{KeyExchangeTypeX25519, KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384}
@@ -79,7 +79,7 @@ var allKeyMakers = []struct {
 	kmt         KeyMakerType
 	minMaterial int
 }{
-	{KeyMakerTypeBlake3, keyMakerMinKeySize},
+	{KeyMakerTypeBLAKE3, keyMakerMinKeySize},
 	{KeyMakerTypeHKDFSHA512, hkdfSHA512MinKeySize},
 }
 
@@ -88,6 +88,7 @@ var allChallengeTypes = []struct {
 	ct           ChallengeType
 	responseSize int
 }{
+	{ChallengeTypeContextHashBLAKE3, 32},
 	{ChallengeTypeContextHashBl3, 32},
 	{ChallengeTypeContextHashSHA512, 64},
 }

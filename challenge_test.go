@@ -13,11 +13,47 @@ import (
 func TestChallengeType_IsValid(t *testing.T) {
 	t.Parallel()
 
+	if !ChallengeTypeContextHashBLAKE3.IsValid() {
+		t.Fatalf("expected ChallengeTypeContextHashBLAKE3 to be valid")
+	}
 	if !ChallengeTypeContextHashBl3.IsValid() {
-		t.Fatalf("expected ChallengeTypeContextHashBl3 to be valid")
+		t.Fatalf("expected the deprecated ChallengeTypeContextHashBl3 to be valid")
 	}
 	if ChallengeType("nope").IsValid() {
 		t.Fatalf("expected unknown challenge type to be invalid")
+	}
+}
+
+// TestHashedContextChallenge_OldBLAKE3NameInteroperates checks that the
+// deprecated name of the BLAKE3 challenge, which ClassicV1 keeps, and its
+// current name are one algorithm: a challenge under either name accepts the
+// responses made under the other, so that peers can switch names one at a
+// time. Type returns the name a challenge was made with.
+func TestHashedContextChallenge_OldBLAKE3NameInteroperates(t *testing.T) {
+	t.Parallel()
+
+	for _, names := range [][2]ChallengeType{
+		{ChallengeTypeContextHashBl3, ChallengeTypeContextHashBLAKE3},
+		{ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3},
+	} {
+		requester, err := NewChallenge(names[0], "auth", "alice", "bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		responder, err := NewChallenge(names[1], "auth", "bob", "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := responder.MakeResponse(requester.GetChallenge())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := requester.CheckResponse(response); err != nil {
+			t.Fatalf("%s rejects a response made under %s: %v", names[0], names[1], err)
+		}
+		if requester.Type() != names[0] || responder.Type() != names[1] {
+			t.Fatalf("Type() = %s and %s, want %s and %s", requester.Type(), responder.Type(), names[0], names[1])
+		}
 	}
 }
 
@@ -43,7 +79,7 @@ func TestHashedContextChallenge_BasicFlow_Succeeds(t *testing.T) {
 	)
 
 	// Requester constructs challenge
-	reqCh, err := NewChallenge(ChallengeTypeContextHashBl3, purpose, reqCtx, resCtx)
+	reqCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
 	if err != nil {
 		t.Fatalf("NewChallenge requester: %v", err)
 	}
@@ -60,7 +96,7 @@ func TestHashedContextChallenge_BasicFlow_Succeeds(t *testing.T) {
 	}
 
 	// Responder constructs with SWAPPED roles (this is required by the protocol)
-	resCh, err := NewChallenge(ChallengeTypeContextHashBl3, purpose, resCtx, reqCtx)
+	resCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
 	if err != nil {
 		t.Fatalf("NewChallenge responder(swapped): %v", err)
 	}
@@ -85,9 +121,9 @@ func TestHashedContextChallenge_BadResponse_Fails(t *testing.T) {
 	t.Parallel()
 
 	// Build proper requester/responder pair
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBl3, "p", "req", "res")
+	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, "p", "req", "res")
 	hReq := reqCh.(*HashedContextChallenge)
-	resCh, _ := NewChallenge(ChallengeTypeContextHashBl3, "p", "res", "req")
+	resCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, "p", "res", "req")
 	hRes := resCh.(*HashedContextChallenge)
 
 	chal := hReq.GetChallenge()
@@ -119,9 +155,9 @@ func TestHashedContextChallenge_WrongChallengeBytes_Fails(t *testing.T) {
 	)
 
 	// Proper requester/responder pair (responder has swapped roles)
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBl3, purpose, reqCtx, resCtx)
+	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
 	hReq := reqCh.(*HashedContextChallenge)
-	resCh, _ := NewChallenge(ChallengeTypeContextHashBl3, purpose, resCtx, reqCtx)
+	resCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
 	hRes := resCh.(*HashedContextChallenge)
 
 	chal := hReq.GetChallenge()
@@ -152,11 +188,11 @@ func TestHashedContextChallenge_RolesMustBeSwappedForSuccess(t *testing.T) {
 	)
 
 	// Requester's challenge object
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBl3, purpose, reqCtx, resCtx)
+	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
 	hReq := reqCh.(*HashedContextChallenge)
 
 	// Responder mistakenly uses the SAME roles (not swapped) -> should FAIL
-	resChBad, _ := NewChallenge(ChallengeTypeContextHashBl3, purpose, reqCtx, resCtx)
+	resChBad, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
 	hResBad := resChBad.(*HashedContextChallenge)
 
 	respBad, _ := hResBad.MakeResponse(hReq.GetChallenge())
@@ -165,7 +201,7 @@ func TestHashedContextChallenge_RolesMustBeSwappedForSuccess(t *testing.T) {
 	}
 
 	// Responder uses swapped roles -> should SUCCEED
-	resChGood, _ := NewChallenge(ChallengeTypeContextHashBl3, purpose, resCtx, reqCtx)
+	resChGood, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
 	hResGood := resChGood.(*HashedContextChallenge)
 
 	respGood, _ := hResGood.MakeResponse(hReq.GetChallenge())
@@ -182,24 +218,24 @@ func TestHashedContextChallenge_ResponseVariesWithInputs(t *testing.T) {
 	baseRes := "res"
 
 	// Base pair
-	reqBase, _ := NewChallenge(ChallengeTypeContextHashBl3, basePurpose, baseReq, baseRes)
+	reqBase, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseReq, baseRes)
 	hReq := reqBase.(*HashedContextChallenge)
-	resBase, _ := NewChallenge(ChallengeTypeContextHashBl3, basePurpose, baseRes, baseReq)
+	resBase, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseRes, baseReq)
 	hRes := resBase.(*HashedContextChallenge)
 
 	baseChal := hReq.GetChallenge()
 	baseResp, _ := hRes.MakeResponse(baseChal)
 
 	// Change purpose
-	resP, _ := NewChallenge(ChallengeTypeContextHashBl3, basePurpose+"-x", baseRes, baseReq)
+	resP, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose+"-x", baseRes, baseReq)
 	rP, _ := resP.(*HashedContextChallenge).MakeResponse(baseChal)
 
 	// Change requester (and thus responder in the swapped pair)
-	resR, _ := NewChallenge(ChallengeTypeContextHashBl3, basePurpose, baseRes, baseReq+"-x")
+	resR, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseRes, baseReq+"-x")
 	rR, _ := resR.(*HashedContextChallenge).MakeResponse(baseChal)
 
 	// Change responder (and thus requester in the swapped pair)
-	resS, _ := NewChallenge(ChallengeTypeContextHashBl3, basePurpose, baseRes+"-x", baseReq)
+	resS, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseRes+"-x", baseReq)
 	rS, _ := resS.(*HashedContextChallenge).MakeResponse(baseChal)
 
 	// Change challenge input
@@ -231,9 +267,9 @@ func TestHashedContextChallenge_ResponseMatchesIndependentComputation(t *testing
 	)
 
 	// Requester and swapped responder
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBl3, purpose, reqCtx, resCtx)
+	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
 	hReq := reqCh.(*HashedContextChallenge)
-	resCh, _ := NewChallenge(ChallengeTypeContextHashBl3, purpose, resCtx, reqCtx)
+	resCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
 	hRes := resCh.(*HashedContextChallenge)
 
 	chal := hReq.GetChallenge()
@@ -267,12 +303,12 @@ func TestHashedContextChallenge_ResponseMatchesIndependentComputation(t *testing
 func TestHashedContextChallenge_TypeAndChallengeSize(t *testing.T) {
 	t.Parallel()
 
-	c, err := NewChallenge(ChallengeTypeContextHashBl3, "purpose", "a", "b")
+	c, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "purpose", "a", "b")
 	if err != nil {
 		t.Fatalf("NewChallenge error: %v", err)
 	}
-	if c.Type() != ChallengeTypeContextHashBl3 {
-		t.Fatalf("Type() = %q, want %q", c.Type(), ChallengeTypeContextHashBl3)
+	if c.Type() != ChallengeTypeContextHashBLAKE3 {
+		t.Fatalf("Type() = %q, want %q", c.Type(), ChallengeTypeContextHashBLAKE3)
 	}
 	if got := len(c.GetChallenge()); got != 32 {
 		t.Fatalf("challenge size = %d, want 32", got)
@@ -285,11 +321,11 @@ func TestHashedContextChallenge_TypeAndChallengeSize(t *testing.T) {
 func TestHashedContextChallenge_SingleUse(t *testing.T) {
 	t.Parallel()
 
-	reqCh, err := NewChallenge(ChallengeTypeContextHashBl3, "auth", "alice", "bob")
+	reqCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "auth", "alice", "bob")
 	if err != nil {
 		t.Fatalf("NewChallenge requester: %v", err)
 	}
-	resCh, err := NewChallenge(ChallengeTypeContextHashBl3, "auth", "bob", "alice")
+	resCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "auth", "bob", "alice")
 	if err != nil {
 		t.Fatalf("NewChallenge responder: %v", err)
 	}
@@ -326,7 +362,7 @@ func TestNewChallenge_RejectsEqualContexts(t *testing.T) {
 	t.Parallel()
 
 	for _, ctx := range []string{"", "alice"} {
-		if c, err := NewChallenge(ChallengeTypeContextHashBl3, "secret purpose", ctx, ctx); err == nil || c != nil {
+		if c, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "secret purpose", ctx, ctx); err == nil || c != nil {
 			t.Fatalf("NewChallenge with equal contexts %q = %v, %v; want nil, error", ctx, c, err)
 		}
 	}

@@ -5,7 +5,8 @@ package crop
 //   - key exchange: X25519;
 //   - key maker: BLAKE3;
 //   - key pair: Ed25519;
-//   - challenge: context-hash-bl3;
+//   - challenge: context-hash-bl3, the BLAKE3 challenge under the name it had
+//     before v0.4.0;
 //   - MAC: HMAC-BLAKE3.
 //
 // An attacker with a quantum computer can break its key exchange and
@@ -15,10 +16,12 @@ package crop
 // algorithms never change: a new set of algorithms is a new suite version.
 var ClassicV1 = Suite{
 	keyExchange: KeyExchangeTypeX25519,
-	keyMaker:    KeyMakerTypeBlake3,
+	keyMaker:    KeyMakerTypeBLAKE3,
 	keyPair:     KeyPairTypeEd25519,
+	// The deprecated name: a suite's algorithm names never change, and peers
+	// may compare them.
 	challenge:   ChallengeTypeContextHashBl3,
-	msgAuthCode: MsgAuthCodeTypeHMACBlake3,
+	msgAuthCode: MsgAuthCodeTypeHMACBLAKE3,
 }
 
 // Default is ClassicV1, the suite crop had before its post-quantum suites.

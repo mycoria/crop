@@ -217,7 +217,13 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 		}
 	}
 
-	// One algorithm allowed: its entry points work, all others fail.
+	// One algorithm allowed: its entry points work, all others fail. The two
+	// names of the BLAKE3 challenge are one algorithm, so allowing either
+	// allows both.
+	blake3Challenge := []Algorithm{ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3}
+	sameAlgorithm := func(a, b Algorithm) bool {
+		return a == b || slices.Contains(blake3Challenge, a) && slices.Contains(blake3Challenge, b)
+	}
 	for _, alg := range everyAlgorithm() {
 		if err := SetAllowedAlgorithms(alg); err != nil {
 			t.Fatal(err)
@@ -225,9 +231,9 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 		for _, entry := range entries {
 			err := entry.try()
 			switch {
-			case entry.alg == alg && err != nil:
-				t.Errorf("%s with only it allowed: %v", entry.name, err)
-			case entry.alg != alg && !errors.Is(err, ErrNotAllowed):
+			case sameAlgorithm(entry.alg, alg) && err != nil:
+				t.Errorf("%s with only %s %s allowed: %v", entry.name, alg.algorithmFamily(), alg, err)
+			case !sameAlgorithm(entry.alg, alg) && !errors.Is(err, ErrNotAllowed):
 				t.Errorf("%s with only %s %s allowed: got %v, want ErrNotAllowed", entry.name, alg.algorithmFamily(), alg, err)
 			}
 		}
@@ -310,8 +316,8 @@ func TestAllowList_SetAndAdd(t *testing.T) { //nolint:paralleltest // Changes th
 	}{
 		{"set suite", func() error { return SetAllowedSuites(LiteV1) }, lite},
 		{"add suite", func() error { return AddAllowedSuites(ClassicV1) }, union(lite, classic)},
-		{"set algorithm replaces suites", func() error { return SetAllowedAlgorithms(MsgAuthCodeTypeBlake3) }, keysOf(MsgAuthCodeTypeBlake3)},
-		{"add algorithm", func() error { return AddAllowedAlgorithms(KeyMakerTypeBlake3) }, keysOf(MsgAuthCodeTypeBlake3, KeyMakerTypeBlake3)},
+		{"set algorithm replaces suites", func() error { return SetAllowedAlgorithms(MsgAuthCodeTypeBLAKE3) }, keysOf(MsgAuthCodeTypeBLAKE3)},
+		{"add algorithm", func() error { return AddAllowedAlgorithms(KeyMakerTypeBLAKE3) }, keysOf(MsgAuthCodeTypeBLAKE3, KeyMakerTypeBLAKE3)},
 		{"set suite replaces algorithms", func() error { return SetAllowedSuites(ClassicV1) }, classic},
 		{"set no suites", func() error { return SetAllowedSuites() }, keysOf()},
 		{"add suites", func() error { return AddAllowedSuites(LiteV1, ClassicV1) }, union(lite, classic)},
@@ -329,7 +335,7 @@ func TestAllowList_SetAndAdd(t *testing.T) { //nolint:paralleltest // Changes th
 	if err := SetAllowedSuites(LiteV1); err != nil {
 		t.Fatal(err)
 	}
-	keyMakerType := KeyMakerTypeBlake3
+	keyMakerType := KeyMakerTypeBLAKE3
 	invalidAlgorithms := map[string]Algorithm{
 		"unknown key exchange": KeyExchangeType("unknown"),
 		"unknown key maker":    KeyMakerType("unknown"),
@@ -343,7 +349,7 @@ func TestAllowList_SetAndAdd(t *testing.T) { //nolint:paralleltest // Changes th
 			Algorithm
 
 			b []byte
-		}{Algorithm: KeyMakerTypeBlake3},
+		}{Algorithm: KeyMakerTypeBLAKE3},
 		"embedding nil": struct{ Algorithm }{},
 	}
 	for name, alg := range invalidAlgorithms {
@@ -399,7 +405,7 @@ func TestAllowList_Concurrent(t *testing.T) { //nolint:paralleltest // Changes t
 				case 1:
 					err = AddAllowedAlgorithms(KeyMakerTypeHKDFSHA512)
 				case 2, 3:
-					_, err = NewKeyMaker(KeyMakerTypeBlake3, NewSecret(32))
+					_, err = NewKeyMaker(KeyMakerTypeBLAKE3, NewSecret(32))
 					if errors.Is(err, ErrNotAllowed) {
 						err = nil
 					}

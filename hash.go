@@ -15,54 +15,107 @@ import (
 	_ "golang.org/x/crypto/sha3"    // Register algorithms.
 )
 
-// Hash is a hash algorithm.
+// Hash is a hash algorithm. Its name is the one that Go's crypto.Hash gives it,
+// such as "SHA-512" or "SHA3-512"; BLAKE3, which crypto.Hash lacks, is
+// "BLAKE3". Before v0.4.0, crop named hashes "SHA2_512", "SHA3_512" and so on.
+// crop reads those names until its v2 release, but older versions of crop do
+// not read the current ones. A program that compares hash names from storage
+// or from a peer must expect both forms.
 type Hash string
 
-// Hashes
+// Hashes, named as Hash describes. SHA224 to SHA512_256 are the SHA-2 family:
+// SHA512 is SHA-2's SHA-512, and SHA3_512 is its SHA-3 counterpart.
 //
 //nolint:golint,stylecheck
 const (
-	// SHA2.
-	SHA2_224     Hash = "SHA2_224"
-	SHA2_256     Hash = "SHA2_256"
-	SHA2_384     Hash = "SHA2_384"
-	SHA2_512     Hash = "SHA2_512"
-	SHA2_512_224 Hash = "SHA2_512_224"
-	SHA2_512_256 Hash = "SHA2_512_256"
+	// SHA-2 (FIPS 180-4).
+	SHA224     Hash = "SHA-224"
+	SHA256     Hash = "SHA-256"
+	SHA384     Hash = "SHA-384"
+	SHA512     Hash = "SHA-512"
+	SHA512_224 Hash = "SHA-512/224"
+	SHA512_256 Hash = "SHA-512/256"
 
-	// SHA3.
-	SHA3_224 Hash = "SHA3_224"
-	SHA3_256 Hash = "SHA3_256"
-	SHA3_384 Hash = "SHA3_384"
-	SHA3_512 Hash = "SHA3_512"
+	// SHA-3 (FIPS 202).
+	SHA3_224 Hash = "SHA3-224"
+	SHA3_256 Hash = "SHA3-256"
+	SHA3_384 Hash = "SHA3-384"
+	SHA3_512 Hash = "SHA3-512"
 
-	// BLAKE2.
-	BLAKE2s_256 Hash = "BLAKE2s_256"
-	BLAKE2b_256 Hash = "BLAKE2b_256"
-	BLAKE2b_384 Hash = "BLAKE2b_384"
-	BLAKE2b_512 Hash = "BLAKE2b_512"
+	// BLAKE2 (RFC 7693).
+	BLAKE2s_256 Hash = "BLAKE2s-256"
+	BLAKE2b_256 Hash = "BLAKE2b-256"
+	BLAKE2b_384 Hash = "BLAKE2b-384"
+	BLAKE2b_512 Hash = "BLAKE2b-512"
 
 	// BLAKE3.
 	BLAKE3 Hash = "BLAKE3"
 )
 
-// New returns a new hash.Hash, or nil if the hash is not valid. Check a hash
-// name from a peer or from storage with IsValid first, as calling a method of
-// the nil hash.Hash panics.
+// The SHA-2 hashes under their names before v0.4.0. They hold the current
+// values, so that code that still uses them writes the current names.
+//
+//nolint:golint,stylecheck
+const (
+	// TODO(v2): remove these names — crop's v2 release.
+
+	// Deprecated: Use SHA224, which has the same value.
+	SHA2_224 = SHA224
+	// Deprecated: Use SHA256, which has the same value.
+	SHA2_256 = SHA256
+	// Deprecated: Use SHA384, which has the same value.
+	SHA2_384 = SHA384
+	// Deprecated: Use SHA512, which has the same value.
+	SHA2_512 = SHA512
+	// Deprecated: Use SHA512_224, which has the same value.
+	SHA2_512_224 = SHA512_224
+	// Deprecated: Use SHA512_256, which has the same value.
+	SHA2_512_256 = SHA512_256
+)
+
+// oldHashNames maps the values that hashes had before v0.4.0 to the current
+// ones, so that crop reads the hash names that older versions stored or sent.
+//
+// TODO(v2): drop the old values — crop's v2 release.
+var oldHashNames = map[Hash]Hash{
+	"SHA2_224":     SHA224,
+	"SHA2_256":     SHA256,
+	"SHA2_384":     SHA384,
+	"SHA2_512":     SHA512,
+	"SHA2_512_224": SHA512_224,
+	"SHA2_512_256": SHA512_256,
+	"SHA3_224":     SHA3_224,
+	"SHA3_256":     SHA3_256,
+	"SHA3_384":     SHA3_384,
+	"SHA3_512":     SHA3_512,
+	"BLAKE2s_256":  BLAKE2s_256,
+	"BLAKE2b_256":  BLAKE2b_256,
+	"BLAKE2b_384":  BLAKE2b_384,
+	"BLAKE2b_512":  BLAKE2b_512,
+}
+
+// New returns a new hash.Hash, or nil if the hash is not valid. It also
+// accepts the values that hashes had before v0.4.0, such as "SHA2_512" and
+// "SHA3_512", until crop's v2 release. Check a hash name from a peer or from
+// storage with IsValid first, as calling a method of the nil hash.Hash panics.
 func (h Hash) New() hash.Hash {
+	if current, ok := oldHashNames[h]; ok {
+		h = current
+	}
+
 	switch h {
 	// SHA2
-	case SHA2_224:
+	case SHA224:
 		return crypto.SHA224.New()
-	case SHA2_256:
+	case SHA256:
 		return crypto.SHA256.New()
-	case SHA2_384:
+	case SHA384:
 		return crypto.SHA384.New()
-	case SHA2_512:
+	case SHA512:
 		return crypto.SHA512.New()
-	case SHA2_512_224:
+	case SHA512_224:
 		return crypto.SHA512_224.New()
-	case SHA2_512_256:
+	case SHA512_256:
 		return crypto.SHA512_256.New()
 
 	// SHA3
@@ -98,7 +151,8 @@ func (h Hash) String() string {
 	return string(h)
 }
 
-// IsValid returns whether the hash is known.
+// IsValid returns whether the hash is known, under its current value or the
+// one it had before v0.4.0 (see New).
 func (h Hash) IsValid() bool {
 	return h.New() != nil
 }

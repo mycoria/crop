@@ -19,9 +19,9 @@ func TestSuites(t *testing.T) {
 		ch    ChallengeType
 		mac   MsgAuthCodeType
 	}{
-		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBlake3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBlake3},
+		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3},
 		// Default stays ClassicV1, for the callers that still use it.
-		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBlake3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBlake3},
+		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3},
 		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
 		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
 	} {
@@ -109,7 +109,7 @@ func checkSuiteWorks(t *testing.T, suite Suite) {
 	signer := mustNewKeyPair(t, suite.KeyPairType())
 	// Sign a context, both exchange messages and the peer, hashed field by
 	// field, as doc.go tells protocols to.
-	vh := NewValueHasher(SHA2_512.New())
+	vh := NewValueHasher(SHA512.New())
 	vh.AddString("crop suite test")
 	vh.Add(aliceMsg)
 	vh.Add(bobMsg)
@@ -131,39 +131,54 @@ func checkSuiteWorks(t *testing.T, suite Suite) {
 
 // TestTypeStrings pins every type name as a literal. The names are part of
 // the wire formats: stored keys carry them, and programs send them to peers
-// and hash them into identifiers, so a renamed constant must fail a test.
+// and hash them into identifiers, so a renamed constant must fail a test. The
+// deprecated names must keep the values that their doc comments promise: the
+// SHA-2 ones the current values, so that their users write the current names,
+// and the others their own values.
 func TestTypeStrings(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct{ got, want string }{
-		{SHA2_224.String(), "SHA2_224"},
-		{SHA2_256.String(), "SHA2_256"},
-		{SHA2_384.String(), "SHA2_384"},
-		{SHA2_512.String(), "SHA2_512"},
-		{SHA2_512_224.String(), "SHA2_512_224"},
-		{SHA2_512_256.String(), "SHA2_512_256"},
-		{SHA3_224.String(), "SHA3_224"},
-		{SHA3_256.String(), "SHA3_256"},
-		{SHA3_384.String(), "SHA3_384"},
-		{SHA3_512.String(), "SHA3_512"},
-		{BLAKE2s_256.String(), "BLAKE2s_256"},
-		{BLAKE2b_256.String(), "BLAKE2b_256"},
-		{BLAKE2b_384.String(), "BLAKE2b_384"},
-		{BLAKE2b_512.String(), "BLAKE2b_512"},
+		{SHA224.String(), "SHA-224"},
+		{SHA256.String(), "SHA-256"},
+		{SHA384.String(), "SHA-384"},
+		{SHA512.String(), "SHA-512"},
+		{SHA512_224.String(), "SHA-512/224"},
+		{SHA512_256.String(), "SHA-512/256"},
+		{SHA3_224.String(), "SHA3-224"},
+		{SHA3_256.String(), "SHA3-256"},
+		{SHA3_384.String(), "SHA3-384"},
+		{SHA3_512.String(), "SHA3-512"},
+		{BLAKE2s_256.String(), "BLAKE2s-256"},
+		{BLAKE2b_256.String(), "BLAKE2b-256"},
+		{BLAKE2b_384.String(), "BLAKE2b-384"},
+		{BLAKE2b_512.String(), "BLAKE2b-512"},
 		{BLAKE3.String(), "BLAKE3"},
 		{KeyExchangeTypeX25519.String(), "X25519"},
 		{KeyExchangeTypeMLKEM768X25519.String(), "MLKEM768-X25519"},
 		{KeyExchangeTypeMLKEM1024P384.String(), "MLKEM1024-P384"},
-		{KeyMakerTypeBlake3.String(), "BLAKE3"},
+		{KeyMakerTypeBLAKE3.String(), "BLAKE3"},
 		{KeyMakerTypeHKDFSHA512.String(), "HKDF-SHA512"},
 		{KeyPairTypeEd25519.String(), "Ed25519"},
 		{KeyPairTypeMLDSA65Ed25519.String(), "MLDSA65-Ed25519-SHA512"},
 		{KeyPairTypeMLDSA87ECDSAP521.String(), "MLDSA87-ECDSA-P521-SHA512"},
-		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
+		{ChallengeTypeContextHashBLAKE3.String(), "context-hash-blake3"},
 		{ChallengeTypeContextHashSHA512.String(), "context-hash-sha512"},
+		{MsgAuthCodeTypeHMACBLAKE3.String(), "HMAC-BLAKE3"},
+		{MsgAuthCodeTypeBLAKE3.String(), "BLAKE3"},
+		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},
+
+		// Deprecated names.
+		{SHA2_224.String(), "SHA-224"},
+		{SHA2_256.String(), "SHA-256"},
+		{SHA2_384.String(), "SHA-384"},
+		{SHA2_512.String(), "SHA-512"},
+		{SHA2_512_224.String(), "SHA-512/224"},
+		{SHA2_512_256.String(), "SHA-512/256"},
+		{KeyMakerTypeBlake3.String(), "BLAKE3"},
+		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
 		{MsgAuthCodeTypeHMACBlake3.String(), "HMAC-BLAKE3"},
 		{MsgAuthCodeTypeBlake3.String(), "BLAKE3"},
-		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},
 	} {
 		if tc.got != tc.want {
 			t.Fatalf("String() = %q, want %q", tc.got, tc.want)

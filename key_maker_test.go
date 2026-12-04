@@ -19,8 +19,8 @@ var testKeyMaterial = []byte("sixteen byte material")
 func TestKeyMakerType_IsValid(t *testing.T) {
 	t.Parallel()
 
-	if !KeyMakerTypeBlake3.IsValid() {
-		t.Fatalf("expected KeyMakerTypeBlake3 to be valid")
+	if !KeyMakerTypeBLAKE3.IsValid() {
+		t.Fatalf("expected KeyMakerTypeBLAKE3 to be valid")
 	}
 	if KeyMakerType("NOPE").IsValid() {
 		t.Fatalf("expected unknown type to be invalid")
@@ -39,19 +39,19 @@ func TestNewKeyMaker_InvalidType(t *testing.T) {
 	}
 }
 
-func TestNewKeyMaker_Blake3_CreatesUsableAndType(t *testing.T) {
+func TestNewKeyMaker_BLAKE3_CreatesUsableAndType(t *testing.T) {
 	t.Parallel()
 
 	material := []byte("some key material for blake3")
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, material)
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, material)
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
 	if km == nil {
 		t.Fatalf("NewKeyMaker returned nil")
 	}
-	if km.Type() != KeyMakerTypeBlake3 {
-		t.Fatalf("Type() = %q, want %q", km.Type(), KeyMakerTypeBlake3)
+	if km.Type() != KeyMakerTypeBLAKE3 {
+		t.Fatalf("Type() = %q, want %q", km.Type(), KeyMakerTypeBLAKE3)
 	}
 
 	// Derive a minimal-length key
@@ -61,10 +61,10 @@ func TestNewKeyMaker_Blake3_CreatesUsableAndType(t *testing.T) {
 	}
 }
 
-func TestBlake3Keymaker_DeriveKeyInto_MinLength(t *testing.T) {
+func TestBLAKE3KeyMaker_DeriveKeyInto_MinLength(t *testing.T) {
 	t.Parallel()
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestNewKeyMaker_RejectsShortMaterial(t *testing.T) {
 	t.Parallel()
 
 	for _, material := range [][]byte{nil, make([]byte, keyMakerMinKeySize-1)} {
-		km, err := NewKeyMaker(KeyMakerTypeBlake3, material)
+		km, err := NewKeyMaker(KeyMakerTypeBLAKE3, material)
 		if !errors.Is(err, ErrInvalidKeySize) || km != nil {
 			t.Fatalf("NewKeyMaker(len=%d) = %v, %v; want nil, ErrInvalidKeySize", len(material), km, err)
 		}
@@ -114,22 +114,22 @@ func TestNewKeyMaker_RejectsZeroMaterial(t *testing.T) {
 	t.Parallel()
 
 	material := bytes.Clone(testKeyMaterial)
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, material)
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, material)
 	if err != nil {
 		t.Fatal(err)
 	}
 	km.Burn()
 
-	km, err = NewKeyMaker(KeyMakerTypeBlake3, material)
+	km, err = NewKeyMaker(KeyMakerTypeBLAKE3, material)
 	if !errors.Is(err, ErrZeroKey) || km != nil {
 		t.Fatalf("NewKeyMaker(burned material) = %v, %v; want nil, ErrZeroKey", km, err)
 	}
 }
 
-func TestBlake3Keymaker_DeriveKey_MatchesDeriveKeyInto(t *testing.T) {
+func TestBLAKE3KeyMaker_DeriveKey_MatchesDeriveKeyInto(t *testing.T) {
 	t.Parallel()
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -146,12 +146,12 @@ func TestBlake3Keymaker_DeriveKey_MatchesDeriveKeyInto(t *testing.T) {
 	}
 }
 
-// TestBlake3Keymaker_DeriveKeyInto_ContextAndPartyAreSeparate checks that moving
+// TestBLAKE3KeyMaker_DeriveKeyInto_ContextAndPartyAreSeparate checks that moving
 // bytes between the key context and the key party changes the derived key.
-func TestBlake3Keymaker_DeriveKeyInto_ContextAndPartyAreSeparate(t *testing.T) {
+func TestBLAKE3KeyMaker_DeriveKeyInto_ContextAndPartyAreSeparate(t *testing.T) {
 	t.Parallel()
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -168,18 +168,18 @@ func TestBlake3Keymaker_DeriveKeyInto_ContextAndPartyAreSeparate(t *testing.T) {
 	}
 }
 
-func TestBlake3Keymaker_DeriveKeyInto_DeterministicAndDomainSeparated(t *testing.T) {
+func TestBLAKE3KeyMaker_DeriveKeyInto_DeterministicAndDomainSeparated(t *testing.T) {
 	t.Parallel()
 
 	material := []byte("fixed key material")
 	ctx := "encryption"
 	party := "client"
 
-	km1, err := NewKeyMaker(KeyMakerTypeBlake3, append([]byte(nil), material...))
+	km1, err := NewKeyMaker(KeyMakerTypeBLAKE3, append([]byte(nil), material...))
 	if err != nil {
 		t.Fatalf("NewKeyMaker km1 error: %v", err)
 	}
-	km2, err := NewKeyMaker(KeyMakerTypeBlake3, append([]byte(nil), material...))
+	km2, err := NewKeyMaker(KeyMakerTypeBLAKE3, append([]byte(nil), material...))
 	if err != nil {
 		t.Fatalf("NewKeyMaker km2 error: %v", err)
 	}
@@ -216,14 +216,14 @@ func TestBlake3Keymaker_DeriveKeyInto_DeterministicAndDomainSeparated(t *testing
 	}
 }
 
-func TestBlake3Keymaker_DeriveKeyInto_MatchesReference(t *testing.T) {
+func TestBLAKE3KeyMaker_DeriveKeyInto_MatchesReference(t *testing.T) {
 	t.Parallel()
 
 	material := []byte("reference key material")
 	ctx := "ctx"
 	party := "server"
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, append([]byte(nil), material...))
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, append([]byte(nil), material...))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -251,13 +251,13 @@ func TestBlake3Keymaker_DeriveKeyInto_MatchesReference(t *testing.T) {
 	}
 }
 
-// TestBlake3Keymaker_MaxLength checks that derived keys are at most 16320
+// TestBLAKE3KeyMaker_MaxLength checks that derived keys are at most 16320
 // bytes long, and that DeriveKey rejects a huge length without allocating it,
 // so that a key length from untrusted input cannot crash the process.
-func TestBlake3Keymaker_MaxLength(t *testing.T) {
+func TestBLAKE3KeyMaker_MaxLength(t *testing.T) {
 	t.Parallel()
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -279,10 +279,10 @@ func TestBlake3Keymaker_MaxLength(t *testing.T) {
 	}
 }
 
-func TestBlake3Keymaker_DeriveKeyInto_VariousLengths(t *testing.T) {
+func TestBLAKE3KeyMaker_DeriveKeyInto_VariousLengths(t *testing.T) {
 	t.Parallel()
 
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, []byte("sixteen byte material X"))
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, []byte("sixteen byte material X"))
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
@@ -314,15 +314,15 @@ func TestBlake3Keymaker_DeriveKeyInto_VariousLengths(t *testing.T) {
 	}
 }
 
-func TestBlake3Keymaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
+func TestBLAKE3KeyMaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
 	t.Parallel()
 
 	src := []byte("super secret material")
-	km, err := NewKeyMaker(KeyMakerTypeBlake3, src)
+	km, err := NewKeyMaker(KeyMakerTypeBLAKE3, src)
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
-	b3 := km.(*Blake3Keymaker)
+	b3 := km.(*BLAKE3KeyMaker)
 
 	// Ensure initially non-zero
 	if allZero(b3.material) || allZero(src) {
@@ -354,13 +354,13 @@ func TestBlake3Keymaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
 	}
 }
 
-// TestBlake3Keymaker_BurnDuringDerive checks that burning a key maker while
+// TestBLAKE3KeyMaker_BurnDuringDerive checks that burning a key maker while
 // deriving keys never yields a key derived from cleared material. Run with -race.
-func TestBlake3Keymaker_BurnDuringDerive(t *testing.T) {
+func TestBLAKE3KeyMaker_BurnDuringDerive(t *testing.T) {
 	t.Parallel()
 
 	for range 20 {
-		km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+		km, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 		if err != nil {
 			t.Fatalf("NewKeyMaker error: %v", err)
 		}

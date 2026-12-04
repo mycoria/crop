@@ -148,11 +148,11 @@ func TestX25519_MakeKeys_RejectsInvalidMessages(t *testing.T) {
 			t.Parallel()
 
 			ke, _ := newX25519(t)
-			if _, err := ke.MakeKeys(msg, KeyMakerTypeBlake3); !errors.Is(err, ErrInvalidFormat) {
+			if _, err := ke.MakeKeys(msg, KeyMakerTypeBLAKE3); !errors.Is(err, ErrInvalidFormat) {
 				t.Fatalf("MakeKeys = %v, want ErrInvalidFormat", err)
 			}
 			_, peerMsg := newX25519(t)
-			if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil {
+			if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBLAKE3); err != nil {
 				t.Fatalf("MakeKeys after a failed call: %v", err)
 			}
 		})
@@ -197,7 +197,7 @@ func TestX25519_TypeAndBurn_NoPanic(t *testing.T) {
 	if _, err := ke.ExchangeMsg(); !errors.Is(err, ErrBurned) {
 		t.Fatalf("ExchangeMsg after Burn: expected ErrBurned, got %v", err)
 	}
-	if _, err := ke.MakeKeys(make([]byte, 32), KeyMakerTypeBlake3); !errors.Is(err, ErrBurned) {
+	if _, err := ke.MakeKeys(make([]byte, 32), KeyMakerTypeBLAKE3); !errors.Is(err, ErrBurned) {
 		t.Fatalf("MakeKeys after Burn: expected ErrBurned, got %v", err)
 	}
 }
@@ -209,12 +209,12 @@ func TestX25519_BurnAfterMakeKeys(t *testing.T) {
 
 	ke, _ := newX25519(t)
 	_, peerMsg := newX25519(t)
-	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil {
+	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBLAKE3); err != nil {
 		t.Fatalf("MakeKeys error: %v", err)
 	}
 
 	ke.Burn()
-	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); !errors.Is(err, ErrBurned) {
+	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBLAKE3); !errors.Is(err, ErrBurned) {
 		t.Fatalf("MakeKeys after Burn: expected ErrBurned, got %v", err)
 	}
 }
@@ -227,7 +227,7 @@ func TestX25519_DropsPrivateKeyAfterMakeKeys(t *testing.T) {
 	ke, msg := newX25519(t)
 	_, peerMsg := newX25519(t)
 
-	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil {
+	if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBLAKE3); err != nil {
 		t.Fatalf("MakeKeys error: %v", err)
 	}
 	if ke.(*X25519KeyExchange).privKey != nil {
@@ -267,11 +267,11 @@ func TestX25519_MakeKeys_BothSidesDeriveSameKeys(t *testing.T) {
 	alicePriv := alice.(*X25519KeyExchange).privKey
 	bobPriv := bob.(*X25519KeyExchange).privKey
 
-	aliceKM, err := alice.MakeKeys(bobMsg, KeyMakerTypeBlake3)
+	aliceKM, err := alice.MakeKeys(bobMsg, KeyMakerTypeBLAKE3)
 	if err != nil {
 		t.Fatalf("alice.MakeKeys error: %v", err)
 	}
-	bobKM, err := bob.MakeKeys(aliceMsg, KeyMakerTypeBlake3)
+	bobKM, err := bob.MakeKeys(aliceMsg, KeyMakerTypeBLAKE3)
 	if err != nil {
 		t.Fatalf("bob.MakeKeys error: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestX25519_MakeKeys_BothSidesDeriveSameKeys(t *testing.T) {
 	}
 	wantMaterial := slices.Concat(secret, lowPubKey, highPubKey)
 	for name, km := range map[string]KeyMaker{"alice": aliceKM, "bob": bobKM} {
-		if got := km.(*Blake3Keymaker).material; !bytes.Equal(got, wantMaterial) {
+		if got := km.(*BLAKE3KeyMaker).material; !bytes.Equal(got, wantMaterial) {
 			t.Fatalf("%s key material mismatch\n got: %x\nwant: %x", name, got, wantMaterial)
 		}
 	}
@@ -306,7 +306,7 @@ func TestX25519_MakeKeys_BothSidesDeriveSameKeys(t *testing.T) {
 	}
 
 	// The key exchange can only be used once.
-	if _, err := alice.MakeKeys(bobMsg, KeyMakerTypeBlake3); !errors.Is(err, ErrCannotReuse) {
+	if _, err := alice.MakeKeys(bobMsg, KeyMakerTypeBLAKE3); !errors.Is(err, ErrCannotReuse) {
 		t.Fatalf("expected ErrCannotReuse, got %v", err)
 	}
 	// The exchange message is still available after making keys.
@@ -328,7 +328,7 @@ func TestX25519_MakeKeys_ConcurrentOnlyOnce(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				_, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3)
+				_, err := ke.MakeKeys(peerMsg, KeyMakerTypeBLAKE3)
 				switch {
 				case err == nil:
 					successes.Add(1)
@@ -361,7 +361,7 @@ func TestX25519_AccessDuringBurn(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil && !errors.Is(err, ErrBurned) {
+			if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBLAKE3); err != nil && !errors.Is(err, ErrBurned) {
 				t.Errorf("MakeKeys: expected ErrBurned, got %v", err)
 			}
 		})
