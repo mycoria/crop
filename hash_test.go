@@ -5,18 +5,21 @@ package crop
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"testing"
 
 	"github.com/zeebo/blake3"
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/blake2s"
-	"golang.org/x/crypto/sha3"
 )
 
 func TestHash_New_IsValid_AndDigestAgainstReference(t *testing.T) {
+	t.Parallel()
+
 	type algoCase struct {
 		name    string
 		algo    Hash
@@ -58,8 +61,9 @@ func TestHash_New_IsValid_AndDigestAgainstReference(t *testing.T) {
 	}
 
 	for _, a := range algos {
-		a := a
 		t.Run(a.name, func(t *testing.T) {
+			t.Parallel()
+
 			if !a.algo.IsValid() {
 				t.Fatalf("expected IsValid() true for %s", a.name)
 			}
@@ -87,6 +91,8 @@ func TestHash_New_IsValid_AndDigestAgainstReference(t *testing.T) {
 }
 
 func TestHash_IsValid_FalseForUnknown(t *testing.T) {
+	t.Parallel()
+
 	var unknown Hash = "UNKNOWN_ALGO"
 	if unknown.IsValid() {
 		t.Fatalf("expected IsValid() false for unknown algo")
@@ -94,6 +100,8 @@ func TestHash_IsValid_FalseForUnknown(t *testing.T) {
 }
 
 func TestHash_Digest_PanicsOnInvalid(t *testing.T) {
+	t.Parallel()
+
 	defer func() {
 		if r := recover(); r == nil {
 			t.Fatalf("expected panic on invalid hash.Digest, got none")
@@ -104,6 +112,8 @@ func TestHash_Digest_PanicsOnInvalid(t *testing.T) {
 }
 
 func TestHash_Verify(t *testing.T) {
+	t.Parallel()
+
 	data := []byte("some payload to hash and verify")
 
 	algos := []Hash{
@@ -114,8 +124,9 @@ func TestHash_Verify(t *testing.T) {
 	}
 
 	for _, algo := range algos {
-		algo := algo
 		t.Run(string(algo), func(t *testing.T) {
+			t.Parallel()
+
 			sum := algo.Digest(data)
 
 			if err := algo.Verify(data, sum); err != nil {
@@ -140,6 +151,8 @@ func TestHash_Verify(t *testing.T) {
 }
 
 func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
+	t.Parallel()
+
 	fields := []valueHasherField{
 		bytesField([]byte("alpha")),
 		bytesField(nil),
@@ -155,8 +168,9 @@ func TestValueHasher_Sum_FormatAndDeterminism(t *testing.T) {
 	}
 
 	for _, algo := range algos {
-		algo := algo
 		t.Run(string(algo), func(t *testing.T) {
+			t.Parallel()
+
 			vh := NewValueHasher(algo.New())
 			for _, f := range fields {
 				addValueHasherField(vh, f)
@@ -239,6 +253,8 @@ func TestValueHasher_FieldTypesNotReserved(t *testing.T) {
 }
 
 func TestValueHasher_OrderMatters(t *testing.T) {
+	t.Parallel()
+
 	algo := BLAKE2b_256
 
 	vh1 := NewValueHasher(algo.New())
@@ -255,6 +271,8 @@ func TestValueHasher_OrderMatters(t *testing.T) {
 }
 
 func TestNewValueHasher_WithInvalidAlgo_PanicsOnUse(t *testing.T) {
+	t.Parallel()
+
 	defer func() {
 		if r := recover(); r == nil {
 			t.Fatalf("expected panic when using ValueHasher with invalid algo")
@@ -264,6 +282,51 @@ func TestNewValueHasher_WithInvalidAlgo_PanicsOnUse(t *testing.T) {
 	vh := NewValueHasher(invalid.New())
 	// Should panic on first write due to nil hasher
 	vh.Add([]byte("data"))
+}
+
+// flakyHash is a hash.Hash whose writes fail once okWrites writes succeeded.
+type flakyHash struct {
+	hash.Hash
+
+	okWrites int
+}
+
+func (fh *flakyHash) Write(p []byte) (int, error) {
+	if fh.okWrites == 0 {
+		return 0, errors.New("write failed")
+	}
+	fh.okWrites--
+	return fh.Hash.Write(p)
+}
+
+// TestValueHasher_PanicsOnWriteError checks that a ValueHasher never drops
+// bytes silently: if the hash fails to take a field header, field data or the
+// finisher, the ValueHasher panics, as a sum that misses them would not
+// separate the fields.
+func TestValueHasher_PanicsOnWriteError(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		okWrites int
+		use      func(vh *ValueHasher)
+	}{
+		// Empty data, so that only the header write can panic.
+		{"field header", 0, func(vh *ValueHasher) { vh.Add(nil) }},
+		{"field data", 1, func(vh *ValueHasher) { vh.AddString("data") }},
+		{"finisher", 0, func(vh *ValueHasher) { vh.Sum(nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected a panic on a failed write")
+				}
+			}()
+			tc.use(NewValueHasher(&flakyHash{Hash: BLAKE3.New(), okWrites: tc.okWrites}))
+		})
+	}
 }
 
 // valueHasherFinisher builds the finisher block ValueHasher.finish writes:

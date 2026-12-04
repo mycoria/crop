@@ -2,11 +2,11 @@ package crop
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/fxamacker/cbor/v2"
-	"github.com/stretchr/testify/assert"
 )
 
 func TestStoredKey_IsTypeAndFindStoredKeyType(t *testing.T) {
@@ -36,7 +36,9 @@ func TestStoredKey_JSONRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assert.Equal(t, sk, loaded)
+	if !reflect.DeepEqual(sk, loaded) {
+		t.Fatalf("loaded %+v, want %+v", loaded, sk)
+	}
 }
 
 func TestLoadKey_RejectsInvalidData(t *testing.T) {

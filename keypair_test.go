@@ -2,16 +2,16 @@ package crop
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"math/big"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
 )
 
 var signTestData = []byte("The quick brown fox jumps over the lazy dog.")
@@ -48,12 +48,25 @@ func TestKeyPair(t *testing.T) {
 
 			// Export and import the private and the public key.
 			importedPriv := exportImport(t, priv)
-			assert.Equal(t, priv.PublicKey(), importedPriv.PublicKey(), "imported public key must match")
+			if !publicKeysEqual(priv.PublicKey(), importedPriv.PublicKey()) {
+				t.Fatal("imported private key has another public key")
+			}
 			importedPub := exportImport(t, pub)
-			assert.Equal(t, priv.PublicKey(), importedPub.PublicKey(), "imported public key must match")
-			assert.False(t, importedPub.HasPrivate(), "imported public key must not have a private key")
+			if !publicKeysEqual(priv.PublicKey(), importedPub.PublicKey()) {
+				t.Fatal("imported public key does not match")
+			}
+			if importedPub.HasPrivate() {
+				t.Fatal("imported public key has a private key")
+			}
 		})
 	}
+}
+
+// publicKeysEqual reports whether a and b are the same public key, using the
+// Equal method that every public key type of the standard library has.
+func publicKeysEqual(a, b crypto.PublicKey) bool {
+	key, ok := a.(interface{ Equal(x crypto.PublicKey) bool })
+	return ok && key.Equal(b)
 }
 
 // exportImport exports the key pair, imports it again from both the text and
@@ -80,7 +93,9 @@ func exportImport(t *testing.T, kp KeyPair) KeyPair {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assert.Equal(t, importedText, importedBytes, "imports must match")
+	if !reflect.DeepEqual(importedText, importedBytes) {
+		t.Fatalf("text import %+v does not match binary import %+v", importedText, importedBytes)
+	}
 
 	imported, err := LoadKeyPair(importedText)
 	if err != nil {
@@ -90,7 +105,9 @@ func exportImport(t *testing.T, kp KeyPair) KeyPair {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assert.Equal(t, exported, reexported, "imported key must match")
+	if !reflect.DeepEqual(exported, reexported) {
+		t.Fatal("imported key pair does not export the same key")
+	}
 	return imported
 }
 
