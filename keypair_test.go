@@ -5,7 +5,6 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"errors"
-	"fmt"
 	"math/big"
 	"reflect"
 	"slices"
@@ -96,7 +95,6 @@ func exportImport(t *testing.T, kp KeyPair) KeyPair {
 		t.Fatal(err)
 	}
 	text := exported.Text()
-	fmt.Println(text)
 	binary, err := exported.Bytes()
 	if err != nil {
 		t.Fatal(err)
