@@ -19,8 +19,15 @@ const (
 	// together with the key material instead.
 	keyMakerContext = "github.com/mycoria/crop 2026-09-24 key maker"
 
-	// keyMakerMinKeySize is the minimum size of key material and derived keys.
+	// keyMakerMinKeySize is the minimum size of derived keys and of BLAKE3
+	// key material.
 	keyMakerMinKeySize = 16
+	// keyMakerMaxKeySize is the maximum size of derived keys: 255 times the
+	// 64-byte SHA-512 output, the most HKDF with SHA-512 can derive (RFC
+	// 5869), so that every key maker keeps to one limit. It also bounds what
+	// DeriveKey allocates, so that a key length from untrusted input cannot
+	// crash the process.
+	keyMakerMaxKeySize = 255 * 64
 )
 
 // IsValid returns whether this key maker type is supported.
@@ -72,9 +79,11 @@ type KeyMaker interface {
 	Type() KeyMakerType
 	// DeriveKey creates a new key with domain separation.
 	// The key length is part of the derivation, so keys of different lengths
-	// are independent.
+	// are independent. A key is 16 to 16320 bytes long: a shorter length fails
+	// with ErrRequestedKeyLengthTooSmall, a longer one with ErrInvalidKeySize.
 	DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error)
-	// DeriveKeyInto writes a derived key directly into dst.
+	// DeriveKeyInto writes a derived key directly into dst, whose length must
+	// be within the limits of DeriveKey.
 	DeriveKeyInto(keyContext, keyParty string, dst []byte) error
 	// Burn clears the key material where it can; Go cannot guarantee wiping
 	// every copy from memory. Deriving keys fails with ErrBurned afterwards.
@@ -93,9 +102,11 @@ func (b3km *Blake3Keymaker) Type() KeyMakerType {
 }
 
 func (b3km *Blake3Keymaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	// Clamp negative lengths, on which make panics. DeriveKeyInto checks for
-	// Burn first, then rejects lengths that are too short.
-	dst := make([]byte, max(keyLength, 0))
+	// Clamp negative lengths, on which make panics, and allocate at most one
+	// byte more than the maximum, so that a huge length cannot crash the
+	// process. DeriveKeyInto checks for Burn first, then rejects lengths that
+	// are too short or too long.
+	dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
 	if err := b3km.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
 		return nil, err
 	}
@@ -113,6 +124,8 @@ func (b3km *Blake3Keymaker) DeriveKeyInto(keyContext, keyParty string, dst []byt
 		return ErrBurned
 	case len(dst) < keyMakerMinKeySize:
 		return ErrRequestedKeyLengthTooSmall
+	case len(dst) > keyMakerMaxKeySize:
+		return fmt.Errorf("%w: derived keys must be at most %d bytes", ErrInvalidKeySize, keyMakerMaxKeySize)
 	}
 
 	// Hash the key context, party and length as separate fields, so that

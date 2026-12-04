@@ -5,6 +5,7 @@ package crop
 import (
 	"bytes"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 
@@ -250,6 +251,34 @@ func TestBlake3Keymaker_DeriveKeyInto_MatchesReference(t *testing.T) {
 	}
 }
 
+// TestBlake3Keymaker_MaxLength checks that derived keys are at most 16320
+// bytes long, and that DeriveKey rejects a huge length without allocating it,
+// so that a key length from untrusted input cannot crash the process.
+func TestBlake3Keymaker_MaxLength(t *testing.T) {
+	t.Parallel()
+
+	km, err := NewKeyMaker(KeyMakerTypeBlake3, bytes.Clone(testKeyMaterial))
+	if err != nil {
+		t.Fatalf("NewKeyMaker error: %v", err)
+	}
+
+	if key, err := km.DeriveKey("ctx", "party", keyMakerMaxKeySize); err != nil || len(key) != keyMakerMaxKeySize {
+		t.Fatalf("DeriveKey(len=%d) = %d bytes, %v; want %d bytes", keyMakerMaxKeySize, len(key), err, keyMakerMaxKeySize)
+	}
+	if err := km.DeriveKeyInto("ctx", "party", make([]byte, keyMakerMaxKeySize)); err != nil {
+		t.Fatalf("DeriveKeyInto(len=%d): %v", keyMakerMaxKeySize, err)
+	}
+
+	for _, n := range []int{keyMakerMaxKeySize + 1, math.MaxInt} {
+		if key, err := km.DeriveKey("ctx", "party", n); !errors.Is(err, ErrInvalidKeySize) || key != nil {
+			t.Fatalf("DeriveKey(len=%d) = %d bytes, %v; want nil, ErrInvalidKeySize", n, len(key), err)
+		}
+	}
+	if err := km.DeriveKeyInto("ctx", "party", make([]byte, keyMakerMaxKeySize+1)); !errors.Is(err, ErrInvalidKeySize) {
+		t.Fatalf("DeriveKeyInto(len=%d) = %v; want ErrInvalidKeySize", keyMakerMaxKeySize+1, err)
+	}
+}
+
 func TestBlake3Keymaker_DeriveKeyInto_VariousLengths(t *testing.T) {
 	t.Parallel()
 
@@ -312,13 +341,13 @@ func TestBlake3Keymaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
 	}
 
 	// Deriving keys from burned material fails with ErrBurned, also for
-	// lengths that are too short.
-	for _, n := range []int{-1, 0, keyMakerMinKeySize - 1, 32} {
+	// lengths that are too short or too long.
+	for _, n := range []int{-1, 0, keyMakerMinKeySize - 1, 32, keyMakerMaxKeySize + 1, math.MaxInt} {
 		if key, err := km.DeriveKey("ctx", "party", n); !errors.Is(err, ErrBurned) || key != nil {
 			t.Fatalf("DeriveKey(len=%d) after Burn = %x, %v; want nil, ErrBurned", n, key, err)
 		}
 	}
-	for _, n := range []int{0, keyMakerMinKeySize - 1, 32} {
+	for _, n := range []int{0, keyMakerMinKeySize - 1, 32, keyMakerMaxKeySize + 1} {
 		if err := km.DeriveKeyInto("ctx", "party", make([]byte, n)); !errors.Is(err, ErrBurned) {
 			t.Fatalf("DeriveKeyInto(len=%d) after Burn = %v; want ErrBurned", n, err)
 		}
