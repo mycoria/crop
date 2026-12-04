@@ -151,7 +151,7 @@ type SignatureOptions struct {
 // For an Ed25519KeyPair, which has no context, a non-empty Context fails with
 // ErrUnsupported, and otherwise kp itself is returned. Any other KeyPair, and
 // nil, fails with ErrUnsupported. A Context longer than 255 bytes fails with
-// ErrInvalidFormat.
+// ErrInvalidFormat, and a key pair after Burn with ErrBurned.
 func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 	if len(opts.Context) > maxSignatureContextSize {
 		return nil, fmt.Errorf("%w: signature context longer than %d bytes", ErrInvalidFormat, maxSignatureContextSize)
@@ -161,6 +161,16 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 	case *CompositeKeyPair:
 		if kp == nil {
 			break
+		}
+		// A burned key pair fails here, as every call on it that can fail
+		// does, rather than at the first use of the result.
+		if keys := kp.keys; keys != nil {
+			keys.lock.RLock()
+			burned := keys.burned
+			keys.lock.RUnlock()
+			if burned {
+				return nil, ErrBurned
+			}
 		}
 		if kp.configured {
 			return nil, fmt.Errorf("%w: key pair already has signature options", ErrUnsupported)
@@ -175,6 +185,12 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 	case *Ed25519KeyPair:
 		if kp == nil {
 			break
+		}
+		kp.lock.RLock()
+		burned := kp.burned
+		kp.lock.RUnlock()
+		if burned {
+			return nil, ErrBurned
 		}
 		// Pure Ed25519 has no context, and Go's verification rejects a
 		// non-canonical s, so RequireLowS needs nothing.

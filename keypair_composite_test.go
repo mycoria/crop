@@ -555,6 +555,9 @@ func TestCompositeKeyPair_Burn(t *testing.T) {
 		if err := kp.ToPublic().Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
 			t.Errorf("%s: Verify on the public copy of a burned key pair = %v, want ErrBurned", kpt, err)
 		}
+		if _, err := WithSignatureOptions(kp, SignatureOptions{}); !errors.Is(err, ErrBurned) {
+			t.Errorf("%s: WithSignatureOptions after Burn = %v, want ErrBurned", kpt, err)
+		}
 		if err := pub.Verify(signTestData, sig); err != nil {
 			t.Errorf("%s: public copy does not verify after Burn: %v", kpt, err)
 		}

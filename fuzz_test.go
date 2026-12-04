@@ -8,6 +8,7 @@ package crop
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -184,19 +185,43 @@ func FuzzLoadKeyPair(f *testing.F) {
 // and parsing its DER ECDSA half, and that it fails only with
 // ErrSignatureInvalid. The key pairs are shared across iterations,
 // as Verify does not change them.
+//
+// Each fuzzing process makes its own key pairs, so a composite signature from
+// the corpus fails at its ML-DSA half before the classical half is parsed.
+// The input is therefore also verified as the classical half behind the
+// ML-DSA half of a signature that this process made.
 func FuzzVerify(f *testing.F) {
-	pubs := make([]KeyPair, 0, len(AllKeyPairTypes()))
+	type verifier struct {
+		pub KeyPair
+		// mldsaHalf is a valid ML-DSA half for a composite key pair, and nil
+		// for the other types.
+		mldsaHalf []byte
+	}
+	verifiers := make([]verifier, 0, len(AllKeyPairTypes()))
 	for _, kpt := range AllKeyPairTypes() {
 		kp := mustNewKeyPair(f, kpt)
-		pubs = append(pubs, kp.ToPublic())
-		f.Add(mustSignWith(f, kp, signTestData))
+		sig := mustSignWith(f, kp, signTestData)
+		f.Add(sig)
+		v := verifier{pub: kp.ToPublic()}
+		if slices.Contains(compositeKeyPairTypes, kpt) {
+			var classicalHalf []byte
+			v.mldsaHalf, classicalHalf = splitCompositeSignature(kpt, sig)
+			f.Add(classicalHalf)
+		}
+		verifiers = append(verifiers, v)
 	}
 	f.Add([]byte(nil))
 
 	f.Fuzz(func(t *testing.T, sig []byte) {
-		for _, pub := range pubs {
-			if err := pub.Verify(signTestData, sig); err != nil && !errors.Is(err, ErrSignatureInvalid) {
-				t.Fatalf("%s: Verify = %v, want nil or ErrSignatureInvalid", pub.Type(), err)
+		for _, v := range verifiers {
+			sigs := [][]byte{sig}
+			if v.mldsaHalf != nil {
+				sigs = append(sigs, slices.Concat(v.mldsaHalf, sig))
+			}
+			for _, s := range sigs {
+				if err := v.pub.Verify(signTestData, s); err != nil && !errors.Is(err, ErrSignatureInvalid) {
+					t.Fatalf("%s: Verify = %v, want nil or ErrSignatureInvalid", v.pub.Type(), err)
+				}
 			}
 		}
 	})

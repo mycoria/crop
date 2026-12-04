@@ -335,6 +335,9 @@ func TestEd25519KeyPair_Burn(t *testing.T) {
 	if err := kp.ToPublic().Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
 		t.Fatalf("Verify on the public copy of a burned key pair: expected ErrBurned, got %v", err)
 	}
+	if _, err := WithSignatureOptions(kp, SignatureOptions{}); !errors.Is(err, ErrBurned) {
+		t.Fatalf("WithSignatureOptions after Burn: expected ErrBurned, got %v", err)
+	}
 	if !bytes.Equal(sharedPubKey, pubKey) {
 		t.Fatalf("public key returned by PublicKey changed by Burn")
 	}

@@ -601,15 +601,17 @@ func TestHybridKEM_UndetectedChanges(t *testing.T) {
 	t.Parallel()
 
 	for _, kxt := range hybridKEMTypes {
-		initiatorMsg := mustExchangeMsg(t, newKeyExchange(t, kxt, false))
+		initiator := newKeyExchange(t, kxt, false)
+		initiatorMsg := mustExchangeMsg(t, initiator)
 		responder := newKeyExchange(t, kxt, true)
 		want := mustDeriveKey(t, mustMakeKeys(t, responder, initiatorMsg))
 		reply := mustExchangeMsg(t, responder)
 
-		// A changed ML-KEM ciphertext, at the start of the reply.
+		// A changed ML-KEM ciphertext, at the start of the reply, given to
+		// the initiator that the reply answers: any other initiator gets a
+		// different key from the unchanged reply too.
 		changed := bytes.Clone(reply)
 		changed[0] ^= 1
-		initiator := newKeyExchange(t, kxt, false)
 		if key := mustDeriveKey(t, mustMakeKeys(t, initiator, changed)); bytes.Equal(key, want) {
 			t.Fatalf("%s: a changed reply gives the same key", kxt)
 		}
