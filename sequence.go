@@ -12,6 +12,9 @@ type SequenceChecker interface {
 
 	// CheckInSequence checks the sequence number of an incoming message.
 	// It returns whether the sequence number is okay and the message may be accepted.
+	// Call it only once the message is authenticated, as a [MsgAuthCodeHandler]
+	// does: it records every number it accepts, so a forged high number would
+	// make it reject the genuine messages that follow.
 	CheckInSequence(n uint64) (ok bool)
 }
 
@@ -38,6 +41,7 @@ func (ssc *StrictSequenceChecker) NextOutSequence() uint64 {
 
 // CheckInSequence checks the sequence number of an incoming message.
 // It returns whether the sequence number is okay and the message may be accepted.
+// Call it only once the message is authenticated; see [SequenceChecker].
 func (ssc *StrictSequenceChecker) CheckInSequence(n uint64) (ok bool) {
 	ssc.inLock.Lock()
 	defer ssc.inLock.Unlock()
@@ -78,6 +82,7 @@ func (lsc *LooseSequenceChecker) NextOutSequence() uint64 {
 
 // CheckInSequence checks the sequence number of an incoming message.
 // It returns whether the sequence number is okay and the message may be accepted.
+// Call it only once the message is authenticated; see [SequenceChecker].
 func (lsc *LooseSequenceChecker) CheckInSequence(seqNum uint64) (ok bool) {
 	lsc.inLock.Lock()
 	defer lsc.inLock.Unlock()

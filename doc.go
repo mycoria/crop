@@ -1,0 +1,72 @@
+// Package crop provides building blocks for cryptographic protocols:
+//
+//   - hashing: [Hash], and [ValueHasher] for structured data;
+//   - key derivation: [KeyMaker];
+//   - key exchange: [KeyExchange];
+//   - signatures: [KeyPair];
+//   - message authentication with replay protection: [MsgAuthCodeHandler] and
+//     [SequenceChecker];
+//   - challenge-response: [Challenge];
+//   - key storage: [StoredKey].
+//
+// A [Suite] names the algorithms that a protocol uses together, and [Default]
+// is the recommended one.
+//
+// Crop validates what it receives and fails closed: an invalid key, MAC,
+// signature, challenge response or encoding returns an error.
+//
+// # Using crop safely
+//
+// Crop checks what it can see. The protocol built on it is responsible for the
+// rest:
+//
+//   - Authenticate key exchanges. A [KeyExchange] message is a bare public key.
+//     Unless each side checks that the peer's message comes from the peer, an
+//     attacker in the middle can run one key exchange with each side. A
+//     signature by a [KeyPair] the other side trusts does this only if it
+//     covers both exchange messages and the identity of the peer it is meant
+//     for: a signature over a side's own message alone can be stripped and
+//     replaced by anyone else whose key the other side trusts, who then gets
+//     the session bound to the wrong peer. Hash these fields with a
+//     [ValueHasher], together with a context unique to the protocol, and sign
+//     the hash. That keeps other uses of the key pair from being made to sign
+//     the same bytes only if they too sign nothing but such hashes with their
+//     own context, never bytes that a peer chooses.
+//   - Verify signatures through crop. [LoadKeyPair] rejects malformed keys and
+//     public keys for which anyone can forge signatures, and [KeyPair.Verify]
+//     checks the public key too. Verifying with crypto/ed25519 directly skips
+//     these checks. [MakeEd25519KeyPair] does not check its input up front;
+//     use [LoadKeyPair] for keys that are not known to be valid.
+//   - Check the name of a [Hash] that comes from a peer or from storage with
+//     [Hash.IsValid] before use: [Hash.New] returns nil for an unknown name,
+//     and [Hash.Digest] and [Hash.Verify] panic. The constructors of the other
+//     algorithm types return an error for an unknown name.
+//   - Derive every key through a [KeyMaker], with a key context and party
+//     unique to its use: a key maker derives the same key for the same
+//     context, party and length.
+//   - Hash structured data with a [ValueHasher], never by concatenating fields,
+//     with which ("ab", "c") and ("a", "bc") would hash the same.
+//   - Don't rely on a [Challenge] alone. Its response is an unkeyed hash, so it
+//     authenticates a peer only if the purpose or a context holds a secret the
+//     peers share, or if the challenge and the response travel over an
+//     authenticated channel.
+//   - Check a sequence number with a [SequenceChecker] only once its message
+//     is authenticated, as a [MsgAuthCodeHandler] does. The checker records
+//     every number it accepts, so a forged high number would make it reject
+//     the genuine messages that follow.
+//
+// Single-use objects enforce their limits: a [KeyExchange] makes keys once, a
+// [Challenge] accepts one response, and a [MsgAuthCodeHandler] accepts each
+// sequence number once, after it has checked the MAC.
+//
+// Burn makes an object unusable, and the calls that can fail return [ErrBurned]
+// afterwards. What it wipes differs:
+//
+//   - A [KeyMaker] clears its key material.
+//   - A [KeyPair] clears the secret part of its private key.
+//   - A [KeyExchange] and a [MsgAuthCodeHandler] only drop their references to
+//     the keys, as neither crypto/ecdh nor the hash packages can clear an X25519
+//     private key or a hash state.
+//
+// Even a cleared key may leave copies in memory that Go cannot reach.
+package crop
