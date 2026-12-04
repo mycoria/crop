@@ -232,6 +232,12 @@ func TestVectors_MsgAuthCode(t *testing.T) {
 			act:  MsgAuthCodeTypeBlake3,
 			want: "070102030405060708090a0b0c0d0e0f104a0cce3adf447cac02e304a278567ddcadc82e4c637f2845684ff40a8b5356c5",
 		},
+		{
+			act: MsgAuthCodeTypeHMACSHA512,
+			want: "070102030405060708090a0b0c0d0e0f10" +
+				"22e8da3a9acbcea808b0a478afe6b6b854895ec5b377e23be81de4a863fb917a" +
+				"cdbe92d4fa3cdd80be63731835405e5cddf0c78a3b8b3701d107f48a8302e4b1",
+		},
 	} {
 		handler, err := NewAuthCodeHandler(v.act, signKey, verifyKey, NewLooseSequenceChecker())
 		if err != nil {

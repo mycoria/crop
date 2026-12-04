@@ -50,6 +50,7 @@ func TestTypeStrings(t *testing.T) {
 		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
 		{MsgAuthCodeTypeHMACBlake3.String(), "HMAC-BLAKE3"},
 		{MsgAuthCodeTypeBlake3.String(), "BLAKE3"},
+		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},
 	} {
 		if tc.got != tc.want {
 			t.Fatalf("String() = %q, want %q", tc.got, tc.want)

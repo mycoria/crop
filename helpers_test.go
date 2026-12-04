@@ -1,6 +1,6 @@
 package crop
 
-// Shared helpers for the MAC, vector and fuzz tests.
+// Shared helpers for the tests.
 
 import (
 	"bytes"
@@ -12,7 +12,7 @@ import (
 var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]byte{0xB}, 32)
 
 // allAuthCodeTypes lists every MAC type, for tests that cover them all.
-var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3}
+var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3, MsgAuthCodeTypeHMACSHA512}
 
 // buildMAC assembles a MAC with a valid checksum from its parts, using the
 // handler's verifier key. It is the test-side single source of the MAC layout.
