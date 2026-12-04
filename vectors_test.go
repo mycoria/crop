@@ -466,3 +466,76 @@ func TestVectors_ChallengeResponseSHA512(t *testing.T) {
 	}
 }
 
+// TestVectors_KeyMakerHKDFSHA512 pins the keys the HKDF-SHA512 key maker
+// derives: HKDF-SHA512 with a fixed salt, and the value-hashed context, party
+// and length as the info. The values were cross-checked with an independent
+// implementation of RFC 5869 and the value hasher.
+func TestVectors_KeyMakerHKDFSHA512(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range []struct {
+		context string
+		party   string
+		length  int
+		want    string
+	}{
+		{
+			length: 16,
+			want:   "8b9c2e84ebf48094b2a4235c8913881f",
+		},
+		{
+			context: "context", party: "alice", length: 32,
+			want: "83a7b417cc26ee0018e7f6c9753612dc092bf056eebfb274b76c337ffa7e937a",
+		},
+		{
+			context: "context", party: "bob", length: 32,
+			want: "b51ff69c2451b7a90199848a7b3b9c4855f9e67a78509a454aff4822ce30acc0",
+		},
+		{
+			context: "context", party: "alice", length: 64,
+			want: "3c47cd88b524d2446de31d62959b6dff63aabb639eb63b97445098a68ac82783" +
+				"8bea53b8df274a05958a9e2ba0a456ff842c679ec188bc0b5ebc977517f6c44d",
+		},
+	} {
+		km, err := NewKeyMaker(KeyMakerTypeHKDFSHA512, []byte("crop key maker vector material!!"))
+		if err != nil {
+			t.Fatalf("NewKeyMaker: %v", err)
+		}
+		key, err := km.DeriveKey(v.context, v.party, v.length)
+		if err != nil {
+			t.Fatalf("DeriveKey: %v", err)
+		}
+		if !bytes.Equal(key, mustHex(t, v.want)) {
+			t.Fatalf("vector mismatch for %q/%q/%d\n got: %x\nwant: %s", v.context, v.party, v.length, key, v.want)
+		}
+	}
+}
+
+// TestVectors_MsgAuthCodeFromHKDFSHA512KeyMaker pins the HMAC-SHA512 keys
+// that NewAuthCodeHandlerFromKeyMaker derives from an HKDF-SHA512 key maker,
+// the combination of LiteV1 and SolidV1, as
+// TestVectors_MsgAuthCodeFromKeyMaker does for the BLAKE3 key maker.
+func TestVectors_MsgAuthCodeFromHKDFSHA512KeyMaker(t *testing.T) {
+	t.Parallel()
+
+	nonce := mustHex(t, "0102030405060708090a0b0c0d0e0f10")
+	data := []byte("crop mac vector")
+	want := "070102030405060708090a0b0c0d0e0f10" +
+		"c0e095f05a11de12d9a5674fcbc0d644df38021856731d5045847590e85a0716" +
+		"1359b0049b9f38e51f658e6396533ca73f16a178499707ecbf6816df60ff0700"
+
+	km, err := NewKeyMaker(KeyMakerTypeHKDFSHA512, []byte("crop key maker vector material!!"))
+	if err != nil {
+		t.Fatalf("NewKeyMaker: %v", err)
+	}
+	// Alice's handler verifies with the key derived for Bob.
+	handler, err := NewAuthCodeHandlerFromKeyMaker(MsgAuthCodeTypeHMACSHA512, km, "vector", "alice", "bob", NewLooseSequenceChecker())
+	if err != nil {
+		t.Fatalf("NewAuthCodeHandlerFromKeyMaker: %v", err)
+	}
+	mac := buildMAC(handler.(*HashBasedMAC), "vector", 7, nonce, data)
+	if !bytes.Equal(mac, mustHex(t, want)) {
+		t.Fatalf("vector mismatch\n got: %x\nwant: %s", mac, want)
+	}
+}
+

@@ -14,6 +14,16 @@ var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]b
 // allAuthCodeTypes lists every MAC type, for tests that cover them all.
 var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3, MsgAuthCodeTypeHMACSHA512}
 
+// allKeyMakers lists every key maker type with the minimum size of its key
+// material, for the tests that cover them all.
+var allKeyMakers = []struct {
+	kmt         KeyMakerType
+	minMaterial int
+}{
+	{KeyMakerTypeBlake3, keyMakerMinKeySize},
+	{KeyMakerTypeHKDFSHA512, hkdfSHA512MinKeySize},
+}
+
 // allChallengeTypes lists every challenge type with the size of its response.
 var allChallengeTypes = []struct {
 	ct           ChallengeType

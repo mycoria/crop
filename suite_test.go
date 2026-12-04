@@ -46,6 +46,7 @@ func TestTypeStrings(t *testing.T) {
 		{BLAKE3.String(), "BLAKE3"},
 		{KeyExchangeTypeX25519.String(), "X25519"},
 		{KeyMakerTypeBlake3.String(), "BLAKE3"},
+		{KeyMakerTypeHKDFSHA512.String(), "HKDF-SHA512"},
 		{KeyPairTypeEd25519.String(), "Ed25519"},
 		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
 		{ChallengeTypeContextHashSHA512.String(), "context-hash-sha512"},

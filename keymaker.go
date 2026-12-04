@@ -1,6 +1,8 @@
 package crop
 
 import (
+	"crypto/hkdf"
+	"crypto/sha512"
 	"fmt"
 	"sync"
 
@@ -13,15 +15,29 @@ type KeyMakerType string
 const (
 	// KeyMakerTypeBlake3 derives keys using BLAKE3.
 	KeyMakerTypeBlake3 KeyMakerType = "BLAKE3"
+	// KeyMakerTypeHKDFSHA512 derives keys using HKDF with SHA-512 (RFC 5869).
+	KeyMakerTypeHKDFSHA512 KeyMakerType = "HKDF-SHA512"
 
 	// keyMakerContext is the BLAKE3 key derivation context. BLAKE3 requires it
 	// to be a hardcoded constant, so the key context and party are hashed
 	// together with the key material instead.
 	keyMakerContext = "github.com/mycoria/crop 2026-09-24 key maker"
 
+	// hkdfSHA512Salt is the HKDF salt of the HKDF-SHA512 key maker. RFC 5869
+	// allows a fixed salt; this one keeps the derived keys apart from other
+	// uses of HKDF with the same key material. The key context and party go
+	// into the info.
+	hkdfSHA512Salt = "github.com/mycoria/crop 2026-12-04 HKDF-SHA512 key maker"
+
 	// keyMakerMinKeySize is the minimum size of derived keys and of BLAKE3
 	// key material.
 	keyMakerMinKeySize = 16
+
+	// hkdfSHA512MinKeySize is 32 bytes, the 256-bit security level that
+	// HKDF-SHA512 is meant for. It checks the length only: how strong the key
+	// material is depends on where it comes from.
+	hkdfSHA512MinKeySize = 32
+
 	// keyMakerMaxKeySize is the maximum size of derived keys: 255 times the
 	// 64-byte SHA-512 output, the most HKDF with SHA-512 can derive (RFC
 	// 5869), so that every key maker keeps to one limit. It also bounds what
@@ -35,14 +51,17 @@ func (kmt KeyMakerType) IsValid() bool {
 	switch kmt {
 	case KeyMakerTypeBlake3:
 		return true
+	case KeyMakerTypeHKDFSHA512:
+		return true
 	}
 	return false
 }
 
 // NewKeyMaker creates a new key derivation instance from key material.
 // The key maker uses the key material without copying it, and Burn clears it.
-// The key material must be at least 16 bytes long and not all zeros, which is
-// what a cleared buffer holds, e.g. one a burned key maker used.
+// The key material must be at least 16 bytes long for BLAKE3 and 32 bytes for
+// HKDF-SHA512, and not all zeros, which is what a cleared buffer holds, e.g. one
+// a burned key maker used.
 func NewKeyMaker(kmt KeyMakerType, key []byte) (KeyMaker, error) {
 	return kmt.New(key)
 }
@@ -52,15 +71,25 @@ func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 		return nil, fmt.Errorf("invalid key maker type: %q", kmt)
 	}
 
+	minKeySize := keyMakerMinKeySize
+	if kmt == KeyMakerTypeHKDFSHA512 {
+		minKeySize = hkdfSHA512MinKeySize
+	}
+	if len(keyMaterial) < minKeySize {
+		return nil, fmt.Errorf("%w: key material must be at least %d bytes", ErrInvalidKeySize, minKeySize)
+	}
+	if allZero(keyMaterial) {
+		return nil, ErrZeroKey
+	}
+
 	switch kmt {
 	case KeyMakerTypeBlake3:
-		if len(keyMaterial) < keyMakerMinKeySize {
-			return nil, fmt.Errorf("%w: key material must be at least %d bytes", ErrInvalidKeySize, keyMakerMinKeySize)
-		}
-		if allZero(keyMaterial) {
-			return nil, ErrZeroKey
-		}
 		return &Blake3Keymaker{
+			material: keyMaterial,
+		}, nil
+
+	case KeyMakerTypeHKDFSHA512:
+		return &HKDFSHA512KeyMaker{
 			material: keyMaterial,
 		}, nil
 
@@ -148,4 +177,76 @@ func (b3km *Blake3Keymaker) Burn() {
 
 	clear(b3km.material)
 	b3km.material = nil
+}
+
+// HKDFSHA512KeyMaker implements KeyMaker using HKDF with SHA-512 (RFC 5869).
+// All methods are safe for concurrent use.
+type HKDFSHA512KeyMaker struct {
+	// lock keeps Burn from changing the material while deriving keys.
+	lock     sync.RWMutex
+	material []byte
+}
+
+func (hkm *HKDFSHA512KeyMaker) Type() KeyMakerType {
+	return KeyMakerTypeHKDFSHA512
+}
+
+func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
+	// Allocate as Blake3Keymaker.DeriveKey does, so that a huge length cannot
+	// crash the process; DeriveKeyInto decides the error.
+	dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
+	if err := hkm.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
+	hkm.lock.RLock()
+	defer hkm.lock.RUnlock()
+
+	// Check for Burn first, so that a burned key maker always fails with
+	// ErrBurned, like the other burnable types.
+	switch {
+	case hkm.material == nil:
+		return ErrBurned
+	case len(dst) < keyMakerMinKeySize:
+		return ErrRequestedKeyLengthTooSmall
+	case len(dst) > keyMakerMaxKeySize:
+		return fmt.Errorf("%w: derived keys must be at most %d bytes", ErrInvalidKeySize, keyMakerMaxKeySize)
+	}
+
+	// Hash the key context, party and length as separate fields into the
+	// info, so that different combinations can never derive the same or
+	// related keys: without the length, a shorter key would be a prefix of a
+	// longer one, as HKDF output is.
+	vh := NewValueHasher(sha512.New())
+	vh.AddString(keyContext)
+	vh.AddString(keyParty)
+	vh.AddUint(uint64(len(dst)))
+	info := vh.Sum(nil)
+
+	return hkdfSHA512Into(dst, hkm.material, []byte(hkdfSHA512Salt), string(info))
+}
+
+// Burn clears the key material where it can; Go cannot guarantee wiping
+// every copy from memory. Deriving keys fails with ErrBurned afterwards.
+func (hkm *HKDFSHA512KeyMaker) Burn() {
+	hkm.lock.Lock()
+	defer hkm.lock.Unlock()
+
+	clear(hkm.material)
+	hkm.material = nil
+}
+
+// hkdfSHA512Into fills dst with HKDF-SHA512 output (RFC 5869) and clears the
+// temporary key. It fails if dst is longer than HKDF-SHA512 can fill.
+func hkdfSHA512Into(dst, secret, salt []byte, info string) error {
+	key, err := hkdf.Key(sha512.New, secret, salt, info, len(dst))
+	if err != nil {
+		return err
+	}
+	copy(dst, key)
+	clear(key)
+	return nil
 }

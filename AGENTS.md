@@ -25,7 +25,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 |---|---|
 | `suite.go` | `Suite`: the algorithms used together; `Default` |
 | `hash.go` | `Hash` names, `Digest`/`Verify`, `ValueHasher` (field-separated hashing) |
-| `keymaker.go` | `KeyMaker`: key derivation (BLAKE3) |
+| `keymaker.go` | `KeyMaker`: key derivation (BLAKE3, HKDF-SHA512) |
 | `key_exchange.go` | `KeyExchange`: key agreement (X25519) |
 | `keypair.go` | `KeyPair`: signatures (Ed25519) and public key validation |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
