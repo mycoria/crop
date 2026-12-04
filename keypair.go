@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"slices"
@@ -156,7 +157,7 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 // consistent by construction.
 func ed25519ConsistentKey(privKey ed25519.PrivateKey) (ed25519.PrivateKey, error) {
 	derived := ed25519.NewKeyFromSeed(privKey[:ed25519.SeedSize])
-	if !bytes.Equal(derived, privKey) {
+	if subtle.ConstantTimeCompare(derived, privKey) != 1 {
 		clear(derived)
 		return nil, fmt.Errorf("%w: ed25519 private key does not match its public key", ErrInvalidFormat)
 	}
