@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 
@@ -111,12 +112,13 @@ func ExampleNewKeyPair() {
 		log.Fatal(err)
 	}
 	fmt.Println("signature valid:", verifier.Verify([]byte("release v1.2.3"), sig) == nil)
-	fmt.Println("valid for other data:", verifier.Verify([]byte("release v1.2.4"), sig) == nil)
+	err = verifier.Verify([]byte("release v1.2.4"), sig)
+	fmt.Println("invalid for other data:", errors.Is(err, crop.ErrSignatureInvalid))
 	fmt.Println("verifier can sign:", verifier.HasPrivate())
 
 	// Output:
 	// signature valid: true
-	// valid for other data: false
+	// invalid for other data: true
 	// verifier can sign: false
 }
 

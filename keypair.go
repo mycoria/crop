@@ -20,19 +20,27 @@ type KeyPairType string
 const (
 	// KeyPairTypeEd25519 is the Ed25519 signature scheme.
 	KeyPairTypeEd25519 KeyPairType = "Ed25519"
+	// KeyPairTypeMLDSA65Ed25519 is the composite signature of ML-DSA-65 and
+	// Ed25519 of RFC 10073, MLDSA65-Ed25519-SHA512.
+	KeyPairTypeMLDSA65Ed25519 KeyPairType = "MLDSA65-Ed25519-SHA512"
+	// KeyPairTypeMLDSA87ECDSAP521 is the composite signature of ML-DSA-87 and
+	// ECDSA on P-521 of RFC 10073, MLDSA87-ECDSA-P521-SHA512.
+	KeyPairTypeMLDSA87ECDSAP521 KeyPairType = "MLDSA87-ECDSA-P521-SHA512"
 )
 
 // AllKeyPairTypes returns all supported key pair types.
 func AllKeyPairTypes() []KeyPairType {
 	return []KeyPairType{
 		KeyPairTypeEd25519,
+		KeyPairTypeMLDSA65Ed25519,
+		KeyPairTypeMLDSA87ECDSAP521,
 	}
 }
 
 // IsValid returns whether this key pair type is supported.
 func (kpt KeyPairType) IsValid() bool {
 	switch kpt {
-	case KeyPairTypeEd25519:
+	case KeyPairTypeEd25519, KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
 		return true
 	}
 	return false
@@ -53,7 +61,10 @@ type KeyPair interface {
 
 	// Sign creates a signature over the data using the private key.
 	Sign(data []byte) (sig []byte, err error)
-	// Verify checks that the signature is valid for the data.
+	// Verify checks that the signature is valid for the data. It returns
+	// ErrSignatureInvalid for a signature that is not, ErrInvalidFormat for
+	// an invalid public key (see MakeEd25519KeyPair), ErrNoPublicKey for a
+	// key pair without one, and ErrBurned after Burn.
 	Verify(data, sig []byte) error
 
 	// Export serializes the key pair to a StoredKey.
@@ -86,6 +97,9 @@ func (kpType KeyPairType) New() (KeyPair, error) {
 			pubKeyValid: true,
 		}, nil
 
+	case KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
+		return newCompositeKeyPair(kpType)
+
 	default:
 		return nil, fmt.Errorf("key pair type %s not yet implemented", kpType)
 	}
@@ -95,18 +109,22 @@ func (kpt KeyPairType) String() string {
 	return string(kpt)
 }
 
-// LoadKeyPair loads a key pair from a StoredKey. It checks the key size, that
-// private keys are consistent, and that public keys are canonically encoded
-// points that are not of small order, for which signatures can be forged.
+// LoadKeyPair loads a key pair of any supported type from a StoredKey, so
+// check the Type of the result where a protocol expects one. It copies the
+// key and checks its size, that private keys are consistent, and that public
+// keys are canonically encoded points that are not of small order, for which
+// signatures can be forged. For composite key pairs, it accepts only the RFC
+// 10073 encodings, more strictly than the RFC (see [CompositeKeyPair]),
+// rejects all-zero seeds and scalars, which a cleared buffer holds, and
+// rejects public keys whose ML-DSA half is degenerate (see
+// [CompositeKeyPair]), for which signatures can be forged too.
 func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
 	if stored == nil {
 		return nil, ErrInvalidFormat
 	}
 
 	// Get and check key type.
-	kpType, ok := FindStoredKeyType(stored, []KeyPairType{
-		KeyPairTypeEd25519,
-	})
+	kpType, ok := FindStoredKeyType(stored, AllKeyPairTypes())
 	if !ok {
 		return nil, ErrInvalidKeyPairType
 	}
@@ -115,6 +133,12 @@ func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
 	switch kpType {
 	case KeyPairTypeEd25519:
 		return loadEd25519KeyPair(stored)
+
+	case KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
+		if stored.IsPrivate {
+			return loadCompositePrivateKey(kpType, stored.Key)
+		}
+		return loadCompositePublicKey(kpType, stored.Key)
 
 	default:
 		return nil, fmt.Errorf("key pair type %s not yet implemented", kpType)
@@ -330,7 +354,12 @@ func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
 			return err
 		}
 	}
-	return ed25519.VerifyWithOptions(edkp.pubKey, data, sig, &ed25519.Options{})
+	// The public key is valid and the options are fixed, so every error is
+	// about the signature.
+	if err := ed25519.VerifyWithOptions(edkp.pubKey, data, sig, &ed25519.Options{}); err != nil {
+		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+	}
+	return nil
 }
 
 // PublicKeyData returns a copy of the raw public key bytes, so that no caller

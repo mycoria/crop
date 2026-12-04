@@ -14,5 +14,8 @@ var (
 	ErrNoPrivateKey               = errors.New("no private key available")
 	ErrNoPublicKey                = errors.New("no public key available")
 	ErrRequestedKeyLengthTooSmall = errors.New("requested key length too small")
+	// ErrSignatureInvalid is returned by Verify for a signature that is not
+	// valid for the data under the key pair's public key.
+	ErrSignatureInvalid = errors.New("invalid signature")
 	ErrZeroKey                    = errors.New("key is all zeros")
 )

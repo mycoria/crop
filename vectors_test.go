@@ -8,6 +8,9 @@ package crop
 // code, never the vector. Changing an existing vector, and retracting the
 // released versions that produced the old bytes, needs the maintainer's
 // approval (AGENTS.md, Compatibility and wire formats).
+//
+// The composite signatures are pinned by RFC 10073's own vectors, which the
+// tests read from testdata.
 
 import (
 	"bytes"
@@ -16,7 +19,10 @@ import (
 	"crypto/hpke"
 	"crypto/sha512"
 	"encoding/hex"
+	"encoding/json"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -729,3 +735,106 @@ func TestVectors_HybridKEMKeyExchange(t *testing.T) {
 // rfc10073Vectors holds the RFC 10073 test vectors: a message, a context, and
 // per composite type a key pair and the signatures of the message without and
 // with the context. encoding/json decodes the base64 fields.
+type rfc10073Vectors struct {
+	M     []byte `json:"m"`
+	Ctx   []byte `json:"ctx"`
+	Tests []struct {
+		TcID         string `json:"tcId"`
+		PK           []byte `json:"pk"`
+		SK           []byte `json:"sk"`
+		S            []byte `json:"s"`
+		SWithContext []byte `json:"sWithContext"`
+	} `json:"tests"`
+}
+
+// loadRFC10073Vectors reads testdata/rfc10073_testvectors.json: m, ctx and
+// the MLDSA65-Ed25519-SHA512 and MLDSA87-ECDSA-P521-SHA512 entries of
+// src/testvectors.json in github.com/lamps-wg/draft-composite-sigs at commit
+// f0627ab34acfe1aee0abce4bee91ed2b577eab76, which match the vectors in RFC
+// 10073 byte for byte. It checks that every vector names a supported type and
+// that both types are present.
+func loadRFC10073Vectors(t *testing.T) rfc10073Vectors {
+	t.Helper()
+
+	data, err := os.ReadFile("testdata/rfc10073_testvectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors rfc10073Vectors
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[KeyPairType]bool{}
+	for _, tc := range vectors.Tests {
+		kpt := KeyPairType(strings.TrimPrefix(tc.TcID, "id-"))
+		if !kpt.IsValid() {
+			t.Fatalf("vector %q names no supported key pair type", tc.TcID)
+		}
+		seen[kpt] = true
+	}
+	if !seen[KeyPairTypeMLDSA65Ed25519] || !seen[KeyPairTypeMLDSA87ECDSAP521] || len(vectors.Tests) != 2 {
+		t.Fatalf("vectors for %v, want exactly both composite types", seen)
+	}
+	return vectors
+}
+
+// TestVectors_CompositeSignatures pins the RFC 10073 key encodings, the
+// message M' with and without a context, and the signature layout against
+// the RFC's own vectors: each private key loads, exports unchanged and gives
+// the vector's public key, and the vector's signatures over m verify with
+// their own context only, so that crop interoperates with other
+// implementations. The MLDSA87-ECDSA-P521-SHA512 vector's s is high s, so it
+// also pins that RequireLowS rejects what the RFC accepts.
+func TestVectors_CompositeSignatures(t *testing.T) {
+	t.Parallel()
+
+	vectors := loadRFC10073Vectors(t)
+	for _, tc := range vectors.Tests {
+		kpt := KeyPairType(strings.TrimPrefix(tc.TcID, "id-"))
+
+		priv, err := LoadKeyPair(&StoredKey{Type: string(kpt), IsPrivate: true, Key: tc.SK})
+		if err != nil {
+			t.Fatalf("%s: private key does not load: %v", kpt, err)
+		}
+		exported, err := priv.Export()
+		if err != nil || !bytes.Equal(exported.Key, tc.SK) {
+			t.Fatalf("%s: private key exports as %x, %v; want the vector", kpt, exported.Key, err)
+		}
+		if got := priv.PublicKey().(CompositePublicKey); !bytes.Equal(got, tc.PK) {
+			t.Fatalf("%s: private key gives public key %x, want the vector's", kpt, got)
+		}
+
+		pub, err := LoadKeyPair(&StoredKey{Type: string(kpt), Key: tc.PK})
+		if err != nil {
+			t.Fatalf("%s: public key does not load: %v", kpt, err)
+		}
+		if err := pub.Verify(vectors.M, tc.S); err != nil {
+			t.Fatalf("%s: vector signature does not verify: %v", kpt, err)
+		}
+		if err := pub.Verify(vectors.M, mustSignWith(t, priv, vectors.M)); err != nil {
+			t.Fatalf("%s: signature of the vector key does not verify: %v", kpt, err)
+		}
+
+		withCtx := mustWithOptions(t, pub, SignatureOptions{Context: vectors.Ctx})
+		if err := withCtx.Verify(vectors.M, tc.SWithContext); err != nil {
+			t.Fatalf("%s: vector signature with context does not verify: %v", kpt, err)
+		}
+		if err := withCtx.Verify(vectors.M, tc.S); err == nil {
+			t.Fatalf("%s: vector signature without context verifies with the context", kpt)
+		}
+		if err := pub.Verify(vectors.M, tc.SWithContext); err == nil {
+			t.Fatalf("%s: vector signature with context verifies without it", kpt)
+		}
+
+		if kpt == KeyPairTypeMLDSA87ECDSAP521 {
+			_, classicalSig := splitCompositeSignature(kpt, tc.S)
+			if ecdsaLowS(compositeKeysOf(t, pub).ecPub, classicalSig) {
+				t.Fatalf("%s: vector signature is low s, so it no longer tests RequireLowS", kpt)
+			}
+			strict := mustWithOptions(t, pub, SignatureOptions{RequireLowS: true})
+			if err := strict.Verify(vectors.M, tc.S); err == nil {
+				t.Fatalf("%s: high-s vector signature verifies with RequireLowS", kpt)
+			}
+		}
+	}
+}

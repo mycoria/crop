@@ -45,6 +45,23 @@ func TestKeyPair(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Any change to the data or the signature fails with
+			// ErrSignatureInvalid, which callers check for.
+			firstFlipped, lastFlipped := bytes.Clone(sig), bytes.Clone(sig)
+			firstFlipped[0] ^= 1
+			lastFlipped[len(sig)-1] ^= 1
+			for name, tc := range map[string]struct{ data, sig []byte }{
+				"other data":         {[]byte("other data"), sig},
+				"first byte flipped": {signTestData, firstFlipped},
+				"last byte flipped":  {signTestData, lastFlipped},
+				"truncated":          {signTestData, sig[:len(sig)-1]},
+				"extended":           {signTestData, append(slices.Clip(sig), 0)},
+				"empty":              {signTestData, nil},
+			} {
+				if err := pub.Verify(tc.data, tc.sig); !errors.Is(err, ErrSignatureInvalid) {
+					t.Errorf("Verify with %s = %v, want ErrSignatureInvalid", name, err)
+				}
+			}
 
 			// Export and import the private and the public key.
 			importedPriv := exportImport(t, priv)

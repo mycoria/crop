@@ -35,10 +35,20 @@
 //     the same bytes only if they too sign nothing but such hashes with their
 //     own context, never bytes that a peer chooses.
 //   - Verify signatures through crop. [LoadKeyPair] rejects malformed keys and
-//     public keys for which anyone can forge signatures, and [KeyPair.Verify]
-//     checks the public key too. Verifying with crypto/ed25519 directly skips
-//     these checks. [MakeEd25519KeyPair] does not check its input up front;
-//     use [LoadKeyPair] for keys that are not known to be valid.
+//     public keys for which anyone can forge signatures: Ed25519 keys of small
+//     order, and composite keys whose ML-DSA half is degenerate (a t1 close
+//     to 0 or to q/2 after scaling; this check does not catch every weak
+//     ML-DSA key).
+//     [KeyPair.Verify] checks the public key too. Verifying with crypto/ed25519
+//     or crypto/mldsa directly skips these checks. [MakeEd25519KeyPair] does
+//     not check its input up front; use [LoadKeyPair] for keys that are not
+//     known to be valid.
+//   - Check that a key pair has the type you expect, with [KeyPair.Type], and
+//     authenticate which [Suite] the peers use, e.g. by hashing its type names
+//     into what is signed. [LoadKeyPair] accepts every key pair type, so a
+//     store or a peer can hold old and new keys side by side; without these
+//     checks, an attacker can swap in a weaker key, or make both peers fall
+//     back to an older suite.
 //   - Check the name of a [Hash] that comes from a peer or from storage with
 //     [Hash.IsValid] before use: [Hash.New] returns nil for an unknown name,
 //     and [Hash.Digest] and [Hash.Verify] panic. The constructors of the other
@@ -65,7 +75,10 @@
 // afterwards. What it wipes differs:
 //
 //   - A [KeyMaker] clears its key material.
-//   - A [KeyPair] clears the secret part of its private key.
+//   - A [KeyPair] clears the secret part of its private key where it can: a
+//     composite key pair clears its encoded private key and its Ed25519 key,
+//     and drops its ML-DSA and ECDSA keys, which crypto/mldsa and crypto/ecdsa
+//     cannot clear.
 //   - A [KeyExchange] and a [MsgAuthCodeHandler] only drop their references to
 //     the keys, as neither crypto/ecdh, crypto/hpke nor the hash packages can
 //     clear a private key or a hash state.

@@ -7,7 +7,7 @@ package crop
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"errors"
 	"testing"
 )
 
@@ -119,53 +119,117 @@ func FuzzLoadKeyFromJSON(f *testing.F) {
 	})
 }
 
-// FuzzLoadKeyPair checks that loading Ed25519 key material never panics and
-// that every accepted key pair exports and is usable without panicking.
+// FuzzLoadKeyPair checks that loading key material of any type never panics,
+// that every accepted key exports to exactly the input bytes, so that each key
+// has one encoding, and that every accepted key pair is usable without
+// panicking. The types are looped over inside, so that a saved input keeps
+// testing the same types when the list grows.
 func FuzzLoadKeyPair(f *testing.F) {
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		f.Fatal(err)
+	for _, kpt := range AllKeyPairTypes() {
+		kp := mustNewKeyPair(f, kpt)
+		for _, exportFrom := range []KeyPair{kp, kp.ToPublic()} {
+			stored, err := exportFrom.Export()
+			if err != nil {
+				f.Fatal(err)
+			}
+			f.Add(stored.IsPrivate, stored.Key)
+		}
 	}
-	f.Add(false, []byte(pub))
-	f.Add(true, []byte(priv))
+	// Composite public keys with a weak ML-DSA half: a t1 of every
+	// coefficient 0, 1 or 512, close to 0 or to q/2 after scaling.
+	for _, kpt := range compositeKeyPairTypes {
+		polys := compositeParamsOf(kpt).mldsaPolys
+		for _, c := range []uint64{0, 1, 512} {
+			var coeffs [256]uint64
+			for i := range coeffs {
+				coeffs[i] = c
+			}
+			weak := bytes.Clone(compositeKeysOf(f, mustNewKeyPair(f, kpt)).pubKey)
+			copy(weak[32:32+polys*320], bytes.Repeat(packT1(coeffs), polys))
+			f.Add(false, weak)
+		}
+	}
 	f.Add(true, []byte(nil))
 
 	f.Fuzz(func(t *testing.T, isPrivate bool, key []byte) {
-		kp, err := LoadKeyPair(&StoredKey{Type: "Ed25519", IsPrivate: isPrivate, Key: key})
-		if err != nil {
-			return
-		}
-		if _, err := kp.Export(); err != nil {
-			t.Fatalf("accepted key pair does not export: %v", err)
-		}
-		if isPrivate {
-			sig, err := kp.Sign(signTestData)
+		for _, kpt := range AllKeyPairTypes() {
+			kp, err := LoadKeyPair(&StoredKey{Type: string(kpt), IsPrivate: isPrivate, Key: key})
 			if err != nil {
-				t.Fatalf("accepted private key does not sign: %v", err)
+				continue
 			}
-			if err := kp.Verify(signTestData, sig); err != nil {
-				t.Fatalf("signature of accepted key pair does not verify: %v", err)
+			exported, err := kp.Export()
+			if err != nil {
+				t.Fatalf("%s: accepted key pair does not export: %v", kpt, err)
 			}
-		} else {
-			_ = kp.Verify(signTestData, make([]byte, ed25519.SignatureSize))
+			if !bytes.Equal(exported.Key, key) {
+				t.Fatalf("%s: accepted key exports as other bytes", kpt)
+			}
+			if isPrivate {
+				sig, err := kp.Sign(signTestData)
+				if err != nil {
+					t.Fatalf("%s: accepted private key does not sign: %v", kpt, err)
+				}
+				if err := kp.Verify(signTestData, sig); err != nil {
+					t.Fatalf("%s: signature of accepted key pair does not verify: %v", kpt, err)
+				}
+			} else {
+				_ = kp.Verify(signTestData, key)
+			}
 		}
 	})
 }
 
-// FuzzX25519MakeKeys checks that key exchange with an attacker-supplied
-// exchange message never panics.
-func FuzzX25519MakeKeys(f *testing.F) {
-	f.Add(make([]byte, 32))
+// FuzzVerify checks that verifying an attacker-supplied signature never
+// panics for any key pair type, which covers splitting a composite signature
+// and parsing its DER ECDSA half, and that it fails only with
+// ErrSignatureInvalid. The key pairs are shared across iterations,
+// as Verify does not change them.
+func FuzzVerify(f *testing.F) {
+	pubs := make([]KeyPair, 0, len(AllKeyPairTypes()))
+	for _, kpt := range AllKeyPairTypes() {
+		kp := mustNewKeyPair(f, kpt)
+		pubs = append(pubs, kp.ToPublic())
+		f.Add(mustSignWith(f, kp, signTestData))
+	}
 	f.Add([]byte(nil))
 
-	f.Fuzz(func(t *testing.T, exchMsg []byte) {
-		ke, msg := newX25519(t)
-		if _, err := ke.MakeKeys(exchMsg, KeyMakerTypeBlake3); err != nil {
-			return
+	f.Fuzz(func(t *testing.T, sig []byte) {
+		for _, pub := range pubs {
+			if err := pub.Verify(signTestData, sig); err != nil && !errors.Is(err, ErrSignatureInvalid) {
+				t.Fatalf("%s: Verify = %v, want nil or ErrSignatureInvalid", pub.Type(), err)
+			}
 		}
-		// A successful MakeKeys uses up the exchange, so a second call must fail.
-		if _, err := ke.MakeKeys(msg, KeyMakerTypeBlake3); err == nil {
-			t.Fatal("key exchange was not used up after successful MakeKeys")
+	})
+}
+
+// FuzzMakeKeys checks that a key exchange of any type, in either role, never
+// panics on an attacker-supplied exchange message, rejects it only with the
+// errors that MakeKeys documents, and that a successful MakeKeys uses it up.
+// The types are looped over inside, so that a saved input keeps testing the
+// same types when the list grows.
+func FuzzMakeKeys(f *testing.F) {
+	// Seed a valid message for each role: an initiator's public key for a
+	// responder, and a reply for an initiator.
+	for _, kxt := range allKeyExchangeTypes {
+		initiatorMsg := mustExchangeMsg(f, newKeyExchange(f, kxt, false))
+		f.Add(true, initiatorMsg)
+		f.Add(false, mustReply(f, kxt, initiatorMsg))
+	}
+	f.Add(false, make([]byte, 32))
+	f.Add(true, []byte(nil))
+
+	f.Fuzz(func(t *testing.T, responder bool, exchMsg []byte) {
+		for _, kxt := range allKeyExchangeTypes {
+			kx := newKeyExchange(t, kxt, responder)
+			if _, err := kx.MakeKeys(exchMsg, KeyMakerTypeBlake3); err != nil {
+				if !errors.Is(err, ErrInvalidFormat) && !errors.Is(err, ErrZeroKey) {
+					t.Fatalf("%s: MakeKeys = %v, want ErrInvalidFormat or ErrZeroKey", kxt, err)
+				}
+				continue
+			}
+			if _, err := kx.MakeKeys(exchMsg, KeyMakerTypeBlake3); !errors.Is(err, ErrCannotReuse) {
+				t.Fatalf("%s: key exchange was not used up after a successful MakeKeys: %v", kxt, err)
+			}
 		}
 	})
 }

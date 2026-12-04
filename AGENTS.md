@@ -28,6 +28,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `keymaker.go` | `KeyMaker`: key derivation (BLAKE3, HKDF-SHA512) |
 | `key_exchange.go` | `KeyExchange`: key agreement (X25519; ML-KEM hybrids through HPKE) |
 | `keypair.go` | `KeyPair`: signatures (Ed25519) and public key validation |
+| `keypair_composite.go` | `CompositeKeyPair`: RFC 10073 composite signatures (ML-DSA with Ed25519 or ECDSA P-521) |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
 | `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
 | `sequence.go` | `SequenceChecker`: strict and windowed replay checks |
@@ -37,7 +38,8 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 
 Tests beyond the per-file ones: `helpers_test.go` (shared helpers), `vectors_test.go`
 (known-answer vectors that pin the wire formats), `fuzz_test.go` (fuzz targets for untrusted
-input) and `example_test.go` (runnable examples, shown on pkg.go.dev).
+input) and `example_test.go` (runnable examples, shown on pkg.go.dev). `testdata/` holds
+published vectors that the tests read, such as RFC 10073's.
 
 `tools/` and `tools/govulncheck/` are separate Go modules that pin the development tools;
 `scripts/` holds the shell scripts that CI and the `Justfile` share.
@@ -106,8 +108,10 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   make the library burn CPU or memory.
 - **Separate domains.** Derive keys only through `KeyMaker`, with a context and party that are
   unique to their use. Hash structured data only through `ValueHasher`; never concatenate
-  variable-length fields into a hash or key derivation input. Bind the algorithm into derived
-  keys, as `NewAuthCodeHandlerFromKeyMaker` does with the MAC type.
+  variable-length fields into a hash or key derivation input. The one exception is the
+  message that RFC 10073 composite signatures sign, whose fixed layout the RFC prescribes for
+  interoperability. Bind the algorithm into derived keys, as
+  `NewAuthCodeHandlerFromKeyMaker` does with the MAC type.
 - **Never reuse what must be single-use:** nonces come from `crypto/rand`; challenges, key
   exchanges and sequence numbers are accepted once. Check a MAC before it may change any
   state, such as the sequence window.
@@ -128,7 +132,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 - **Wire formats are frozen once released**: the `ValueHasher` stream, key derivation
   (including the key material of a key exchange — for the hybrid KEMs, the HPKE info and the
   64-byte export — and the parties of MAC keys), the MAC layout,
-  the challenge response and the `StoredKey` encodings. The known-answer vectors in
+  the challenge response, the RFC 10073 key and signature encodings and the `StoredKey`
+  encodings. The known-answer vectors in
   `vectors_test.go` pin them. A test that fails on a vector means the format changed — fix the
   code, never the vector.
 - **Approval-only** — propose the change and wait for the maintainer; never edit these on your
@@ -153,9 +158,11 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
     `AllKeyPairTypes` and `LoadKeyPair`, for hybrid KEMs also to `NewResponder` and
     `newHybridKEMKeyExchange`; implement the interface, including `Burn`;
   - add it to the lists that drive the shared tests and fuzz targets, or it silently skips
-    them: `AllKeyPairTypes` for key pairs, and `allAuthCodeTypes` and `typedParties` in the
-    tests for MACs — whose keys must also fit `macDerivedKeySize`. A fuzz target that names
-    a type, such as `FuzzLoadKeyPair`, needs a case for the new one;
+    them: `AllKeyPairTypes` for key pairs, and in the tests `allKeyExchangeTypes`,
+    `hybridKEMTypes` for hybrid KEMs, `allKeyMakers`, `allChallengeTypes`,
+    `compositeKeyPairTypes` for composite key pairs, and `allAuthCodeTypes` and
+    `typedParties` for MACs — whose keys must also fit `macDerivedKeySize`. The fuzz
+    targets loop over these lists; a new one does too, rather than naming a type;
   - add round-trip, error, burn and concurrency tests, a fuzz target for every new input
     parser, and a case in `TestTypeStrings`;
   - test the primitive against published vectors (an RFC, NIST, or its reference
