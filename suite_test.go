@@ -48,6 +48,7 @@ func TestTypeStrings(t *testing.T) {
 		{KeyMakerTypeBlake3.String(), "BLAKE3"},
 		{KeyPairTypeEd25519.String(), "Ed25519"},
 		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
+		{ChallengeTypeContextHashSHA512.String(), "context-hash-sha512"},
 		{MsgAuthCodeTypeHMACBlake3.String(), "HMAC-BLAKE3"},
 		{MsgAuthCodeTypeBlake3.String(), "BLAKE3"},
 		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},

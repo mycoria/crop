@@ -14,6 +14,31 @@ var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]b
 // allAuthCodeTypes lists every MAC type, for tests that cover them all.
 var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3, MsgAuthCodeTypeHMACSHA512}
 
+// allChallengeTypes lists every challenge type with the size of its response.
+var allChallengeTypes = []struct {
+	ct           ChallengeType
+	responseSize int
+}{
+	{ChallengeTypeContextHashBl3, 32},
+	{ChallengeTypeContextHashSHA512, 64},
+}
+
+// newChallengePair creates a requester's challenge and the matching
+// responder's, with the contexts swapped.
+func newChallengePair(t *testing.T, ct ChallengeType) (requester, responder Challenge) {
+	t.Helper()
+
+	requester, err := NewChallenge(ct, "auth", "alice", "bob")
+	if err != nil {
+		t.Fatalf("%s: NewChallenge requester: %v", ct, err)
+	}
+	responder, err = NewChallenge(ct, "auth", "bob", "alice")
+	if err != nil {
+		t.Fatalf("%s: NewChallenge responder: %v", ct, err)
+	}
+	return requester, responder
+}
+
 // buildMAC assembles a MAC with a valid checksum from its parts, using the
 // handler's verifier key. It is the test-side single source of the MAC layout.
 func buildMAC(hbm *HashBasedMAC, context string, seq uint64, nonce, data []byte) []byte {

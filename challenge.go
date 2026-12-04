@@ -14,12 +14,16 @@ type ChallengeType string
 const (
 	// ChallengeTypeContextHashBl3 uses context-bound hashing with BLAKE3.
 	ChallengeTypeContextHashBl3 ChallengeType = "context-hash-bl3"
+	// ChallengeTypeContextHashSHA512 uses context-bound hashing with SHA-512.
+	ChallengeTypeContextHashSHA512 ChallengeType = "context-hash-sha512"
 )
 
 // IsValid returns whether this challenge type is supported.
 func (ct ChallengeType) IsValid() bool {
 	switch ct {
 	case ChallengeTypeContextHashBl3:
+		return true
+	case ChallengeTypeContextHashSHA512:
 		return true
 	}
 	return false
@@ -41,12 +45,15 @@ func (ct ChallengeType) New(purpose, requesterContext, responderContext string) 
 		return nil, errors.New("requester and responder context must differ")
 	}
 
-	// Get HMAC-based auth code.
 	switch ct {
-	case ChallengeTypeContextHashBl3:
+	case ChallengeTypeContextHashBl3, ChallengeTypeContextHashSHA512:
+		h := BLAKE3
+		if ct == ChallengeTypeContextHashSHA512 {
+			h = SHA2_512
+		}
 		return &HashedContextChallenge{
-			challengeType:    ChallengeTypeContextHashBl3,
-			hash:             BLAKE3,
+			challengeType:    ct,
+			hash:             h,
 			challengeData:    NewSecret(32),
 			purpose:          purpose,
 			requesterContext: requesterContext,

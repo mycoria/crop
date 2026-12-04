@@ -5,6 +5,8 @@ package crop
 import (
 	"bytes"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -327,5 +329,85 @@ func TestNewChallenge_RejectsEqualContexts(t *testing.T) {
 		if c, err := NewChallenge(ChallengeTypeContextHashBl3, "secret purpose", ctx, ctx); err == nil || c != nil {
 			t.Fatalf("NewChallenge with equal contexts %q = %v, %v; want nil, error", ctx, c, err)
 		}
+	}
+}
+
+// TestHashedContextChallenge_AllTypes checks the flow of every challenge type:
+// the response has the size of the type's hash, a wrong response fails without
+// using up the challenge, and the right one is accepted once.
+func TestHashedContextChallenge_AllTypes(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range allChallengeTypes {
+		t.Run(string(v.ct), func(t *testing.T) {
+			t.Parallel()
+
+			if !v.ct.IsValid() {
+				t.Fatalf("IsValid() = false")
+			}
+			requester, responder := newChallengePair(t, v.ct)
+			if requester.Type() != v.ct {
+				t.Fatalf("Type() = %q", requester.Type())
+			}
+			if got := len(requester.GetChallenge()); got != 32 {
+				t.Fatalf("challenge is %d bytes, want 32", got)
+			}
+
+			response, err := responder.MakeResponse(requester.GetChallenge())
+			if err != nil {
+				t.Fatalf("MakeResponse: %v", err)
+			}
+			if len(response) != v.responseSize {
+				t.Fatalf("response is %d bytes, want %d", len(response), v.responseSize)
+			}
+
+			wrong := bytes.Clone(response)
+			wrong[len(wrong)-1] ^= 1
+			if err := requester.CheckResponse(wrong); !errors.Is(err, ErrChallengeFailed) {
+				t.Fatalf("CheckResponse(wrong) = %v, want ErrChallengeFailed", err)
+			}
+			if err := requester.CheckResponse(response); err != nil {
+				t.Fatalf("CheckResponse: %v", err)
+			}
+			if err := requester.CheckResponse(response); !errors.Is(err, ErrCannotReuse) {
+				t.Fatalf("replayed response: %v, want ErrCannotReuse", err)
+			}
+		})
+	}
+}
+
+// TestHashedContextChallenge_ConcurrentResponses checks that a challenge
+// accepts exactly one of many concurrent copies of the right response, and
+// rejects the others with ErrCannotReuse. Run with -race.
+func TestHashedContextChallenge_ConcurrentResponses(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range allChallengeTypes {
+		t.Run(string(v.ct), func(t *testing.T) {
+			t.Parallel()
+
+			requester, responder := newChallengePair(t, v.ct)
+			response, err := responder.MakeResponse(requester.GetChallenge())
+			if err != nil {
+				t.Fatalf("MakeResponse: %v", err)
+			}
+
+			var accepted atomic.Int32
+			var wg sync.WaitGroup
+			for range 32 {
+				wg.Go(func() {
+					switch err := requester.CheckResponse(response); {
+					case err == nil:
+						accepted.Add(1)
+					case !errors.Is(err, ErrCannotReuse):
+						t.Errorf("CheckResponse: %v, want nil or ErrCannotReuse", err)
+					}
+				})
+			}
+			wg.Wait()
+			if n := accepted.Load(); n != 1 {
+				t.Fatalf("%d responses accepted, want exactly 1", n)
+			}
+		})
 	}
 }

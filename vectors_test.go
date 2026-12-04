@@ -445,3 +445,24 @@ func TestVectors_Ed25519StoredKey(t *testing.T) {
 	}
 }
 
+// TestVectors_ChallengeResponseSHA512 pins the response of the SHA-512
+// challenge, with the inputs of TestVectors_ChallengeResponse.
+func TestVectors_ChallengeResponseSHA512(t *testing.T) {
+	t.Parallel()
+
+	responder, err := NewChallenge(ChallengeTypeContextHashSHA512, "vector purpose", "bob", "alice")
+	if err != nil {
+		t.Fatalf("NewChallenge: %v", err)
+	}
+	challenge := mustHex(t, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+	response, err := responder.MakeResponse(challenge)
+	if err != nil {
+		t.Fatalf("MakeResponse: %v", err)
+	}
+	want := "7346f4564e916d1a88699518e012afb044d3a7024af8e080aca9ac150e3702b6" +
+		"f1a09ff44616fea7d475c1638297746ec2097b3e4c5704f6f57645b22276c1bd"
+	if !bytes.Equal(response, mustHex(t, want)) {
+		t.Fatalf("vector mismatch\n got: %x\nwant: %s", response, want)
+	}
+}
+

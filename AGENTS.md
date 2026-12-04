@@ -29,7 +29,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `key_exchange.go` | `KeyExchange`: key agreement (X25519) |
 | `keypair.go` | `KeyPair`: signatures (Ed25519) and public key validation |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
-| `challenge.go` | `Challenge`: context-bound challenge-response |
+| `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
 | `sequence.go` | `SequenceChecker`: strict and windowed replay checks |
 | `storage.go` | `StoredKey`: text, CBOR and JSON key encodings |
 | `secret.go`, `errors.go` | random secrets and helpers; sentinel errors |
