@@ -14,6 +14,9 @@ var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]b
 // allAuthCodeTypes lists every MAC type, for tests that cover them all.
 var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBlake3, MsgAuthCodeTypeBlake3, MsgAuthCodeTypeHMACSHA512}
 
+// allKeyExchangeTypes lists every key exchange type, for tests that cover them all.
+var allKeyExchangeTypes = []KeyExchangeType{KeyExchangeTypeX25519, KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384}
+
 // allKeyMakers lists every key maker type with the minimum size of its key
 // material, for the tests that cover them all.
 var allKeyMakers = []struct {
@@ -47,6 +50,64 @@ func newChallengePair(t *testing.T, ct ChallengeType) (requester, responder Chal
 		t.Fatalf("%s: NewChallenge responder: %v", ct, err)
 	}
 	return requester, responder
+}
+
+// newKeyExchange creates a key exchange of the type in the given role.
+func newKeyExchange(tb testing.TB, kxt KeyExchangeType, responder bool) KeyExchange {
+	tb.Helper()
+
+	newKX := NewKeyExchange
+	if responder {
+		newKX = NewKeyExchangeResponder
+	}
+	kx, err := newKX(kxt)
+	if err != nil {
+		tb.Fatalf("%s: create key exchange: %v", kxt, err)
+	}
+	return kx
+}
+
+// mustExchangeMsg returns the exchange message and fails the test on error.
+func mustExchangeMsg(tb testing.TB, kx KeyExchange) []byte {
+	tb.Helper()
+
+	msg, err := kx.ExchangeMsg()
+	if err != nil {
+		tb.Fatalf("%s: ExchangeMsg: %v", kx.Type(), err)
+	}
+	return msg
+}
+
+// mustMakeKeys runs MakeKeys and fails the test on error.
+func mustMakeKeys(tb testing.TB, kx KeyExchange, msg []byte) KeyMaker {
+	tb.Helper()
+
+	km, err := kx.MakeKeys(msg, KeyMakerTypeHKDFSHA512)
+	if err != nil {
+		tb.Fatalf("%s: MakeKeys: %v", kx.Type(), err)
+	}
+	return km
+}
+
+// mustReply makes a new responder of kxt answer initiatorMsg, and returns its
+// reply. It fails the test on error.
+func mustReply(tb testing.TB, kxt KeyExchangeType, initiatorMsg []byte) []byte {
+	tb.Helper()
+
+	responder := newKeyExchange(tb, kxt, true)
+	mustMakeKeys(tb, responder, initiatorMsg)
+	return mustExchangeMsg(tb, responder)
+}
+
+// mustDeriveKey derives a 32-byte test key and fails the test on error.
+func mustDeriveKey(tb testing.TB, km KeyMaker) []byte {
+	tb.Helper()
+
+	key, err := km.DeriveKey("test", "key", 32)
+	if err != nil {
+		tb.Fatalf("DeriveKey: %v", err)
+	}
+	return key
 }
 
 // buildMAC assembles a MAC with a valid checksum from its parts, using the

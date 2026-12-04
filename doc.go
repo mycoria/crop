@@ -20,9 +20,11 @@
 // Crop checks what it can see. The protocol built on it is responsible for the
 // rest:
 //
-//   - Authenticate key exchanges. A [KeyExchange] message is a bare public key.
-//     Unless each side checks that the peer's message comes from the peer, an
-//     attacker in the middle can run one key exchange with each side. A
+//   - Authenticate key exchanges. A [KeyExchange] message is a bare public key,
+//     or a KEM responder's reply to one, and a tampered reply can give the
+//     initiator a different key without an error. Unless each side checks that
+//     the peer's message comes from the peer, an attacker in the middle can run
+//     one key exchange with each side. A
 //     signature by a [KeyPair] the other side trusts does this only if it
 //     covers both exchange messages and the identity of the peer it is meant
 //     for: a signature over a side's own message alone can be stripped and
@@ -65,8 +67,8 @@
 //   - A [KeyMaker] clears its key material.
 //   - A [KeyPair] clears the secret part of its private key.
 //   - A [KeyExchange] and a [MsgAuthCodeHandler] only drop their references to
-//     the keys, as neither crypto/ecdh nor the hash packages can clear an X25519
-//     private key or a hash state.
+//     the keys, as neither crypto/ecdh, crypto/hpke nor the hash packages can
+//     clear a private key or a hash state.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop

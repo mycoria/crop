@@ -26,7 +26,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `suite.go` | `Suite`: the algorithms used together; `Default` |
 | `hash.go` | `Hash` names, `Digest`/`Verify`, `ValueHasher` (field-separated hashing) |
 | `keymaker.go` | `KeyMaker`: key derivation (BLAKE3, HKDF-SHA512) |
-| `key_exchange.go` | `KeyExchange`: key agreement (X25519) |
+| `key_exchange.go` | `KeyExchange`: key agreement (X25519; ML-KEM hybrids through HPKE) |
 | `keypair.go` | `KeyPair`: signatures (Ed25519) and public key validation |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
 | `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
@@ -126,7 +126,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   removing or renaming an exported symbol, or changing behaviour that callers rely on, needs
   the maintainer's approval first.
 - **Wire formats are frozen once released**: the `ValueHasher` stream, key derivation
-  (including the key material of a key exchange and the parties of MAC keys), the MAC layout,
+  (including the key material of a key exchange — for the hybrid KEMs, the HPKE info and the
+  64-byte export — and the parties of MAC keys), the MAC layout,
   the challenge response and the `StoredKey` encodings. The known-answer vectors in
   `vectors_test.go` pin them. A test that fails on a vector means the format changed — fix the
   code, never the vector.
@@ -149,7 +150,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   primitive; one struct per implementation.
 - **Adding an algorithm:**
   - add its constant to the family's type, `IsValid` and `New` — for key pairs also to
-    `AllKeyPairTypes` and `LoadKeyPair`; implement the interface, including `Burn`;
+    `AllKeyPairTypes` and `LoadKeyPair`, for hybrid KEMs also to `NewResponder` and
+    `newHybridKEMKeyExchange`; implement the interface, including `Burn`;
   - add it to the lists that drive the shared tests and fuzz targets, or it silently skips
     them: `AllKeyPairTypes` for key pairs, and `allAuthCodeTypes` and `typedParties` in the
     tests for MACs — whose keys must also fit `macDerivedKeySize`. A fuzz target that names

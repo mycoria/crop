@@ -45,6 +45,8 @@ func TestTypeStrings(t *testing.T) {
 		{BLAKE2b_512.String(), "BLAKE2b_512"},
 		{BLAKE3.String(), "BLAKE3"},
 		{KeyExchangeTypeX25519.String(), "X25519"},
+		{KeyExchangeTypeMLKEM768X25519.String(), "MLKEM768-X25519"},
+		{KeyExchangeTypeMLKEM1024P384.String(), "MLKEM1024-P384"},
 		{KeyMakerTypeBlake3.String(), "BLAKE3"},
 		{KeyMakerTypeHKDFSHA512.String(), "HKDF-SHA512"},
 		{KeyPairTypeEd25519.String(), "Ed25519"},

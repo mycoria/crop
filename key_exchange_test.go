@@ -128,18 +128,34 @@ func TestX25519_ECDHSharedSecret_MatchBetweenPeers(t *testing.T) {
 	}
 }
 
-func TestX25519_MakeKeys_ErrOnInvalidRemotePubKey(t *testing.T) {
+// TestX25519_MakeKeys_RejectsInvalidMessages checks that MakeKeys fails with
+// ErrInvalidFormat on a message of the wrong length and on a low-order point,
+// which would make the shared secret all zeros, and leaves the key exchange
+// unused.
+func TestX25519_MakeKeys_RejectsInvalidMessages(t *testing.T) {
 	t.Parallel()
 
-	ke, err := NewKeyExchange(KeyExchangeTypeX25519)
-	if err != nil {
-		t.Fatalf("NewKeyExchange error: %v", err)
-	}
+	lowOrderOne := make([]byte, 32)
+	lowOrderOne[0] = 1
+	for name, msg := range map[string][]byte{
+		"empty":          nil,
+		"too short":      make([]byte, 31),
+		"too long":       make([]byte, 33),
+		"low-order zero": make([]byte, 32),
+		"low-order one":  lowOrderOne,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	var dummyKMT KeyMakerType // zero value; should not be reached for invalid exchMsg
-	_, err = ke.MakeKeys([]byte("short"), dummyKMT)
-	if err == nil {
-		t.Fatalf("expected error when passing invalid remote public key bytes")
+			ke, _ := newX25519(t)
+			if _, err := ke.MakeKeys(msg, KeyMakerTypeBlake3); !errors.Is(err, ErrInvalidFormat) {
+				t.Fatalf("MakeKeys = %v, want ErrInvalidFormat", err)
+			}
+			_, peerMsg := newX25519(t)
+			if _, err := ke.MakeKeys(peerMsg, KeyMakerTypeBlake3); err != nil {
+				t.Fatalf("MakeKeys after a failed call: %v", err)
+			}
+		})
 	}
 }
 
@@ -299,19 +315,6 @@ func TestX25519_MakeKeys_BothSidesDeriveSameKeys(t *testing.T) {
 	}
 }
 
-func TestX25519_MakeKeys_RejectsLowOrderPublicKey(t *testing.T) {
-	t.Parallel()
-
-	ke, err := NewKeyExchange(KeyExchangeTypeX25519)
-	if err != nil {
-		t.Fatalf("NewKeyExchange error: %v", err)
-	}
-	// The all-zero public key is a low-order point that leads to an all-zero shared secret.
-	if _, err := ke.MakeKeys(make([]byte, 32), KeyMakerTypeBlake3); err == nil {
-		t.Fatalf("expected error for low-order public key")
-	}
-}
-
 // TestX25519_MakeKeys_ConcurrentOnlyOnce checks that concurrent MakeKeys calls
 // on the same key exchange succeed only once.
 func TestX25519_MakeKeys_ConcurrentOnlyOnce(t *testing.T) {
@@ -365,4 +368,347 @@ func TestX25519_AccessDuringBurn(t *testing.T) {
 		wg.Go(ke.Burn)
 		wg.Wait()
 	}
+}
+
+// runKeyExchange runs the role flow between a new initiator and responder of
+// the type, and returns them with their key makers.
+func runKeyExchange(t *testing.T, kxt KeyExchangeType) (initiator, responder KeyExchange, initiatorKM, responderKM KeyMaker) {
+	t.Helper()
+
+	initiator = newKeyExchange(t, kxt, false)
+	responder = newKeyExchange(t, kxt, true)
+	responderKM = mustMakeKeys(t, responder, mustExchangeMsg(t, initiator))
+	initiatorKM = mustMakeKeys(t, initiator, mustExchangeMsg(t, responder))
+	return initiator, responder, initiatorKM, responderKM
+}
+
+// TestKeyExchanges_RoleFlow checks the contract of every key exchange type:
+// the role flow gives both sides the same keys, each side makes keys only
+// once, and the exchange messages stay available.
+func TestKeyExchanges_RoleFlow(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range allKeyExchangeTypes {
+		t.Run(string(kxt), func(t *testing.T) {
+			t.Parallel()
+
+			if !kxt.IsValid() {
+				t.Fatalf("IsValid() = false")
+			}
+			initiator, responder, initiatorKM, responderKM := runKeyExchange(t, kxt)
+			if initiator.Type() != kxt || responder.Type() != kxt {
+				t.Fatalf("Type() = %q and %q", initiator.Type(), responder.Type())
+			}
+			if !bytes.Equal(mustDeriveKey(t, initiatorKM), mustDeriveKey(t, responderKM)) {
+				t.Fatalf("the initiator and the responder derive different keys")
+			}
+
+			for name, kx := range map[string]KeyExchange{"initiator": initiator, "responder": responder} {
+				msg := mustExchangeMsg(t, kx)
+				if _, err := kx.MakeKeys(msg, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrCannotReuse) {
+					t.Fatalf("%s: second MakeKeys = %v, want ErrCannotReuse", name, err)
+				}
+			}
+		})
+	}
+}
+
+// TestKeyExchanges_Burn checks that a burned key exchange of any type, in
+// either role, fails with ErrBurned, before and after MakeKeys.
+func TestKeyExchanges_Burn(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range allKeyExchangeTypes {
+		peerMsg := mustExchangeMsg(t, newKeyExchange(t, kxt, false))
+		initiator, responder, _, _ := runKeyExchange(t, kxt)
+		for name, kx := range map[string]KeyExchange{
+			"initiator before MakeKeys": newKeyExchange(t, kxt, false),
+			"responder before MakeKeys": newKeyExchange(t, kxt, true),
+			"initiator after MakeKeys":  initiator,
+			"responder after MakeKeys":  responder,
+		} {
+			kx.Burn()
+			if _, err := kx.ExchangeMsg(); !errors.Is(err, ErrBurned) {
+				t.Fatalf("%s %s: ExchangeMsg after Burn = %v, want ErrBurned", kxt, name, err)
+			}
+			if _, err := kx.MakeKeys(peerMsg, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrBurned) {
+				t.Fatalf("%s %s: MakeKeys after Burn = %v, want ErrBurned", kxt, name, err)
+			}
+		}
+	}
+}
+
+// TestKeyExchanges_ConcurrentUse checks with -race that a key exchange of any
+// type, in either role, makes keys only once when called concurrently, and
+// stays safe to use while it is burned.
+func TestKeyExchanges_ConcurrentUse(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range allKeyExchangeTypes {
+		t.Run(string(kxt), func(t *testing.T) {
+			t.Parallel()
+
+			// The responder gets the initiator's public key, the initiator a
+			// reply made for it.
+			initiator := newKeyExchange(t, kxt, false)
+			initiatorMsg := mustExchangeMsg(t, initiator)
+			reply := mustReply(t, kxt, initiatorMsg)
+
+			for kx, msg := range map[KeyExchange][]byte{newKeyExchange(t, kxt, true): initiatorMsg, initiator: reply} {
+				var successes atomic.Int32
+				var wg sync.WaitGroup
+				for range 8 {
+					wg.Go(func() {
+						switch _, err := kx.MakeKeys(msg, KeyMakerTypeHKDFSHA512); {
+						case err == nil:
+							successes.Add(1)
+						case !errors.Is(err, ErrCannotReuse) && !errors.Is(err, ErrBurned):
+							t.Errorf("MakeKeys: %v, want nil, ErrCannotReuse or ErrBurned", err)
+						}
+					})
+					wg.Go(func() {
+						if _, err := kx.ExchangeMsg(); err != nil && !errors.Is(err, ErrBurned) && !errors.Is(err, errNoReplyYet) {
+							t.Errorf("ExchangeMsg: %v", err)
+						}
+					})
+				}
+				wg.Go(kx.Burn)
+				wg.Wait()
+				if n := successes.Load(); n > 1 {
+					t.Fatalf("MakeKeys succeeded %d times, want at most once", n)
+				}
+			}
+		})
+	}
+}
+
+// hybridKEMTypes lists the hybrid KEM key exchange types.
+var hybridKEMTypes = []KeyExchangeType{KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384}
+
+// TestHybridKEM_ResponderHasNoMsgBeforeMakeKeys checks that a responder has no
+// exchange message before MakeKeys, as its message is its reply.
+func TestHybridKEM_ResponderHasNoMsgBeforeMakeKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range hybridKEMTypes {
+		if msg, err := newKeyExchange(t, kxt, true).ExchangeMsg(); !errors.Is(err, errNoReplyYet) || msg != nil {
+			t.Fatalf("%s: ExchangeMsg before MakeKeys = %x, %v; want nil, errNoReplyYet", kxt, msg, err)
+		}
+	}
+}
+
+// TestHybridKEM_RejectsInvalidMessages checks that malformed exchange messages
+// fail with ErrInvalidFormat in both roles, and leave the key exchange unused.
+func TestHybridKEM_RejectsInvalidMessages(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range hybridKEMTypes {
+		initiator := newKeyExchange(t, kxt, false)
+		initiatorMsg := mustExchangeMsg(t, initiator)
+		responder := newKeyExchange(t, kxt, true)
+		reply := mustReply(t, kxt, initiatorMsg)
+
+		badPublicKeys := map[string][]byte{
+			"empty":     nil,
+			"truncated": initiatorMsg[:len(initiatorMsg)-1],
+			"extended":  append(bytes.Clone(initiatorMsg), 0),
+			// 0xFF bytes are ML-KEM coefficients above the modulus.
+			"garbage": bytes.Repeat([]byte{0xFF}, len(initiatorMsg)),
+		}
+		if kxt == KeyExchangeTypeMLKEM1024P384 {
+			// The public key ends with the P-384 point; flipping its last bit
+			// moves it off the curve.
+			offCurve := bytes.Clone(initiatorMsg)
+			offCurve[len(offCurve)-1] ^= 1
+			badPublicKeys["off-curve P-384 point"] = offCurve
+		}
+		for name, msg := range badPublicKeys {
+			if _, err := responder.MakeKeys(msg, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrInvalidFormat) {
+				t.Fatalf("%s: responder MakeKeys(%s) = %v, want ErrInvalidFormat", kxt, name, err)
+			}
+		}
+		for name, msg := range map[string][]byte{
+			"empty":     nil,
+			"truncated": reply[:len(reply)-1],
+			"extended":  append(bytes.Clone(reply), 0),
+		} {
+			if _, err := initiator.MakeKeys(msg, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrInvalidFormat) {
+				t.Fatalf("%s: initiator MakeKeys(%s) = %v, want ErrInvalidFormat", kxt, name, err)
+			}
+		}
+
+		// Both are still unused.
+		mustMakeKeys(t, responder, initiatorMsg)
+		mustMakeKeys(t, initiator, reply)
+	}
+}
+
+// TestHybridKEM_RejectsZeroMLKEMKey checks that a responder rejects a public
+// key whose ML-KEM part is all zeros, as a cleared buffer holds, although
+// crypto/hpke accepts it.
+func TestHybridKEM_RejectsZeroMLKEMKey(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range hybridKEMTypes {
+		msg := mustExchangeMsg(t, newKeyExchange(t, kxt, false))
+		responder := newKeyExchange(t, kxt, true)
+		zeroed := bytes.Clone(msg)
+		clear(zeroed[:responder.(*HybridKEMKeyExchange).mlkemKeySize])
+		if _, err := responder.MakeKeys(zeroed, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrZeroKey) {
+			t.Fatalf("%s: MakeKeys with a zero ML-KEM key = %v, want ErrZeroKey", kxt, err)
+		}
+		mustMakeKeys(t, responder, msg)
+	}
+}
+
+// TestXWing_RejectsLowOrderX25519 checks that MLKEM768-X25519 rejects an
+// X25519 part that is a low-order point, in the initiator's public key and in
+// the reply, and stays unused, like X25519 itself.
+func TestXWing_RejectsLowOrderX25519(t *testing.T) {
+	t.Parallel()
+
+	initiator := newKeyExchange(t, KeyExchangeTypeMLKEM768X25519, false)
+	initiatorMsg := mustExchangeMsg(t, initiator)
+	reply := mustReply(t, KeyExchangeTypeMLKEM768X25519, initiatorMsg)
+
+	// The X25519 part is the last 32 bytes of both messages; 0 and 1 are
+	// low-order points.
+	responder := newKeyExchange(t, KeyExchangeTypeMLKEM768X25519, true)
+	for _, lowOrder := range []byte{0, 1} {
+		for name, kx := range map[string]KeyExchange{"responder": responder, "initiator": initiator} {
+			msg := bytes.Clone(initiatorMsg)
+			if kx == initiator {
+				msg = bytes.Clone(reply)
+			}
+			x25519Part := msg[len(msg)-32:]
+			clear(x25519Part)
+			x25519Part[0] = lowOrder
+			if _, err := kx.MakeKeys(msg, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrInvalidFormat) {
+				t.Fatalf("%s: MakeKeys with X25519 point %d = %v, want ErrInvalidFormat", name, lowOrder, err)
+			}
+		}
+	}
+	mustMakeKeys(t, responder, initiatorMsg)
+	mustMakeKeys(t, initiator, reply)
+}
+
+// TestHybridKEM_UndetectedChanges pins what a KEM key exchange cannot detect,
+// as its documentation states, so that authenticating the exchange is needed:
+// a changed or random reply gives the initiator a different key without an
+// error, and two MLKEM1024-P384 initiators get different keys without an
+// error. The P-384 part of a reply is checked, as is a wrong size.
+func TestHybridKEM_UndetectedChanges(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range hybridKEMTypes {
+		initiatorMsg := mustExchangeMsg(t, newKeyExchange(t, kxt, false))
+		responder := newKeyExchange(t, kxt, true)
+		want := mustDeriveKey(t, mustMakeKeys(t, responder, initiatorMsg))
+		reply := mustExchangeMsg(t, responder)
+
+		// A changed ML-KEM ciphertext, at the start of the reply.
+		changed := bytes.Clone(reply)
+		changed[0] ^= 1
+		initiator := newKeyExchange(t, kxt, false)
+		if key := mustDeriveKey(t, mustMakeKeys(t, initiator, changed)); bytes.Equal(key, want) {
+			t.Fatalf("%s: a changed reply gives the same key", kxt)
+		}
+	}
+
+	// X-Wing accepts any reply whose X25519 part is not a low-order point.
+	random := NewSecret(1120)
+	if _, err := newKeyExchange(t, KeyExchangeTypeMLKEM768X25519, false).MakeKeys(random, KeyMakerTypeHKDFSHA512); err != nil {
+		t.Fatalf("X-Wing: random reply: %v", err)
+	}
+
+	// MLKEM1024-P384 checks the P-384 point at the end of the reply.
+	initiator := newKeyExchange(t, KeyExchangeTypeMLKEM1024P384, false)
+	offCurve := mustReply(t, KeyExchangeTypeMLKEM1024P384, mustExchangeMsg(t, initiator))
+	offCurve[len(offCurve)-1] ^= 1
+	if _, err := initiator.MakeKeys(offCurve, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrInvalidFormat) {
+		t.Fatalf("MLKEM1024-P384: reply with an off-curve point = %v, want ErrInvalidFormat", err)
+	}
+
+	// Two initiators: X-Wing public keys and replies differ in size, while
+	// MLKEM1024-P384 ones do not, so both sides succeed with different keys.
+	for kxt, wantErr := range map[KeyExchangeType]bool{KeyExchangeTypeMLKEM768X25519: true, KeyExchangeTypeMLKEM1024P384: false} {
+		a, b := newKeyExchange(t, kxt, false), newKeyExchange(t, kxt, false)
+		msgA, msgB := mustExchangeMsg(t, a), mustExchangeMsg(t, b)
+		kmA, errA := a.MakeKeys(msgB, KeyMakerTypeHKDFSHA512)
+		kmB, errB := b.MakeKeys(msgA, KeyMakerTypeHKDFSHA512)
+		switch {
+		case wantErr && (!errors.Is(errA, ErrInvalidFormat) || !errors.Is(errB, ErrInvalidFormat)):
+			t.Fatalf("%s: two initiators = %v, %v; want ErrInvalidFormat", kxt, errA, errB)
+		case !wantErr && (errA != nil || errB != nil):
+			t.Fatalf("%s: two initiators = %v, %v; want no error", kxt, errA, errB)
+		case !wantErr && bytes.Equal(mustDeriveKey(t, kmA), mustDeriveKey(t, kmB)):
+			t.Fatalf("%s: two initiators derive the same key", kxt)
+		}
+	}
+}
+
+// TestHybridKEM_FailedKeyMakerLeavesUnused checks that a MakeKeys that fails
+// on the key maker type leaves the key exchange unused, in both roles.
+func TestHybridKEM_FailedKeyMakerLeavesUnused(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range hybridKEMTypes {
+		initiator := newKeyExchange(t, kxt, false)
+		initiatorMsg := mustExchangeMsg(t, initiator)
+		responder := newKeyExchange(t, kxt, true)
+		if _, err := responder.MakeKeys(initiatorMsg, KeyMakerType("invalid")); err == nil {
+			t.Fatalf("%s: responder MakeKeys with an invalid key maker type succeeded", kxt)
+		}
+		mustMakeKeys(t, responder, initiatorMsg)
+		reply := mustExchangeMsg(t, responder)
+
+		if _, err := initiator.MakeKeys(reply, KeyMakerType("invalid")); err == nil {
+			t.Fatalf("%s: initiator MakeKeys with an invalid key maker type succeeded", kxt)
+		}
+		mustMakeKeys(t, initiator, reply)
+	}
+}
+
+// TestHybridKEM_DropsKeys checks that an initiator drops its private key after
+// a successful MakeKeys, for forward secrecy, and still sends its public key,
+// and that Burn drops the private key and the exchange message in both roles,
+// before and after MakeKeys.
+func TestHybridKEM_DropsKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range hybridKEMTypes {
+		initiator := newKeyExchange(t, kxt, false)
+		msg := mustExchangeMsg(t, initiator)
+		responder := newKeyExchange(t, kxt, true)
+		mustMakeKeys(t, responder, msg)
+		mustMakeKeys(t, initiator, mustExchangeMsg(t, responder))
+		if initiator.(*HybridKEMKeyExchange).privKey != nil {
+			t.Errorf("%s: initiator kept its private key after MakeKeys", kxt)
+		}
+		if after := mustExchangeMsg(t, initiator); !bytes.Equal(after, msg) {
+			t.Errorf("%s: initiator's exchange message changed after MakeKeys", kxt)
+		}
+
+		for _, kx := range []KeyExchange{initiator, responder, newKeyExchange(t, kxt, false), newKeyExchange(t, kxt, true)} {
+			kx.Burn()
+			if hke := kx.(*HybridKEMKeyExchange); hke.privKey != nil || hke.msg != nil {
+				t.Errorf("%s: Burn kept the private key or the exchange message", kxt)
+			}
+		}
+	}
+}
+
+// TestHybridKEM_ZeroValue checks that a zero HybridKEMKeyExchange fails with
+// ErrBurned instead of panicking.
+func TestHybridKEM_ZeroValue(t *testing.T) {
+	t.Parallel()
+
+	var kx HybridKEMKeyExchange
+	if _, err := kx.ExchangeMsg(); !errors.Is(err, ErrBurned) {
+		t.Fatalf("ExchangeMsg = %v, want ErrBurned", err)
+	}
+	if _, err := kx.MakeKeys(make([]byte, 1120), KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrBurned) {
+		t.Fatalf("MakeKeys = %v, want ErrBurned", err)
+	}
+	kx.Burn()
 }

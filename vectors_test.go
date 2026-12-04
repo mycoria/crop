@@ -13,6 +13,8 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hpke"
+	"crypto/sha512"
 	"encoding/hex"
 	"reflect"
 	"testing"
@@ -539,3 +541,191 @@ func TestVectors_MsgAuthCodeFromHKDFSHA512KeyMaker(t *testing.T) {
 	}
 }
 
+// TestVectors_HybridKEMKeyExchange pins the exchange messages and the key
+// material of the hybrid KEM key exchanges: the public key of a fixed private
+// key, by its SHA-512 hash, and the 64-byte secret exported from HPKE with
+// HKDF-SHA512, export only, and crop's info string. crop's initiator with that
+// private key and crypto/hpke called with the literal parameters both get the
+// committed secret from a committed reply. crop's responder accepts the
+// committed public key, and crypto/hpke gets the responder's secret from its
+// reply. So a change in crop's parameters, in how crop reads a public key, or
+// in crypto/hpke's hybrid KEMs, which are still a draft, fails.
+func TestVectors_HybridKEMKeyExchange(t *testing.T) {
+	t.Parallel()
+
+	const info = "github.com/mycoria/crop 2026-12-04 hybrid KEM key exchange"
+	for _, v := range []struct {
+		kxt          KeyExchangeType
+		kem          hpke.KEM
+		ikm          string
+		pubKeySHA512 string
+		reply        string
+		secret       string
+	}{
+		{
+			kxt: KeyExchangeTypeMLKEM768X25519,
+			kem: hpke.MLKEM768X25519(),
+			ikm: "crop hybrid KEM vector: X-Wing  ",
+			pubKeySHA512: "f338bd51e5d3f34be82aa4e26b7a339ac72229a06041656434d690501213fdd2" +
+				"3f6d8481ad5a182838b0dd6c1340c2b7b7e332d0bcad699ae649cd62674382e4",
+			reply: "23df3b125e90b51279ba74b4f09d2af1fcfba3004da1a1ea7abff657e51cb15c" +
+				"4e74ae28a09bf3aa6b3aa8aae588db63dd10533ec8c3b6e6998fc1d0b54c34aa" +
+				"35df8ec5f1890e74aba485617d894d2e41c2863073847d8b5a370592aac13a68" +
+				"a50b15796e435ae573b3e340a1a5818df0478070fe37a7770812bbc2ba60c608" +
+				"47438fb718fb42582fd4cfb788130574ff3b5785a03138eb7e0df840b830f0a9" +
+				"4112ec1e72f84865620fe2e8876d514eaccd71849810181999368f4b528ae948" +
+				"1708baa660de2edd94c8421884e781ec0e0dd17810695d5163cf1481f85df1aa" +
+				"1c7e1662b984ae500e8641bdd971c357b873ec4671786f5393084ce9d78d050b" +
+				"9e9aa2e350b215319953a253be99403abb7d5f1a46699fefddf3a678115ad9b6" +
+				"dca53b0c57910a6fc756066cb18bd2537eb4ae632b0015705ed4f5232192333a" +
+				"5585e238856b491e975b78572e1092036268b6e4dac8432e9a7ecf81d2640532" +
+				"ba13db4b32472720b06a02546c20bedff3569e49dcaddad6954c515d6c8c7ff6" +
+				"ade8fd8997106731cc1b044719ba7d59446f93333972cfb0799eada074851638" +
+				"7cfda645ef582cc63e54af9a3e0c47a54acfee0db61612f9d8d9023e353737de" +
+				"33d5e3148c62054bfe6cbaefd62d52d4a5e63fb747349af8fa74549d48e0f645" +
+				"cd9827e68e2560f2c8db8d4171029962dfa5fa6b04ad8ed823ac10fc4d6ea0df" +
+				"34e502da31873e0ec7f6a95c87702699b73574d672ce80a60f6a78c6cd9e7b44" +
+				"1c1a0e5fcea1c1d8c1068bfc614e57e4271935d0868716b0fe0ffa623aef467c" +
+				"dc6fc7ddc544b5788109dd4ec6adf32892ac855e4ddcd3450e65917c39fda515" +
+				"1953f105f34a5b067dccdd128bd559af45814b01b79904d0d5ef2c39d91ea701" +
+				"d203c44de14abe66832f644a17c5f200ea3a049475912fef3714709b9868fc76" +
+				"88430a606d179512d1d575e6d6901b5398989100391aa4cd75b4628730d18ee0" +
+				"412264bc8950abd160c4608d5ba78dff866f35a5d1848a491e7af8c31329ca45" +
+				"85794631995c1dc2cd8fbd7706a36d81f83896444128c0ab193bd7c3cee4c736" +
+				"323e34676f35a290c7e0984d595e764af8957f0203d81bd4d203987e99ddc6fb" +
+				"8d798d389ed2413d042b4e093046f5085ae8f0b6873d56828f1c5da5bddd7a82" +
+				"707e79540515170ccdf93ee0f53dba0a5b27a7ec1a58e454f3e307338e4b8258" +
+				"b3193a068e20ed04c4b497f8209cd075163d1930dcaf073fafa0fc8d6cc23806" +
+				"f28d1a24d6a18168c62788723e59aea9bff2e195de03640d5aa42d79263ea0e9" +
+				"91b021b60506f84ddd5de77b40632453225bb82ee182b5e34bda1a292da6af0f" +
+				"88faf34caeffa68c1c051f5bfa46485b30eea53938f446b0ae1975cd2d31616b" +
+				"e0a42f9d48e6644ea6d7bf91d4effff7b72002ceb5b74101bf288164a2aff133" +
+				"1d28f7988ff53daac2c553a1e89593a3f1183e2781897f883a2e7b3830f47de4" +
+				"8a4aebc8e4267e20045d3ff5a5ce9fab0e0b28b9bfc204746e87c37f5db1f5d6" +
+				"243e9d84c687f482545dcbd77913454378c36f6de0da5a1b70805a1c19170c10",
+			secret: "385e7736b2341e8a128c7c336be5a3525f9b266f8bafd9122cb54a04db27b9da" +
+				"2101d255258577330c41c02874366824831c1ea9cbb6a64b0fe2ba37891f7905",
+		},
+		{
+			kxt: KeyExchangeTypeMLKEM1024P384,
+			kem: hpke.MLKEM1024P384(),
+			ikm: "crop hybrid KEM vector: P-384   ",
+			pubKeySHA512: "b4400f783f8ba8e0be1e68877499414de7715a4051fa39a61d214af5c7205448" +
+				"0353a8fef59dd5709e35063ed1725fa9402c11dda0684dd5e1c782befc149625",
+			reply: "afd24f08669b735d156eb3d1af57a7158ea56fa72f9d762ed75deae1226b78cf" +
+				"a94a0910fba077a057600e24ee8a310cbf117616a7dc3c5e4bdec2198dabfef9" +
+				"5803723ac6428d67fdf3a66c79e4f17fe5ac4321a6828ab07b8365415d707b3c" +
+				"a8952efbf6de42ddd5660289caa8296e891ad55711c2553b72e7598372c6cc05" +
+				"8aba65242e675c4a6c0c32295dbc3c996d769fff021a0cae54be686e5eaf7e77" +
+				"1596606a613d802d784f2204bc0f5af8bb92ddf3c0e22229ca347de9914b04cc" +
+				"4ee2d07bd6dfb550e3e8dd49743ec94f2fe65b97ba9fd337e53ce15db2a24b27" +
+				"101917345577bf626be208e530acb8a4545e76a64e605959c7ef346c13f19f3b" +
+				"22bca9e5375f269e99bfebe78dbc12af4e6a860be59b0b127e0d449000a319e6" +
+				"78b667491ba402cf55e1f103f380852fbc0697d99f1bafaba35a8aca7afac9ae" +
+				"3e9a2ecfd3473561697d15bd4e6225a3384f18b9289b63f7f6def794dd070a45" +
+				"0271f1b0b22f3e68024b81b8578905f129a5483c61c33e4622f741fa5ef70760" +
+				"b1250b17e83624cc29536465b28cd114ed31a5e86e78a5c64fbe324f9ca17c52" +
+				"c1b1c07a8749074d867fd97d9def7a4b233ba5cbd97ad10057f1748099827e1d" +
+				"8c6893f223ae6585f3b22c28c0baa25bfbb0d0e6831744b6266318f82d4af19d" +
+				"b413c385a845eb6c745e3eb46c2632294ff059d144a8760a451219f7ac6ecbe5" +
+				"3cace900d76baeb7925ef0deb84c26051b2d0044f622f2f081da37277378e194" +
+				"9784e524d8bc38701f2be865ea1bf9f56553abfeb179f48dfeef485d9c5698eb" +
+				"e23e496f504b8162fc57c73884102c5a3ef6c783900479d1157be0928f419594" +
+				"935b124d0be340389f1e5f17fba9501f84567f6bbd85328cb2ba67fe8d4ca362" +
+				"87ad7d1b15f3cae5e2975002c151bf5dea139cb18171121aad0401d001f15e53" +
+				"545eb8aaaa4ac0cfd4c8dab12fb3bd7f31a88ccd6bc56a68a497d73ddcaf4bfd" +
+				"7f51139bc1f43c57d02dd3867abc84da1fcb66cdf6180ae95ec3c891b6a03fff" +
+				"61f864861c85c647fcd1f98586a132b5165a3671a819889fcbfe0932ff161f34" +
+				"b243bd32efa508cf9e7edea74cadf220f3e9f73252a98adc6a982a40a61aa490" +
+				"93481e8f623322928ef5cba0eb0dfa0693565424504fd35d8110e0641f6d3d3b" +
+				"841b0e2bab82210ac607d433efbc639bc00e8f16f8b2f8020577e32a849c80dd" +
+				"11162217bf4aa236e0c6a0a9cc2b7f7f6c732ec9e4df4198563807e548ba6d9f" +
+				"ab198ef55e8e5b087d090c281cfacff63d4d1c0cbcdc884817b92f43e91e3818" +
+				"f19c5cac2dbdf78a0124ecfe9b8d4175196bb72707d375bb40c59f956ce96ca2" +
+				"ff3daddce1ae7d619789ba1ff474bc8fb1a2492446b91da1a33e7e186998826a" +
+				"1cbcc3b09cbaad8bda146b87f486758574816ddd9e10d60e4b9ae7f576713d5a" +
+				"5e16548d28a27e993a3f7ca8d730e31d8b470901aeacbf764d52e341e2acf32c" +
+				"668c141495809b240451ee9f891f3332bee136fd689ce3d85ffc59716c72abf9" +
+				"0c400b088d934d0afa2c02e52260d1260bd03ad881af811166be0f6a7eb76eef" +
+				"ca4ae6bdb685c52d4db83b16f792998c00b48d95eddff72ef0d9d213c6bdb7d2" +
+				"b96ab3574391e1327e8e52849279a7a71cad8609af545a89266b52f66b36acfc" +
+				"3e6a7816689b05fc8592e924eb2d00aae29017f5edbf4b2870dd2164faf6ff05" +
+				"d1f24d335e1a63710008029d9c66ab1ae3fd88a6c43c7573bbbd51aa9407958a" +
+				"46261a359f304ebdc3f0c2b7d9fc62bd23d0db74476ffd8f6963b617241eea3d" +
+				"9ccdf8261ffe57133a4ef89c74ec8c9662d0afbe78afca65bb5b44cafe147e4a" +
+				"4d773261be1c9d3353608c4ad77fb0baa8043b648a08b6b47f7dfd95daae95ab" +
+				"32d35703a01813b682704425787f8633eac7f8576fe2c003d18549b0dda78fb4" +
+				"4985ed30897d9d8ea14279fd06546755c5687abd6e9280819188305188d96cb9" +
+				"bd60769cc1d5dd2f42aa235edae951274e737f41402a74effda88100e765cbb8" +
+				"e73b01b64299a82fbb3d02523ec74dd18eea35c5354fd30d9aa55993963c581a" +
+				"109dcce89dec617115dc5f1fed7625125d54ebc8dd81152abc51eeb4682a5c26" +
+				"dcb9f4593dbcec33414790f9ca8a10a23f4a261825bf90082dd1997fcf6d364f" +
+				"fa5afcb2fb1d5cdc6b325809f9ff592b6e2653bc0b4c64bb05708629dc17d238" +
+				"048251ddaa85f784bf7d0c41125d4ed93b81b7d4c7d94fe81980fc2f4c5b4740" +
+				"6cc98f05e7aea303f91bd7dc0062a27dfea91d28b08c5cf3c21d29983715537c" +
+				"efb46ce29b36b077ab566d66e1ea3a87485c3316c600ade2ea52e10c09ea260e" +
+				"27",
+			secret: "5e500a3586a23f85e4470d210691a2d1ddde3c0b197c8ba8197d0776bfd69ee2" +
+				"aed13d06f1999260fc3c4f455e204c4e45d14e6aa4946268af597cabad782640",
+		},
+	} {
+		privKey, err := v.kem.DeriveKeyPair([]byte(v.ikm))
+		if err != nil {
+			t.Fatalf("%s: DeriveKeyPair: %v", v.kxt, err)
+		}
+		pubKey := privKey.PublicKey().Bytes()
+		if digest := sha512.Sum512(pubKey); !bytes.Equal(digest[:], mustHex(t, v.pubKeySHA512)) {
+			t.Fatalf("%s: public key vector mismatch\n got: %x\nwant: %s", v.kxt, digest, v.pubKeySHA512)
+		}
+
+		// crypto/hpke with the literal parameters.
+		recipient, err := hpke.NewRecipient(mustHex(t, v.reply), privKey, hpke.HKDFSHA512(), hpke.ExportOnly(), []byte(info))
+		if err != nil {
+			t.Fatalf("%s: NewRecipient: %v", v.kxt, err)
+		}
+		secret, err := recipient.Export("", 64)
+		if err != nil {
+			t.Fatalf("%s: Export: %v", v.kxt, err)
+		}
+		if !bytes.Equal(secret, mustHex(t, v.secret)) {
+			t.Fatalf("%s: crypto/hpke vector mismatch\n got: %x\nwant: %s", v.kxt, secret, v.secret)
+		}
+
+		// crop, as the initiator with the same private key.
+		initiator := newHybridKEMKeyExchange(v.kxt)
+		initiator.privKey = privKey
+		km, err := initiator.MakeKeys(mustHex(t, v.reply), KeyMakerTypeHKDFSHA512)
+		if err != nil {
+			t.Fatalf("%s: MakeKeys: %v", v.kxt, err)
+		}
+		if material := km.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, mustHex(t, v.secret)) {
+			t.Fatalf("%s: crop vector mismatch\n got: %x\nwant: %s", v.kxt, material, v.secret)
+		}
+
+		// crop, as the responder to the committed public key; crypto/hpke
+		// with the literal parameters decapsulates its reply.
+		responder, err := NewKeyExchangeResponder(v.kxt)
+		if err != nil {
+			t.Fatalf("%s: NewKeyExchangeResponder: %v", v.kxt, err)
+		}
+		responderKeys, err := responder.MakeKeys(pubKey, KeyMakerTypeHKDFSHA512)
+		if err != nil {
+			t.Fatalf("%s: responder's MakeKeys: %v", v.kxt, err)
+		}
+		recipient, err = hpke.NewRecipient(mustExchangeMsg(t, responder), privKey, hpke.HKDFSHA512(), hpke.ExportOnly(), []byte(info))
+		if err != nil {
+			t.Fatalf("%s: NewRecipient for the responder's reply: %v", v.kxt, err)
+		}
+		secret, err = recipient.Export("", 64)
+		if err != nil {
+			t.Fatalf("%s: Export for the responder's reply: %v", v.kxt, err)
+		}
+		if material := responderKeys.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, secret) {
+			t.Fatalf("%s: crop's responder and crypto/hpke disagree\n crop: %x\n hpke: %x", v.kxt, material, secret)
+		}
+	}
+}
+
+// rfc10073Vectors holds the RFC 10073 test vectors: a message, a context, and
+// per composite type a key pair and the signatures of the message without and
+// with the context. encoding/json decodes the base64 fields.

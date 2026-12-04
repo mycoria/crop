@@ -18,17 +18,18 @@ import (
 func Example() {
 	suite := crop.Default
 
-	// Each peer starts a key exchange and sends its exchange message to the
-	// other. A real protocol must authenticate these messages: an
-	// unauthenticated key exchange is open to a man in the middle. With
-	// signatures, each peer signs both exchange messages, the identity of the
-	// other peer and a context unique to the protocol with its KeyPair (see
-	// the package documentation).
+	// Alice starts the key exchange as the initiator and sends Bob her
+	// exchange message; Bob, the responder, makes his keys from it and replies
+	// with his exchange message. This order works for every suite. A real
+	// protocol must authenticate these messages: an unauthenticated key
+	// exchange is open to a man in the middle. With signatures, each peer signs
+	// both exchange messages, the identity of the other peer and a context
+	// unique to the protocol with its KeyPair (see the package documentation).
 	alice, err := crop.NewKeyExchange(suite.KeyExchangeType())
 	if err != nil {
 		log.Fatal(err)
 	}
-	bob, err := crop.NewKeyExchange(suite.KeyExchangeType())
+	bob, err := crop.NewKeyExchangeResponder(suite.KeyExchangeType())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -36,22 +37,22 @@ func Example() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	bobMsg, err := bob.ExchangeMsg()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// Each peer turns the other's exchange message into the same key maker.
-	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer aliceKeys.Burn()
 	bobKeys, err := bob.MakeKeys(aliceMsg, suite.KeyMakerType())
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer bobKeys.Burn()
+	bobMsg, err := bob.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Alice turns Bob's reply into the same key maker.
+	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer aliceKeys.Burn()
 
 	// Each peer derives its MAC handler, passing its own name as the local
 	// party, so that the two directions use different keys.
