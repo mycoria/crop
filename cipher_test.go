@@ -366,7 +366,7 @@ func TestSessionCipher_Reflection(t *testing.T) {
 	}
 }
 
-// TestSessionCipher_Sizes checks the size bound of 65 520 bytes of plaintext
+// TestSessionCipher_Sizes checks the size bound of 262 128 bytes of plaintext
 // and additional data: Seal refuses more before it uses a sequence number,
 // with an error that does not match ErrNewKeyNeeded, as the session still
 // seals smaller messages, and Open rejects a longer message before any work.

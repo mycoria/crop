@@ -50,8 +50,9 @@ const (
 	// SessionCipher.
 	sessionPeriodContext = "github.com/mycoria/crop 2026-12-04 session cipher key period"
 	// sessionMaxMessageSize bounds the plaintext and additional data of a
-	// session message to below 2¹⁶ bytes, which the key periods are sized for.
-	sessionMaxMessageSize = 1<<16 - 16
+	// session message to below 2¹⁸ bytes, which the key periods are sized for
+	// (see sessionPeriodBits).
+	sessionMaxMessageSize = 1<<18 - 16
 	// gcmADBufferSize is the size of the buffers of AES-256-GCM's additional
 	// data in a SessionCipher: the sequence number and 120 bytes, more than
 	// the headers of network protocols need.
@@ -168,7 +169,9 @@ func (ct CipherType) nonceInMessage() bool {
 //
 //   - AES-256-GCM: 2²⁰, as random nonces collide with a chance of about
 //     q²/2⁹⁷. Counter nonces never collide, but the receiver cannot tell them
-//     from random ones, and both ends must change keys at the same message;
+//     from random ones, and both ends must change keys at the same message.
+//     The blocks that a key seals add about σ²/2¹²⁹, at most 2⁻⁶¹ for 2²⁰
+//     messages of 2¹⁴ blocks; it would reach the margin at messages of 1 MiB;
 //   - ChaCha20-Poly1305 with counter nonces: 2²⁴, far below its limits; the
 //     key changes for forward secrecy.
 func (ct CipherType) sessionPeriodBits() uint {
@@ -222,7 +225,8 @@ type SessionCipher interface {
 	// additionalData, appends the sealed message to dst, and returns it with
 	// the message's full sequence number: the one that Open returns for it at
 	// the peer, so that a protocol can match acknowledgements to its messages.
-	// The plaintext and additional data together may be at most 65 520 bytes.
+	// The plaintext and additional data together may be at most 262 128
+	// bytes.
 	//
 	// To seal in place, put the plaintext SessionSeqSize bytes into a buffer
 	// with room for Overhead() more bytes, and pass the buffer's start as
