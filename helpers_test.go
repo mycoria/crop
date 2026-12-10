@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
+	"errors"
 	"maps"
 	"os"
 	"slices"
@@ -31,7 +32,7 @@ func TestMain(m *testing.M) {
 // everyAlgorithm returns every algorithm in the test lists.
 func everyAlgorithm() []Algorithm {
 	algorithms := make([]Algorithm, 0, len(allKeyExchangeTypes)+len(allKeyMakers)+
-		len(AllKeyPairTypes())+len(allChallengeTypes)+len(allAuthCodeTypes))
+		len(AllKeyPairTypes())+len(allChallengeTypes)+len(allAuthCodeTypes)+len(allCipherTypes))
 	for _, kxt := range allKeyExchangeTypes {
 		algorithms = append(algorithms, kxt)
 	}
@@ -46,6 +47,9 @@ func everyAlgorithm() []Algorithm {
 	}
 	for _, act := range allAuthCodeTypes {
 		algorithms = append(algorithms, act)
+	}
+	for _, ct := range allCipherTypes {
+		algorithms = append(algorithms, ct)
 	}
 	return algorithms
 }
@@ -66,6 +70,9 @@ var testSignKey, testVerifyKey = bytes.Repeat([]byte{0xA}, 32), bytes.Repeat([]b
 
 // allAuthCodeTypes lists every MAC type, for tests that cover them all.
 var allAuthCodeTypes = []MsgAuthCodeType{MsgAuthCodeTypeHMACBLAKE3, MsgAuthCodeTypeBLAKE3, MsgAuthCodeTypeHMACSHA512}
+
+// allCipherTypes lists every cipher type, for tests that cover them all.
+var allCipherTypes = []CipherType{CipherTypeAES256GCM, CipherTypeChaCha20Poly1305}
 
 // allKeyExchangeTypes lists every key exchange type, for tests that cover them all.
 var allKeyExchangeTypes = []KeyExchangeType{KeyExchangeTypeX25519, KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384}
@@ -257,6 +264,46 @@ func newMACPair(tb testing.TB, act MsgAuthCodeType, signerSeq, verifierSeq Seque
 	return signer, verifier
 }
 
+// newSessionPair returns two matching session ciphers of the type, as two
+// peers get them from their shared keys: a seals as party "a" and opens what
+// "b" sealed, b the other way round.
+func newSessionPair(tb testing.TB, ct CipherType, strict bool) (a, b SessionCipher) {
+	tb.Helper()
+
+	return newSessionPairFrom(tb, ct, strict, NewSecret(32))
+}
+
+// newSessionPairFrom is newSessionPair with keys derived from the given key
+// material, which it copies. Each end gets a key maker of its own, as the two
+// peers of a key exchange do. a seals AES-256-GCM with counter nonces and
+// opens with the nonce of the message, as outside Go's FIPS 140 mode, and b
+// seals and opens through Go's GCM with random nonces, as in it, both outside
+// that mode and under GODEBUG=fips140=on, so that the tests cover both kinds
+// of nonces, and each end opens the other's messages. FIPS 140-only mode
+// refuses counter nonces from crop, as it refuses algorithms that other tests
+// use: TestSessionCipher_FIPS140Interop covers that mode in child processes,
+// and checks which kind NewSessionCipher picks in each mode.
+func newSessionPairFrom(tb testing.TB, ct CipherType, strict bool, material []byte) (a, b SessionCipher) {
+	tb.Helper()
+
+	keyMaker := func() KeyMaker {
+		km, err := NewKeyMaker(KeyMakerTypeHKDFSHA512, slices.Clone(material))
+		if err != nil {
+			tb.Fatal(err)
+		}
+		return km
+	}
+	kmA, kmB := keyMaker(), keyMaker()
+	defer kmA.Burn()
+	defer kmB.Burn()
+	a, errA := ct.newSession(kmA, "test session", "a", "b", strict, true)
+	b, errB := ct.newSession(kmB, "test session", "b", "a", strict, false)
+	if err := errors.Join(errA, errB); err != nil {
+		tb.Fatal(err)
+	}
+	return a, b
+}
+
 // testKeyMaterial32 is key material that every key maker type accepts. Pass
 // each key maker a clone, as Burn clears it.
 var testKeyMaterial32 = []byte("thirty-two bytes of key material")
@@ -274,16 +321,20 @@ func newTestKeyMaker(tb testing.TB, kmt KeyMakerType) KeyMaker {
 }
 
 // partyFailingKeyMaker is a KeyMaker that fails with ErrBurned to derive the
-// key of failParty, and derives every other key with the embedded KeyMaker.
+// key of failParty, derives an all-zero key, which a cleared buffer holds, for
+// zeroParty, and derives every other key with the embedded KeyMaker.
 type partyFailingKeyMaker struct {
 	KeyMaker
 
-	failParty string
+	failParty, zeroParty string
 }
 
 func (km partyFailingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	if keyParty == km.failParty {
+	switch {
+	case km.failParty != "" && keyParty == km.failParty:
 		return nil, ErrBurned
+	case km.zeroParty != "" && keyParty == km.zeroParty:
+		return make([]byte, keyLength), nil
 	}
 	return km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
 }
@@ -293,4 +344,40 @@ func flipped(b []byte, i int) []byte {
 	b = slices.Clone(b)
 	b[i] ^= 1
 	return b
+}
+
+// newStorageCipher returns a storage cipher of the type, keyed from
+// testKeyMaterial32.
+func newStorageCipher(tb testing.TB, ct CipherType) StorageCipher {
+	tb.Helper()
+
+	km := newTestKeyMaker(tb, KeyMakerTypeHKDFSHA512)
+	defer km.Burn()
+	sc, err := NewStorageCipher(ct, km, "test storage")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return sc
+}
+
+// setNextSealSeq makes the next message that s seals have the sequence
+// number next, as if s had sealed the ones before it. It moves the counter
+// only: next must be in the key period that s seals in, or in the one after.
+func setNextSealSeq(tb testing.TB, s SessionCipher, next uint64) {
+	tb.Helper()
+
+	switch checker := s.(*sessionCipher).seqChecker.(type) {
+	case *LooseSequenceChecker:
+		checker.outSeq.Store(next - 1)
+	case *StrictSequenceChecker:
+		checker.outSeq.Store(next - 1)
+	default:
+		tb.Fatalf("unknown sequence checker %T", checker)
+	}
+}
+
+// sealedSeq returns the low 32 bits of the sequence number of a sealed session
+// message.
+func sealedSeq(sealed []byte) uint64 {
+	return uint64(binary.BigEndian.Uint32(sealed))
 }

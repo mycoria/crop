@@ -167,6 +167,8 @@ func TestTypeStrings(t *testing.T) {
 		{MsgAuthCodeTypeHMACBLAKE3.String(), "HMAC-BLAKE3"},
 		{MsgAuthCodeTypeBLAKE3.String(), "BLAKE3"},
 		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},
+		{CipherTypeAES256GCM.String(), "AES-256-GCM"},
+		{CipherTypeChaCha20Poly1305.String(), "ChaCha20-Poly1305"},
 
 		// Deprecated names.
 		{SHA2_224.String(), "SHA-224"},

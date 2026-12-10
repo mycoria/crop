@@ -68,9 +68,12 @@ func TestAllowList_Default(t *testing.T) {
 }
 
 // allowListEntryPoint is one way to obtain a usable object of an algorithm.
+// also lists the algorithms it needs besides alg, which the tests allow with
+// it: a session cipher needs its cipher type and its key maker's type.
 type allowListEntryPoint struct {
 	name string
 	alg  Algorithm
+	also []Algorithm
 	try  func() error
 }
 
@@ -81,8 +84,11 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 	t.Helper()
 
 	var entries []allowListEntryPoint
+	addWith := func(alg Algorithm, also []Algorithm, name string, try func() error) {
+		entries = append(entries, allowListEntryPoint{name: alg.algorithmFamily() + " " + alg.String() + ": " + name, alg: alg, also: also, try: try})
+	}
 	add := func(alg Algorithm, name string, try func() error) {
-		entries = append(entries, allowListEntryPoint{name: alg.algorithmFamily() + " " + alg.String() + ": " + name, alg: alg, try: try})
+		addWith(alg, nil, name, try)
 	}
 
 	for _, kxt := range allKeyExchangeTypes {
@@ -170,6 +176,33 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 			return ignoreValue(NewAuthCodeHandlerFromKeyMaker(act, keyMaker, "test", "a", "b", NewStrictSequenceChecker()))
 		})
 	}
+
+	// A session cipher checks its cipher type, and then its key maker's type,
+	// as it makes key makers of that type for its later key periods. Each try
+	// gets a new key maker, made without the allow list check, as a session's
+	// keys are single-use.
+	newSession := func(ct CipherType, kmt KeyMakerType, viaType bool) func() error {
+		return func() error {
+			km, err := newKeyMaker(kmt, NewSecret(32))
+			if err != nil {
+				return err
+			}
+			if viaType {
+				return ignoreValue(ct.NewSession(km, "test", "a", "b", false))
+			}
+			return ignoreValue(NewSessionCipher(ct, km, "test", "a", "b", false))
+		}
+	}
+	for _, ct := range allCipherTypes {
+		hkdf := []Algorithm{KeyMakerTypeHKDFSHA512}
+		addWith(ct, hkdf, "NewSessionCipher", newSession(ct, KeyMakerTypeHKDFSHA512, false))
+		addWith(ct, hkdf, "CipherType.NewSession", newSession(ct, KeyMakerTypeHKDFSHA512, true))
+		add(ct, "NewStorageCipher", func() error { return ignoreValue(NewStorageCipher(ct, keyMaker, "test")) })
+		add(ct, "CipherType.NewStorage", func() error { return ignoreValue(ct.NewStorage(keyMaker, "test")) })
+		for _, km := range allKeyMakers {
+			addWith(km.kmt, []Algorithm{ct}, "NewSessionCipher of "+string(ct), newSession(ct, km.kmt, false))
+		}
+	}
 	return entries
 }
 
@@ -186,11 +219,12 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 	restoreAllowList(t)
 	entries := allowListEntryPoints(t)
 
-	// Nothing allowed: every entry point fails, and names the algorithm.
-	if err := SetAllowedAlgorithms(); err != nil {
-		t.Fatal(err)
-	}
+	// Nothing allowed but what an entry point also needs: every entry point
+	// fails, and names the algorithm.
 	for _, entry := range entries {
+		if err := SetAllowedAlgorithms(entry.also...); err != nil {
+			t.Fatal(err)
+		}
 		err := entry.try()
 		switch {
 		case !errors.Is(err, ErrNotAllowed):
@@ -211,24 +245,26 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 		"LoadKeyPair":     ignoreValue(LoadKeyPair(&StoredKey{Type: "unknown", Key: NewSecret(32)})),
 		"ChallengeType":   ignoreValue(ChallengeType("unknown").New("test", "a", "b")),
 		"MsgAuthCodeType": ignoreValue(MsgAuthCodeType("unknown").New(testSignKey, testVerifyKey, NewStrictSequenceChecker())),
+		"CipherType":      ignoreValue(CipherType("unknown").NewSession(nil, "test", "a", "b", false)),
+		"storage":         ignoreValue(CipherType("unknown").NewStorage(nil, "test")),
 	} {
 		if err == nil || errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s with an unknown name: got %v, want its invalid type error", name, err)
 		}
 	}
 
-	// One algorithm allowed: its entry points work, all others fail. The two
-	// names of the BLAKE3 challenge are one algorithm, so allowing either
-	// allows both.
+	// One algorithm allowed, with what an entry point also needs: its entry
+	// points work, all others fail. The two names of the BLAKE3 challenge are
+	// one algorithm, so allowing either allows both.
 	blake3Challenge := []Algorithm{ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3}
 	sameAlgorithm := func(a, b Algorithm) bool {
 		return a == b || slices.Contains(blake3Challenge, a) && slices.Contains(blake3Challenge, b)
 	}
 	for _, alg := range everyAlgorithm() {
-		if err := SetAllowedAlgorithms(alg); err != nil {
-			t.Fatal(err)
-		}
 		for _, entry := range entries {
+			if err := SetAllowedAlgorithms(append([]Algorithm{alg}, entry.also...)...); err != nil {
+				t.Fatal(err)
+			}
 			err := entry.try()
 			switch {
 			case sameAlgorithm(entry.alg, alg) && err != nil:
@@ -278,6 +314,14 @@ func TestAllowList_BeforeOtherChecks(t *testing.T) { //nolint:paralleltest // Ch
 			t.Errorf("%s from a key maker with equal parties: got %v, want ErrNotAllowed", act, err)
 		}
 	}
+	for _, ct := range allCipherTypes {
+		if _, err := ct.NewSession(nil, "test", "a", "a", true); !errors.Is(err, ErrNotAllowed) {
+			t.Errorf("%s session without key maker, with equal parties: got %v, want ErrNotAllowed", ct, err)
+		}
+		if _, err := ct.NewStorage(nil, "test"); !errors.Is(err, ErrNotAllowed) {
+			t.Errorf("%s storage without key maker: got %v, want ErrNotAllowed", ct, err)
+		}
+	}
 	for _, km := range allKeyMakers {
 		if _, err := km.kmt.New(nil); !errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s without key material: got %v, want ErrNotAllowed", km.kmt, err)
@@ -292,6 +336,16 @@ func TestAllowList_BeforeOtherChecks(t *testing.T) { //nolint:paralleltest // Ch
 			if _, err := responder.MakeKeys(nil, km.kmt); !errors.Is(err, ErrNotAllowed) {
 				t.Errorf("%s from a %s MakeKeys without a message: got %v, want ErrNotAllowed", km.kmt, kxt, err)
 			}
+		}
+	}
+
+	// A session cipher refuses its key maker's type before the parties.
+	for _, ct := range allCipherTypes {
+		if err := SetAllowedAlgorithms(ct); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ct.NewSession(keyMaker, "test", "a", "a", true); !errors.Is(err, ErrNotAllowed) {
+			t.Errorf("%s session from a refused key maker type, with equal parties: got %v, want ErrNotAllowed", ct, err)
 		}
 	}
 }

@@ -2,7 +2,8 @@ package crop
 
 // Known-answer vectors pinning the wire formats of the value hasher, the key
 // derivation, the key material of the key exchange, the MAC and the keys
-// derived for it, the challenge response and the stored key encodings.
+// derived for it, the challenge response, the stored key encodings, and the
+// session and storage ciphers with their key schedules.
 // They double as cross-implementation vectors: other implementations must
 // produce exactly these bytes. A mismatch means the format changed: fix the
 // code, never the vector. Changing an existing vector, and retracting the
@@ -835,6 +836,168 @@ func TestVectors_CompositeSignatures(t *testing.T) {
 			if err := strict.Verify(vectors.M, tc.S); err == nil {
 				t.Fatalf("%s: high-s vector signature verifies with RequireLowS", kpt)
 			}
+		}
+	}
+}
+
+// sessionCipherVectors are the session cipher vectors: per key maker type and
+// cipher type, the first message that Alice seals with the parties "alice"
+// and "bob" under the key context "vector", and the first one of key period
+// 1, both of plaintext "crop session vector" with additional data "header".
+// AES-256-GCM has vectors of both its kinds of nonces: counter nonces, as
+// Alice seals outside Go's FIPS 140 mode, and random nonces, as she seals in
+// it, which are not deterministic and can only be opened.
+var sessionCipherVectors = []struct {
+	kmt              KeyMakerType
+	ct               CipherType
+	random           bool
+	first, nextFirst string
+}{
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeAES256GCM,
+		random:    true,
+		first:     "000000016507bc059bccde46edc6ba73e363240dbc9341b238897f9c54b946c8a3373b05f90533416df064e34d048d6174844b",
+		nextFirst: "001000010ae32612cc980e2f712f110dd3017d3d7f6d08fa117f5d1bc9f575c33ba41a008fc1996dbd595abb3ac856e4603bcc",
+	},
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeAES256GCM,
+		first:     "00000001d7ef808e168c511eed8cf5a3cfecfac39ecf3da161fd7b651d0e594566955d955a59e65961f3300000000000000001",
+		nextFirst: "00100001aebfdd7615336d2e351861d7876e0937728e7b373dd2a81ec427b37b85ccd3cd5d99aabc70fe6f0000000000100001",
+	},
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeChaCha20Poly1305,
+		first:     "00000001157840e3ed6d15788256a9f7ca965dd6902a9eea1206056ae45c535e6fa7f962997843",
+		nextFirst: "010000011511a3901c43bb9c7043b79795f230bcd7d7eb8ca2cb9081c9e80d486d3496c4d55cdb",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeAES256GCM,
+		random:    true,
+		first:     "00000001e819c0314fc4ab53a72e07094afb8b5ff17846383390ea95daff33578abccd8c344d520dd74fd5a9579a233fe841fb",
+		nextFirst: "00100001862bc24a9af8985692190027435b9fb295de5e4f2e646abe9be3f88413e0aced42c7105afe1c6a3b7001030ed2ba8d",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeAES256GCM,
+		first:     "000000018da5242a8bc2654660be86dd0cc8a80b1c767fe289f17486ca13d4a6c69bc4cdf3f4a44095a6cd0000000000000001",
+		nextFirst: "0010000118f2ec4dca06962a24efdada284f8403f3f58368a6740eadbddf8d49a8bb0d08f3d52bdb52aa220000000000100001",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeChaCha20Poly1305,
+		first:     "000000012f12d5213c91af436a9d9f4b106da205e4d1a657827a9626af74c42876c041ce57642f",
+		nextFirst: "0100000179111ad136efb79117ddabb566d3ffcb5b2907982113b87da33e8f63cdf225e1937558",
+	},
+}
+
+// newVectorKeyMaker returns the key maker of the type that the session and
+// storage cipher vectors derive their keys with.
+func newVectorKeyMaker(t *testing.T, kmt KeyMakerType) KeyMaker {
+	t.Helper()
+
+	km, err := NewKeyMaker(kmt, []byte("crop key maker vector material!!"))
+	if err != nil {
+		t.Fatalf("%s: NewKeyMaker: %v", kmt, err)
+	}
+	return km
+}
+
+// newVectorSessionCipher returns the session cipher of the vectors of the key
+// maker type and cipher type for one party. With gcmCounter, it seals
+// AES-256-GCM with counter nonces and opens with the nonce of the message, as
+// outside Go's FIPS 140 mode; else it seals and opens through Go's GCM with
+// random nonces, as in it. FIPS 140-only mode refuses gcmCounter.
+func newVectorSessionCipher(t *testing.T, kmt KeyMakerType, ct CipherType, local, remote string, gcmCounter bool) SessionCipher {
+	t.Helper()
+
+	c, err := ct.newSession(newVectorKeyMaker(t, kmt), "vector", local, remote, false, gcmCounter)
+	if err != nil {
+		t.Fatalf("%s %s: NewSessionCipher: %v", kmt, ct, err)
+	}
+	return c
+}
+
+// openSessionCipherVector checks that Bob opens a vector message as the
+// plaintext of the vectors, with the given sequence number.
+func openSessionCipherVector(t *testing.T, bob SessionCipher, vector string, wantSeq uint64) {
+	t.Helper()
+
+	opened, seq, err := bob.Open(nil, mustHex(t, vector), []byte("header"))
+	if err != nil || string(opened) != "crop session vector" {
+		t.Fatalf("%s: vector of message %d opened %q, %v", bob.Type(), wantSeq, opened, err)
+	}
+	if seq != wantSeq {
+		t.Fatalf("%s: vector has sequence number %d, want %d", bob.Type(), seq, wantSeq)
+	}
+}
+
+// TestVectors_SessionCipher pins the session cipher of every cipher type over
+// both key maker types: the chain keys derived for the parties, the key
+// schedule across a key period, the nonces and additional data, and the
+// message format seq ‖ ciphertext ‖ tag ‖ nonce. Alice's deterministic
+// messages must equal the vectors. Bob, the peer with the parties swapped,
+// opens every vector, AES-256-GCM's both with the nonce of the message and
+// through Go's GCM with random nonces, the first one at sequence number 1 and
+// the second one at the first sequence number of key period 1. A change in
+// any of these makes peers of different versions fail.
+func TestVectors_SessionCipher(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range sessionCipherVectors {
+		alice := newVectorSessionCipher(t, v.kmt, v.ct, "alice", "bob", !v.random)
+		bobs := []SessionCipher{
+			newVectorSessionCipher(t, v.kmt, v.ct, "bob", "alice", false),
+			newVectorSessionCipher(t, v.kmt, v.ct, "bob", "alice", true),
+		}
+		for _, step := range []struct {
+			seq  uint64
+			want string
+		}{
+			{1, v.first},
+			{alice.(*sessionCipher).periodStart(1), v.nextFirst},
+		} {
+			setNextSealSeq(t, alice, step.seq)
+			sealed, _, err := alice.Seal(nil, []byte("crop session vector"), []byte("header"))
+			if err != nil {
+				t.Fatalf("%s %s: Seal: %v", v.kmt, v.ct, err)
+			}
+			if !v.random && !bytes.Equal(sealed, mustHex(t, step.want)) {
+				t.Fatalf("%s %s: vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, step.want)
+			}
+			for _, bob := range bobs {
+				openSessionCipherVector(t, bob, step.want, step.seq)
+			}
+		}
+	}
+}
+
+// TestVectors_StorageCipher pins the storage cipher of every cipher type over
+// both key maker types: the key derived for the cipher type and the format
+// nonce ‖ ciphertext ‖ tag. The nonces are random, so the vectors are checked
+// by opening them. A change makes data stored by an earlier version unreadable.
+func TestVectors_StorageCipher(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range []struct {
+		kmt    KeyMakerType
+		ct     CipherType
+		sealed string
+	}{
+		{KeyMakerTypeBLAKE3, CipherTypeAES256GCM, "6d682a1c83f857472243c8085c648ca0a6976ff0ace38b7e611ded5288e71475d701ac62d6ab998cbca7bbfea86bef"},
+		{KeyMakerTypeBLAKE3, CipherTypeChaCha20Poly1305, "218acba2bd0e1be363c0426ded0bea84b74e82814a7b83ead2a2d09d4265c3be6227e6ebad39c3d5800112d165d828"},
+		{KeyMakerTypeHKDFSHA512, CipherTypeAES256GCM, "1075e0bd7d405d59ba31f895bf16e6d96d113e3824f8fd86db2613fa64e7ff46647e6b3af23976eb57faa8f8e44d5e"},
+		{KeyMakerTypeHKDFSHA512, CipherTypeChaCha20Poly1305, "523c34bdd4bebd58ab92b3e94e267a747ea4fca9c0c08e28383298236d23ccdcae58252a1fdaf2e322d1b7fc56d4c8"},
+	} {
+		sc, err := NewStorageCipher(v.ct, newVectorKeyMaker(t, v.kmt), "vector")
+		if err != nil {
+			t.Fatalf("%s %s: NewStorageCipher: %v", v.kmt, v.ct, err)
+		}
+		opened, err := sc.Open(mustHex(t, v.sealed), []byte("key-1"))
+		if err != nil || string(opened) != "crop storage vector" {
+			t.Fatalf("%s %s: vector opened %q, %v", v.kmt, v.ct, opened, err)
 		}
 	}
 }
