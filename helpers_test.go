@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -254,4 +255,42 @@ func newMACPair(tb testing.TB, act MsgAuthCodeType, signerSeq, verifierSeq Seque
 		tb.Fatalf("%s: create verifier: %v", act, err)
 	}
 	return signer, verifier
+}
+
+// testKeyMaterial32 is key material that every key maker type accepts. Pass
+// each key maker a clone, as Burn clears it.
+var testKeyMaterial32 = []byte("thirty-two bytes of key material")
+
+// newTestKeyMaker creates a key maker of the type from a clone of
+// testKeyMaterial32.
+func newTestKeyMaker(tb testing.TB, kmt KeyMakerType) KeyMaker {
+	tb.Helper()
+
+	km, err := NewKeyMaker(kmt, bytes.Clone(testKeyMaterial32))
+	if err != nil {
+		tb.Fatalf("NewKeyMaker(%s): %v", kmt, err)
+	}
+	return km
+}
+
+// partyFailingKeyMaker is a KeyMaker that fails with ErrBurned to derive the
+// key of failParty, and derives every other key with the embedded KeyMaker.
+type partyFailingKeyMaker struct {
+	KeyMaker
+
+	failParty string
+}
+
+func (km partyFailingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
+	if keyParty == km.failParty {
+		return nil, ErrBurned
+	}
+	return km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
+}
+
+// flipped returns a copy of b with the lowest bit of b[i] flipped.
+func flipped(b []byte, i int) []byte {
+	b = slices.Clone(b)
+	b[i] ^= 1
+	return b
 }

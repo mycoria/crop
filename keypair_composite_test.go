@@ -44,12 +44,6 @@ func TestCompositeKeyPair_RejectsTamperedSignatures(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			flip := func(sig []byte, i int) []byte {
-				sig = bytes.Clone(sig)
-				sig[i] ^= 0x01
-				return sig
-			}
-
 			if err := kp.Verify(signTestData, sig); err != nil {
 				t.Fatalf("valid signature: %v", err)
 			}
@@ -59,8 +53,8 @@ func TestCompositeKeyPair_RejectsTamperedSignatures(t *testing.T) {
 				sig  []byte
 			}{
 				{"wrong data", []byte("other data"), sig},
-				{"flipped bit in the ML-DSA half", signTestData, flip(sig, 100)},
-				{"flipped bit in the classical half", signTestData, flip(sig, len(sig)-1)},
+				{"flipped bit in the ML-DSA half", signTestData, flipped(sig, 100)},
+				{"flipped bit in the classical half", signTestData, flipped(sig, len(sig)-1)},
 				{"truncated", signTestData, sig[:len(sig)-1]},
 				{"extended", signTestData, append(bytes.Clone(sig), 0)},
 				{"ML-DSA half only", signTestData, mldsaSig},

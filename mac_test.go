@@ -593,21 +593,6 @@ func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 	}
 }
 
-// partyFailingKeyMaker is a KeyMaker that fails with ErrBurned to derive the
-// key of failParty, and derives every other key with the embedded KeyMaker.
-type partyFailingKeyMaker struct {
-	KeyMaker
-
-	failParty string
-}
-
-func (km partyFailingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	if keyParty == km.failParty {
-		return nil, ErrBurned
-	}
-	return km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
-}
-
 // TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors checks that a failed
 // derivation of either key fails creating the handler with the key maker's
 // error, so that no handler is built with a missing key.
