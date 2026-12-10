@@ -52,6 +52,7 @@ func TestAllowList_Default(t *testing.T) {
 		KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521,
 		ChallengeTypeContextHashSHA512,
 		MsgAuthCodeTypeHMACSHA512,
+		CipherTypeChaCha20Poly1305, CipherTypeAES256GCM,
 	)
 	if !maps.Equal(startAllowList, want) {
 		t.Fatalf("start allow list = %v, want %v", startAllowList, want)

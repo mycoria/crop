@@ -332,3 +332,119 @@ func ExampleLooseSequenceChecker() {
 	// 35 false
 	// 36 true
 }
+
+// Two peers that share keys from a key exchange encrypt the messages of a
+// session with the SolidV1 suite's cipher, in place, as a network protocol
+// does. Each message opens once, and only at the other peer.
+func ExampleNewSessionCipher() {
+	suite := crop.SolidV1
+
+	// The key exchange, as in the package example. A real protocol must
+	// authenticate its messages.
+	alice, err := crop.NewKeyExchange(suite.KeyExchangeType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	bob, err := crop.NewKeyExchangeResponder(suite.KeyExchangeType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	aliceMsg, err := alice.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+	bobKeys, err := bob.MakeKeys(aliceMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	bobMsg, err := bob.ExchangeMsg()
+	if err != nil {
+		log.Fatal(err)
+	}
+	aliceKeys, err := alice.MakeKeys(bobMsg, suite.KeyMakerType())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Each peer makes its cipher, passing its role in the key exchange as
+	// the local party, and then burns its key maker, which until then can
+	// derive every key of the session.
+	aliceCipher, err := crop.NewSessionCipher(suite.CipherType(), aliceKeys, "example session", "initiator", "responder", false)
+	if err != nil {
+		log.Fatal(err)
+	}
+	aliceKeys.Burn()
+	bobCipher, err := crop.NewSessionCipher(suite.CipherType(), bobKeys, "example session", "responder", "initiator", false)
+	if err != nil {
+		log.Fatal(err)
+	}
+	bobKeys.Burn()
+
+	// Alice seals a message in place: the plaintext sits SessionSeqSize
+	// bytes into a buffer with room for the overhead. The header is sent in
+	// the clear, and authenticated. Seal returns the message's sequence
+	// number, which Open returns at the other peer, so that a protocol can
+	// match acknowledgements to its messages.
+	msg, header := []byte("hello bob"), []byte("frame header")
+	buf := make([]byte, len(msg)+aliceCipher.Overhead())
+	copy(buf[crop.SessionSeqSize:], msg)
+	sealed, sent, err := aliceCipher.Seal(buf[:0], buf[crop.SessionSeqSize:crop.SessionSeqSize+len(msg)], header)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("alice sends message", sent)
+	replay := bytes.Clone(sealed)
+
+	// Bob opens it in place: the plaintext then starts SessionSeqSize bytes
+	// into the message.
+	plaintext, seq, err := bobCipher.Open(sealed[crop.SessionSeqSize:crop.SessionSeqSize], sealed, header)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("bob reads %q, message %d\n", plaintext, seq)
+	_, _, err = bobCipher.Open(nil, replay, header)
+	fmt.Println("bob accepts a replay:", err == nil)
+	_, _, err = aliceCipher.Open(nil, replay, header)
+	fmt.Println("alice accepts her own message:", err == nil)
+
+	// Output:
+	// alice sends message 1
+	// bob reads "hello bob", message 1
+	// bob accepts a replay: false
+	// alice accepts her own message: false
+}
+
+// A program encrypts a private key for storage. The additional data names the
+// key, so that stored keys cannot be swapped. The key maker's material is a
+// secret that the program keeps apart from the stored data, such as in the
+// operating system's keyring: whoever has it can decrypt.
+func ExampleNewStorageCipher() {
+	km, err := crop.NewKeyMaker(crop.SolidV1.KeyMakerType(), crop.NewSecret(32))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer km.Burn()
+	sc, err := crop.NewStorageCipher(crop.SolidV1.CipherType(), km, "example key storage")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	privateKey := crop.NewSecret(32)
+	sealed, err := sc.Seal(privateKey, []byte("identity key"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	opened, err := sc.Open(sealed, []byte("identity key"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("restored:", bytes.Equal(opened, privateKey))
+	_, err = sc.Open(sealed, []byte("signing key"))
+	fmt.Println("opens as another key:", err == nil)
+	fmt.Println("overhead:", len(sealed)-len(privateKey))
+
+	// Output:
+	// restored: true
+	// opens as another key: false
+	// overhead: 28
+}

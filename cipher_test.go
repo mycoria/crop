@@ -1264,7 +1264,7 @@ func TestCipher_PublishedVectors(t *testing.T) {
 
 // TestCipher_FIPS140OnlyMode checks Go's FIPS 140-only mode: making a cipher
 // of ChaCha20-Poly1305, which FIPS 140 does not approve, fails with an error,
-// and AES-256-GCM storage works; its sessions,
+// and AES-256-GCM storage works, so that SolidV1 runs there; its sessions,
 // TestSessionCipher_FIPS140Interop checks. GODEBUG=fips140=only takes effect
 // only at startup, so the test runs itself again in that mode.
 func TestCipher_FIPS140OnlyMode(t *testing.T) {
