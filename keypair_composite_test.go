@@ -775,44 +775,6 @@ func TestCompositeMessage_ContextLength(t *testing.T) {
 	}
 }
 
-// TestCompositeKeyPair_Context checks that a signature verifies only with the
-// context it was made with, the empty one included, also through ToPublic and
-// with the longest context, so that signatures of one use of a key cannot be
-// passed off as another's.
-func TestCompositeKeyPair_Context(t *testing.T) {
-	t.Parallel()
-
-	for _, kpt := range compositeKeyPairTypes {
-		kp := mustNewKeyPair(t, kpt)
-		contexts := map[string][]byte{
-			"none":    nil,
-			"A":       []byte("context A"),
-			"B":       []byte("context B"),
-			"longest": bytes.Repeat([]byte{0xC}, 255),
-		}
-		configured := map[string]KeyPair{}
-		for name, ctx := range contexts {
-			configured[name] = mustWithOptions(t, kp, SignatureOptions{Context: ctx})
-		}
-		configured["none"] = kp // The unconfigured key pair has the empty context.
-
-		for signName, signer := range configured {
-			sig := mustSignWith(t, signer, signTestData)
-			for verifyName, verifier := range configured {
-				for _, kp := range []KeyPair{verifier, verifier.ToPublic()} {
-					err := kp.Verify(signTestData, sig)
-					switch {
-					case signName == verifyName && err != nil:
-						t.Errorf("%s: signed with %s, does not verify: %v", kpt, signName, err)
-					case signName != verifyName && !errors.Is(err, ErrSignatureInvalid):
-						t.Errorf("%s: signed with %s, verified with %s: %v, want ErrSignatureInvalid", kpt, signName, verifyName, err)
-					}
-				}
-			}
-		}
-	}
-}
-
 // TestWithSignatureOptions_Composite checks that WithSignatureOptions copies
 // the context, rejects a context longer than 255 bytes and a key pair that
 // already has options, shares Burn with the original, and works on a zero

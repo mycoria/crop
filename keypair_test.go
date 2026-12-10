@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"errors"
 	"math/big"
+	"os"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -613,69 +617,83 @@ func TestEd25519_SmallOrderPublicKeysAreRejected(t *testing.T) {
 
 // TestEd25519KeyPair_BurnDuringUse checks that burning a key pair while it is
 // in use never yields a signature that does not verify, as a signature made
-// with a partly cleared private key leaks the private key. Run with -race.
+// with a partly cleared private key leaks the private key, also through a
+// configured key pair, which shares the keys that Burn clears. Run with -race.
 func TestEd25519KeyPair_BurnDuringUse(t *testing.T) {
 	t.Parallel()
 
-	for range 20 {
-		kp, err := NewKeyPair(KeyPairTypeEd25519)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pub := kp.ToPublic()
+	for _, configure := range []bool{false, true} {
+		for range 20 {
+			kp, err := NewKeyPair(KeyPairTypeEd25519)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer := kp
+			if configure {
+				signer = mustWithOptions(t, kp, SignatureOptions{Context: []byte("context")})
+			}
+			pub := signer.ToPublic()
 
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				for range 20 {
-					sig, err := kp.Sign(signTestData)
-					switch {
-					case errors.Is(err, ErrBurned):
-						return
-					case err != nil:
-						t.Errorf("Sign: %v", err)
-						return
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					for range 20 {
+						sig, err := signer.Sign(signTestData)
+						switch {
+						case errors.Is(err, ErrBurned):
+							return
+						case err != nil:
+							t.Errorf("configured: %t: Sign: %v", configure, err)
+							return
+						}
+						if err := pub.Verify(signTestData, sig); err != nil {
+							t.Errorf("configured: %t: signature made during Burn does not verify: %v", configure, err)
+							return
+						}
+						_ = signer.Verify(signTestData, sig)
+						_, _ = signer.Export()
 					}
-					if err := pub.Verify(signTestData, sig); err != nil {
-						t.Errorf("signature made during Burn does not verify: %v", err)
-						return
-					}
-					_ = kp.Verify(signTestData, sig)
-					_, _ = kp.Export()
-				}
-			})
+				})
+			}
+			wg.Go(kp.Burn)
+			wg.Wait()
 		}
-		wg.Go(kp.Burn)
-		wg.Wait()
 	}
 }
 
 // TestEd25519KeyPair_AccessorsDuringBurn checks with -race that every accessor
-// is safe to call while the key pair is burned. Each accessor runs in its own
-// goroutine, so that no other locked call hides a missing lock.
+// is safe to call while the key pair is burned, also on a configured key pair,
+// which shares the keys and the lock. Each accessor runs in its own goroutine,
+// so that no other locked call hides a missing lock.
 func TestEd25519KeyPair_AccessorsDuringBurn(t *testing.T) {
 	t.Parallel()
 
-	for range 10 {
-		kp, err := NewKeyPair(KeyPairTypeEd25519)
-		if err != nil {
-			t.Fatal(err)
-		}
-		edkp := kp.(*Ed25519KeyPair)
+	for _, configure := range []bool{false, true} {
+		for range 10 {
+			kp, err := NewKeyPair(KeyPairTypeEd25519)
+			if err != nil {
+				t.Fatal(err)
+			}
+			accessed := kp
+			if configure {
+				accessed = mustWithOptions(t, kp, SignatureOptions{Context: []byte("context")})
+			}
+			edkp := accessed.(*Ed25519KeyPair)
 
-		var wg sync.WaitGroup
-		for _, access := range []func(){
-			func() { _ = edkp.PublicKey() },
-			func() { _ = edkp.HasPrivate() },
-			func() { _ = edkp.ToPublic() },
-			func() { _ = edkp.PublicKeyData() },
-			func() { _ = edkp.PrivateKeyData() },
-			func() { _, _ = edkp.Export() },
-		} {
-			wg.Go(access)
+			var wg sync.WaitGroup
+			for _, access := range []func(){
+				func() { _ = edkp.PublicKey() },
+				func() { _ = edkp.HasPrivate() },
+				func() { _ = edkp.ToPublic() },
+				func() { _ = edkp.PublicKeyData() },
+				func() { _ = edkp.PrivateKeyData() },
+				func() { _, _ = edkp.Export() },
+			} {
+				wg.Go(access)
+			}
+			wg.Go(kp.Burn)
+			wg.Wait()
 		}
-		wg.Go(edkp.Burn)
-		wg.Wait()
 	}
 }
 
@@ -721,21 +739,60 @@ func TestEd25519KeyPair_CopiesPublicKeys(t *testing.T) {
 // otherKeyPair is a KeyPair implementation outside crop.
 type otherKeyPair struct{ KeyPair }
 
-// TestWithSignatureOptions_Ed25519AndOthers checks that an Ed25519 key pair,
-// which has no context, rejects a context and is returned unchanged
-// otherwise, and that nil and other KeyPair implementations are rejected
-// instead of silently ignoring the options.
+// TestWithSignatureOptions_Ed25519AndOthers checks that WithSignatureOptions
+// gives an Ed25519 key pair a context in a new key pair of the same type, which
+// copies the context and shares the keys (TestWithSignatureOptions_Ed25519Burn
+// checks Burn); that an empty context returns the key pair itself; that a
+// configured key pair exposes the keys it shares; that it and its ToPublic
+// reject new options, which would drop the context; that a zero
+// Ed25519KeyPair stays one without panicking; and that nil and other KeyPair
+// implementations are rejected instead of silently ignoring the options.
 func TestWithSignatureOptions_Ed25519AndOthers(t *testing.T) {
 	t.Parallel()
 
 	kp := mustNewKeyPair(t, KeyPairTypeEd25519)
-	if _, err := WithSignatureOptions(kp, SignatureOptions{Context: []byte("context")}); !errors.Is(err, ErrUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("Ed25519 with a context: %v, want ErrUnsupported", err)
-	}
 	for _, opts := range []SignatureOptions{{}, {RequireLowS: true}, {Context: []byte{}}} {
 		if got, err := WithSignatureOptions(kp, opts); err != nil || got != kp {
 			t.Fatalf("Ed25519 with %+v = %v, %v; want the key pair itself", opts, got, err)
 		}
+	}
+
+	ctx := []byte("context A")
+	configured := mustWithOptions(t, kp, SignatureOptions{Context: ctx})
+	if _, ok := configured.(*Ed25519KeyPair); !ok || configured == kp {
+		t.Fatalf("Ed25519 with a context = %T, want a new *Ed25519KeyPair", configured)
+	}
+	sig := mustSignWith(t, configured, signTestData)
+	clear(ctx)
+	if err := configured.Verify(signTestData, sig); err != nil {
+		t.Fatalf("context changed with the caller's slice: %v", err)
+	}
+	stored, err := kp.Export()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := configured.Export(); err != nil || !configured.HasPrivate() ||
+		!bytes.Equal(got.Key, stored.Key) ||
+		!bytes.Equal(configured.(*Ed25519KeyPair).PublicKeyData(), kp.(*Ed25519KeyPair).PublicKeyData()) ||
+		!bytes.Equal(configured.(*Ed25519KeyPair).PrivateKeyData(), kp.(*Ed25519KeyPair).PrivateKeyData()) {
+		t.Fatalf("configured key pair does not expose the keys it shares (Export: %v)", err)
+	}
+	for _, again := range []KeyPair{configured, configured.ToPublic()} {
+		for _, opts := range []SignatureOptions{{}, {Context: []byte("context B")}} {
+			_, err := WithSignatureOptions(again, opts)
+			if !errors.Is(err, ErrUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("configuring a configured key pair with %+v: %v, want ErrUnsupported", opts, err)
+			}
+		}
+	}
+
+	// A zero Ed25519KeyPair stays one, without panicking.
+	zero := mustWithOptions(t, &Ed25519KeyPair{}, SignatureOptions{Context: []byte("context")})
+	if _, err := zero.Sign(signTestData); !errors.Is(err, ErrNoPrivateKey) {
+		t.Fatalf("Sign on a configured zero key pair: %v, want ErrNoPrivateKey", err)
+	}
+	if err := zero.Verify(signTestData, sig); !errors.Is(err, ErrNoPublicKey) {
+		t.Fatalf("Verify on a configured zero key pair: %v, want ErrNoPublicKey", err)
 	}
 
 	for name, other := range map[string]KeyPair{
@@ -746,6 +803,131 @@ func TestWithSignatureOptions_Ed25519AndOthers(t *testing.T) {
 	} {
 		if got, err := WithSignatureOptions(other, SignatureOptions{}); !errors.Is(err, ErrUnsupported) || got != nil {
 			t.Errorf("%s: WithSignatureOptions = %v, %v; want nil, ErrUnsupported", name, got, err)
+		}
+	}
+}
+
+// TestWithSignatureOptions_Ed25519Burn checks that Burn on an Ed25519 key pair
+// or on one configured from it burns both, which share their keys: every call
+// that can fail fails with ErrBurned, also through ToPublic, and the shared
+// seed is cleared.
+func TestWithSignatureOptions_Ed25519Burn(t *testing.T) {
+	t.Parallel()
+
+	for _, burnConfigured := range []bool{false, true} {
+		kp := mustNewKeyPair(t, KeyPairTypeEd25519)
+		configured := mustWithOptions(t, kp, SignatureOptions{Context: []byte("context")})
+		seed := kp.(*Ed25519KeyPair).PrivateKeyData()[:ed25519.SeedSize]
+		sig := mustSignWith(t, configured, signTestData)
+		if burnConfigured {
+			configured.Burn()
+		} else {
+			kp.Burn()
+		}
+		for _, kp := range []KeyPair{kp, configured} {
+			if _, err := kp.Sign(signTestData); !errors.Is(err, ErrBurned) {
+				t.Fatalf("Sign on a key pair whose shared keys were burned: %v, want ErrBurned", err)
+			}
+			if err := kp.Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
+				t.Fatalf("Verify on a key pair whose shared keys were burned: %v, want ErrBurned", err)
+			}
+			if err := kp.ToPublic().Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
+				t.Fatalf("Verify on the public key of a key pair whose shared keys were burned: %v, want ErrBurned", err)
+			}
+			if _, err := kp.Export(); !errors.Is(err, ErrBurned) {
+				t.Fatalf("Export on a key pair whose shared keys were burned: %v, want ErrBurned", err)
+			}
+			if _, err := WithSignatureOptions(kp, SignatureOptions{Context: []byte("context B")}); !errors.Is(err, ErrBurned) {
+				t.Fatalf("WithSignatureOptions on a key pair whose shared keys were burned: %v, want ErrBurned", err)
+			}
+		}
+		if !allZero(seed) {
+			t.Fatal("Burn left the shared seed")
+		}
+	}
+}
+
+// TestEd25519KeyPair_FIPS140OnlyMode checks Go's FIPS 140-only mode, which
+// does not allow Ed25519ctx: a context for an Ed25519 key pair fails with its
+// own error, and so do Sign and Verify of a key pair configured outside the
+// mode's enforcement, rather than reporting the refusal as an invalid
+// signature; pure Ed25519 works. GODEBUG=fips140=only takes effect only at
+// startup, so the test runs itself again in that mode.
+func TestEd25519KeyPair_FIPS140OnlyMode(t *testing.T) {
+	t.Parallel()
+
+	const childEnv = "CROP_TEST_FIPS140_ONLY_CHILD"
+	if !fips140.Enforced() {
+		if os.Getenv(childEnv) != "" {
+			t.Fatal("the test process does not run in FIPS 140-only mode")
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v") //nolint:gosec // Runs this test binary again.
+		// The race detector would wait a second before the child exits.
+		cmd.Env = append(os.Environ(), "GODEBUG=fips140=only", childEnv+"=1", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+		out, err := cmd.CombinedOutput()
+		// Require the PASS line, so that a child that runs no test fails.
+		if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+			t.Fatalf("in FIPS 140-only mode: %v\n%s", err, out)
+		}
+		return
+	}
+
+	kp := mustNewKeyPair(t, KeyPairTypeEd25519)
+	if err := kp.Verify(signTestData, mustSignWith(t, kp, signTestData)); err != nil {
+		t.Fatalf("pure Ed25519: %v", err)
+	}
+	opts := SignatureOptions{Context: []byte("context")}
+	if _, err := WithSignatureOptions(kp, opts); !errors.Is(err, errEd25519ctxFIPS140Only) {
+		t.Errorf("Ed25519 with a context: got %v, want errEd25519ctxFIPS140Only", err)
+	}
+	var configured KeyPair
+	var sig []byte
+	fips140.WithoutEnforcement(func() {
+		configured = mustWithOptions(t, kp, opts)
+		sig = mustSignWith(t, configured, signTestData)
+	})
+	if _, err := configured.Sign(signTestData); !errors.Is(err, errEd25519ctxFIPS140Only) {
+		t.Errorf("Sign with a context: got %v, want errEd25519ctxFIPS140Only", err)
+	}
+	if err := configured.Verify(signTestData, sig); !errors.Is(err, errEd25519ctxFIPS140Only) {
+		t.Errorf("Verify with a context: got %v, want errEd25519ctxFIPS140Only", err)
+	}
+}
+
+// TestKeyPair_Context checks for every key pair type that a signature
+// verifies only with the context it was made with, the empty one included,
+// also through ToPublic and with the longest context, so that signatures of
+// one use of a key cannot be passed off as another's.
+func TestKeyPair_Context(t *testing.T) {
+	t.Parallel()
+
+	for _, kpt := range AllKeyPairTypes() {
+		kp := mustNewKeyPair(t, kpt)
+		contexts := map[string][]byte{
+			"none":    nil,
+			"A":       []byte("context A"),
+			"B":       []byte("context B"),
+			"longest": bytes.Repeat([]byte{0xC}, 255),
+		}
+		configured := map[string]KeyPair{}
+		for name, ctx := range contexts {
+			configured[name] = mustWithOptions(t, kp, SignatureOptions{Context: ctx})
+		}
+		configured["none"] = kp // The unconfigured key pair has the empty context.
+
+		for signName, signer := range configured {
+			sig := mustSignWith(t, signer, signTestData)
+			for verifyName, verifier := range configured {
+				for _, kp := range []KeyPair{verifier, verifier.ToPublic()} {
+					err := kp.Verify(signTestData, sig)
+					switch {
+					case signName == verifyName && err != nil:
+						t.Errorf("%s: signed with %s, does not verify: %v", kpt, signName, err)
+					case signName != verifyName && !errors.Is(err, ErrSignatureInvalid):
+						t.Errorf("%s: signed with %s, verified with %s: %v, want ErrSignatureInvalid", kpt, signName, verifyName, err)
+					}
+				}
+			}
 		}
 	}
 }

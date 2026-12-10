@@ -11,7 +11,8 @@ package crop
 // approval (AGENTS.md, Compatibility and wire formats).
 //
 // The composite signatures are pinned by RFC 10073's own vectors, which the
-// tests read from testdata.
+// tests read from testdata, and Ed25519 signatures with a context by RFC
+// 8032's.
 
 import (
 	"bytes"
@@ -21,6 +22,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
@@ -998,6 +1000,57 @@ func TestVectors_StorageCipher(t *testing.T) {
 		opened, err := sc.Open(mustHex(t, v.sealed), []byte("key-1"))
 		if err != nil || string(opened) != "crop storage vector" {
 			t.Fatalf("%s %s: vector opened %q, %v", v.kmt, v.ct, opened, err)
+		}
+	}
+}
+
+// TestVectors_Ed25519ctx checks Ed25519 key pairs with a context against the
+// Ed25519ctx test vectors of RFC 8032, section 7.2: the signatures, which are
+// deterministic, and that each verifies with its context and not as pure
+// Ed25519, so that a key pair with a context interoperates with other
+// Ed25519ctx implementations.
+func TestVectors_Ed25519ctx(t *testing.T) {
+	t.Parallel()
+
+	const (
+		seed1   = "0305334e381af78f141cb666f6199f57bc3495335a256a95bd2a55bf546663f6"
+		public1 = "dfc9425e4f968f7f0c29f0259cf5f9aed6851c2bb4ad8bfb860cfee0ab248292"
+		msg1    = "f726936d19c800494e3fdaff20b276a8"
+	)
+	for _, v := range []struct{ name, seed, public, msg, ctx, sig string }{
+		{"foo", seed1, public1, msg1, "666f6f",
+			"55a4cc2f70a54e04288c5f4cd1e45a7bb520b36292911876cada7323198dd87a" +
+				"8b36950b95130022907a7fb7c4e9b2d5f6cca685a587b4b21f4b888e4e7edb0d"},
+		{"bar", seed1, public1, msg1, "626172",
+			"fc60d5872fc46b3aa69f8b5b4351d5808f92bcc044606db097abab6dbcb1aee3" +
+				"216c48e8b3b66431b5b186d1d28f8ee15a5ca2df6668346291c2043d4eb3e90d"},
+		{"foo2", seed1, public1, "508e9e6882b979fea900f62adceaca35", "666f6f",
+			"8b70c1cc8310e1de20ac53ce28ae6e7207f33c3295e03bb5c0732a1d20dc6490" +
+				"8922a8b052cf99b7c4fe107a5abb5b2c4085ae75890d02df26269d8945f84b0b"},
+		{"foo3", "ab9c2853ce297ddab85c993b3ae14bcad39b2c682beabc27d6d4eb20711d6560",
+			"0f1d1274943b91415889152e893d80e93275a1fc0b65fd71b4b0dda10ad7d772", msg1, "666f6f",
+			"21655b5f1aa965996b3f97b3c849eafba922a0a62992f73b3d1b73106a84ad85" +
+				"e9b86a7b6005ea868337ff2d20a7f5fbd4cd10b0be49a68da2b2e0dc0ad8960f"},
+	} {
+		opts := SignatureOptions{Context: mustHex(t, v.ctx)}
+		kp, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), IsPrivate: true, Key: mustHex(t, v.seed+v.public)})
+		if err != nil {
+			t.Fatalf("%s: load private key: %v", v.name, err)
+		}
+		msg := mustHex(t, v.msg)
+		if sig := mustSignWith(t, mustWithOptions(t, kp, opts), msg); !bytes.Equal(sig, mustHex(t, v.sig)) {
+			t.Errorf("%s: signature %x, want %s", v.name, sig, v.sig)
+		}
+
+		pub, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), Key: mustHex(t, v.public)})
+		if err != nil {
+			t.Fatalf("%s: load public key: %v", v.name, err)
+		}
+		if err := mustWithOptions(t, pub, opts).Verify(msg, mustHex(t, v.sig)); err != nil {
+			t.Errorf("%s: vector does not verify: %v", v.name, err)
+		}
+		if err := pub.Verify(msg, mustHex(t, v.sig)); !errors.Is(err, ErrSignatureInvalid) {
+			t.Errorf("%s: verified as pure Ed25519: %v, want ErrSignatureInvalid", v.name, err)
 		}
 	}
 }
