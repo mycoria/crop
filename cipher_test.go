@@ -8,14 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 // cipherTestCase names a subtest of a cipher type, loose or strict.
@@ -695,7 +699,7 @@ func TestSessionCipher_Arguments(t *testing.T) {
 				t.Errorf("%s %s: got %v, want %v", ct, name, err, tc.want)
 			}
 		}
-		if _, err := NewStorageCipher(ct, nil, "ctx"); !errors.Is(err, errMissingKeyMaker) {
+		if _, err := NewStorageCipher(ct, nil, "ctx", 0); !errors.Is(err, errMissingKeyMaker) {
 			t.Errorf("%s storage without key maker: got %v, want errMissingKeyMaker", ct, err)
 		}
 	}
@@ -704,7 +708,7 @@ func TestSessionCipher_Arguments(t *testing.T) {
 // TestCipher_DerivationFailures checks that the ciphers fail closed when a key
 // cannot be derived. No session starts from a key maker that fails, or that
 // derives an all-zero chain key, which a cleared buffer holds; no storage
-// cipher from a burned key maker. A session whose next key period's key
+// cipher from a burned key maker, or one that derives an all-zero key. A session whose next key period's key
 // cannot be derived fails every later Seal with an error that matches
 // ErrNewKeyNeeded, and rejects the period's messages while it still opens the
 // current one's. The AEADs refuse a key of the wrong
@@ -729,8 +733,12 @@ func TestCipher_DerivationFailures(t *testing.T) {
 					t.Errorf("%s: got %v, want %v", name, err, tc.want)
 				}
 			}
+			zeroStorage := partyFailingKeyMaker{KeyMaker: km, zeroParty: ct.String() + " storage"}
+			if _, err := NewStorageCipher(ct, zeroStorage, "ctx", 0); !errors.Is(err, ErrZeroKey) {
+				t.Errorf("storage from an all-zero key: got %v, want ErrZeroKey", err)
+			}
 			km.Burn()
-			if _, err := NewStorageCipher(ct, km, "ctx"); !errors.Is(err, ErrBurned) {
+			if _, err := NewStorageCipher(ct, km, "ctx", 0); !errors.Is(err, ErrBurned) {
 				t.Errorf("storage from a burned key maker: got %v, want ErrBurned", err)
 			}
 
@@ -979,49 +987,486 @@ func TestRestoreSeq(t *testing.T) {
 	}
 }
 
-// TestStorageCipher_RoundTrip checks that sealed data opens with the same
-// additional data, also empty data, that Seal adds Overhead bytes, and that
-// sealing the same data twice gives different messages, as the nonces are
-// random.
+// storageInFirst is how many bytes of data the first chunk of a stream
+// without metadata holds: all but the metadata's length.
+const storageInFirst = storageChunkSize - storageInfoLengthSize
+
+// storageSizes are data sizes around the chunk boundaries of a stream without
+// metadata: empty, one byte, a full first chunk and a byte less or more, two
+// full chunks and a byte more, and three and a half chunks.
+var storageSizes = []int{0, 1, storageInFirst - 1, storageInFirst, storageInFirst + 1, storageInFirst + storageChunkSize, storageInFirst + storageChunkSize + 1, 3*storageChunkSize + storageChunkSize/2}
+
+// storageSealedSize returns the size of the stream that seals size bytes of
+// data with metadata of infoSize bytes encoded.
+func storageSealedSize(size, infoSize int) int {
+	plaintext := storageInfoLengthSize + infoSize + size
+	chunks := (plaintext + storageChunkSize - 1) / storageChunkSize
+	return storageHeaderSize + chunks*storageChunkOverhead + plaintext
+}
+
+// encodedStorageInfo returns the encoding of the metadata, sealed at
+// storageTestTime.
+func encodedStorageInfo(tb testing.TB, info *StorageInfo) []byte {
+	tb.Helper()
+
+	encoded, err := encodeStorageInfo(info, storageTestTime)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return encoded
+}
+
+// TestStorageCipher_RoundTrip checks, for data around the chunk boundaries,
+// that Open, the reader and the ReaderAt open what Seal sealed alike, also
+// read a byte at a time, and that the ReaderAt reads ranges across chunks and
+// at the end; that a stream without metadata has the format's size and opens
+// with no metadata; that the writer writes the same stream however the data
+// is written to it; and that sealing twice gives different streams, as the
+// salts are random.
 func TestStorageCipher_RoundTrip(t *testing.T) {
 	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		for _, size := range storageSizes {
+			t.Run(fmt.Sprintf("%s/%d", ct, size), func(t *testing.T) {
+				t.Parallel()
+
+				sc := newStorageCipher(t, ct)
+				if sc.Type() != ct {
+					t.Fatalf("Type() = %s", sc.Type())
+				}
+				data, ad := storagePlaintext(size), []byte("item-1")
+				sealed, err := sc.Seal(data, ad, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sealed) != storageSealedSize(size, 0) {
+					t.Fatalf("sealed %d bytes into %d", size, len(sealed))
+				}
+				again, err := sc.Seal(data, ad, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Equal(sealed[:storageHeaderSize], again[:storageHeaderSize]) {
+					t.Fatal("sealing twice gave the same header")
+				}
+
+				opened, info, err := openStorageEvery(t, sc, sealed, ad)
+				if err != nil || !bytes.Equal(opened, data) {
+					t.Fatalf("opened %d bytes, %v", len(opened), err)
+				}
+				if info != nil {
+					t.Fatalf("opened metadata %+v, want none", info)
+				}
+				r, err := sc.NewReader(iotest.OneByteReader(bytes.NewReader(sealed)), ad)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if read, err := io.ReadAll(iotest.OneByteReader(r)); err != nil || !bytes.Equal(read, data) {
+					t.Fatalf("read a byte at a time: %d bytes, %v", len(read), err)
+				}
+
+				checkStorageWriterPieces(t, ct, data, ad)
+
+				ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), ad)
+				if err != nil || ra.Size() != int64(size) {
+					t.Fatalf("NewReaderAt: %v", err)
+				}
+				checkStorageReadAt(t, ra, data)
+			})
+		}
+	}
+}
+
+// checkStorageWriterPieces checks that the writer seals the same stream,
+// whatever pieces the data is written to it in.
+func checkStorageWriterPieces(t *testing.T, ct CipherType, data, ad []byte) {
+	t.Helper()
+
+	want, err := fixStorageCipher(newStorageCipher(t, ct)).Seal(data, ad, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, piece := range []int{1, 1000, storageChunkSize + 7} {
+		var buf bytes.Buffer
+		w, err := fixStorageCipher(newStorageCipher(t, ct)).NewWriter(&buf, ad, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rest := data; len(rest) > 0; rest = rest[min(piece, len(rest)):] {
+			if n, err := w.Write(rest[:min(piece, len(rest))]); err != nil || n != min(piece, len(rest)) {
+				t.Fatalf("Write: %d, %v", n, err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("writer with pieces of %d bytes wrote another stream than Seal", piece)
+		}
+	}
+}
+
+// checkStorageReadAt checks that the ReaderAt of the data of a stream without
+// metadata reads ranges at its start, across the end of the first chunk, and
+// at and past its end, and refuses a negative offset.
+func checkStorageReadAt(t *testing.T, ra StorageReaderAt, data []byte) {
+	t.Helper()
+
+	n := int64(len(data))
+	for _, rng := range [][2]int64{{0, 0}, {0, 10}, {storageInFirst - 3, 7}, {n - 1, 1}, {n - 1, 2}, {n, 0}, {n, 1}, {n + 1, 1}, {math.MaxInt64, 1}} {
+		off, l := rng[0], rng[1]
+		if off < 0 {
+			continue
+		}
+		buf := make([]byte, l)
+		got, err := ra.ReadAt(buf, off)
+		want := max(0, min(l, n-off))
+		switch {
+		case int64(got) != want || !bytes.Equal(buf[:got], data[min(off, n):min(off, n)+want]):
+			t.Fatalf("ReadAt(%d bytes at %d) read %d bytes, want %d", l, off, got, want)
+		case want < l && !errors.Is(err, io.EOF), want == l && err != nil:
+			t.Fatalf("ReadAt(%d bytes at %d): %v", l, off, err)
+		}
+	}
+	if _, err := ra.ReadAt(make([]byte, 1), -1); err == nil {
+		t.Fatal("ReadAt at a negative offset succeeded")
+	}
+}
+
+// largestStorageInfo returns metadata whose encoding has the largest size, so
+// that it and its length fill the first chunk.
+func largestStorageInfo(tb testing.TB) *StorageInfo {
+	tb.Helper()
+
+	info := &StorageInfo{Created: storageTestTime, Custom: map[string]string{"k": strings.Repeat("v", 1000)}}
+	info.Custom["k"] = strings.Repeat("v", 1000+storageMaxInfoSize-len(encodedStorageInfo(tb, info)))
+	if len(encodedStorageInfo(tb, info)) != storageMaxInfoSize {
+		tb.Fatal("no metadata of the largest size")
+	}
+	return info
+}
+
+// TestStorageCipher_Info checks that every opener returns the metadata that
+// was sealed, with times in UTC, as copies that share no memory with the
+// reader; that a nil *StorageInfo seals no metadata and opens as nil; that a
+// zero creation time of metadata becomes the time of sealing, without
+// changing the caller's metadata, and that a zero modification time stays
+// zero; that sealing the metadata that a stream opened with seals it again,
+// none included; and that metadata of the largest size seals and opens, as
+// the first chunk holds it.
+func TestStorageCipher_Info(t *testing.T) {
+	t.Parallel()
+
+	full := &StorageInfo{
+		Created:  time.Date(2025, 3, 1, 10, 0, 0, 1, time.FixedZone("CET", 3600)),
+		Modified: time.Date(1960, 1, 2, 3, 4, 5, 6, time.UTC),
+		Name:     "Bericht für März.txt",
+		Path:     "/home/user/Dokumente/Bericht für März.txt",
+		Hash:     BLAKE3,
+		Digest:   BLAKE3.Digest([]byte("crop storage vector")),
+		Custom:   map[string]string{"owner": "alice", "": "empty key"},
+	}
+	wantFull := *full
+	wantFull.Created = full.Created.UTC()
+	modified := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	largest := largestStorageInfo(t)
 
 	for _, ct := range allCipherTypes {
 		t.Run(ct.String(), func(t *testing.T) {
 			t.Parallel()
 
-			sc := newStorageCipher(t, ct)
-			if sc.Overhead() != 28 || sc.Type() != ct {
-				t.Fatalf("Overhead() = %d, Type() = %s", sc.Overhead(), sc.Type())
-			}
-			for _, data := range [][]byte{[]byte("secret key"), {}} {
-				sealed, err := sc.Seal(data, []byte("key-1"))
+			sc := fixStorageCipher(newStorageCipher(t, ct))
+			data, ad := storagePlaintext(100), []byte("item-1")
+			for name, tc := range map[string]struct {
+				info, want *StorageInfo
+			}{
+				"none":          {nil, nil},
+				"zero":          {&StorageInfo{}, &StorageInfo{Created: storageTestTime}},
+				"modified only": {&StorageInfo{Modified: modified}, &StorageInfo{Created: storageTestTime, Modified: modified}},
+				"every field":   {full, &wantFull},
+				"largest":       {largest, largest},
+			} {
+				callers := tc.info.clone()
+				sealed, err := sc.Seal(data, ad, tc.info)
 				if err != nil {
-					t.Fatal(err)
+					t.Fatalf("%s: %v", name, err)
 				}
-				if len(sealed) != len(data)+sc.Overhead() {
-					t.Fatalf("sealed %d bytes into %d", len(data), len(sealed))
+				if !reflect.DeepEqual(tc.info, callers) {
+					t.Fatalf("%s: Seal changed the caller's metadata", name)
 				}
-				again, err := sc.Seal(data, []byte("key-1"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if bytes.Equal(sealed, again) {
-					t.Fatal("sealing twice gave the same message")
-				}
-				opened, err := sc.Open(sealed, []byte("key-1"))
+				opened, info, err := openStorageEvery(t, sc, sealed, ad)
 				if err != nil || !bytes.Equal(opened, data) {
-					t.Fatalf("opened %q, %v", opened, err)
+					t.Fatalf("%s: opened %d bytes, %v", name, len(opened), err)
+				}
+				if !reflect.DeepEqual(info, tc.want) {
+					t.Fatalf("%s: opened metadata\n%+v\nwant\n%+v", name, info, tc.want)
+				}
+				resealed, err := sc.Seal(data, ad, info)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, again, err := sc.Open(resealed, ad); err != nil || !reflect.DeepEqual(again, info) {
+					t.Fatalf("%s: sealed again, opened metadata %+v, %v", name, again, err)
+				}
+			}
+
+			clocked := newStorageCipher(t, ct)
+			before := time.Now()
+			sealed, err := clocked.Seal(data, ad, &StorageInfo{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := time.Now()
+			if _, info, err := clocked.Open(sealed, ad); err != nil || info == nil || info.Created.Before(before) || info.Created.After(after) {
+				t.Fatalf("metadata %+v, sealed between %s and %s: %v", info, before, after, err)
+			}
+
+			// The metadata that the readers return are copies.
+			sealed, err = sc.Seal(data, ad, full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := sc.NewReader(bytes.NewReader(sealed), ad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), ad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, infoOf := range []func() *StorageInfo{r.Info, ra.Info} {
+				info := infoOf()
+				info.Digest[0] ^= 1
+				info.Custom["owner"] = "mallory"
+				if !reflect.DeepEqual(infoOf(), &wantFull) {
+					t.Fatal("changing the returned metadata changed the reader's")
 				}
 			}
 		})
 	}
 }
 
-// TestStorageCipher_Tamper checks that Open rejects every changed message
-// with ErrDecryptionFailed: other additional data, so that sealed items
-// cannot be swapped, a changed nonce, ciphertext or tag, and a truncated
-// message.
+// TestStorageCipher_InvalidInfo checks that Seal and NewWriter refuse
+// metadata that StorageInfo does not allow, and write nothing: a name that is
+// not a file name, which a program that writes the data under its name would
+// write elsewhere with; text that is not UTF-8; a digest without its hash, of
+// an unknown hash or of another size; times that Unix nanoseconds do not
+// hold; and metadata that does not fit into the first chunk.
+func TestStorageCipher_InvalidInfo(t *testing.T) {
+	t.Parallel()
+
+	tooLarge := largestStorageInfo(t)
+	tooLarge.Custom["k"] += "v"
+	for name, info := range map[string]*StorageInfo{
+		"name with a slash":         {Name: "a/b"},
+		"name with a backslash":     {Name: `a\b`},
+		"name .":                    {Name: "."},
+		"name ..":                   {Name: ".."},
+		"name with a NUL byte":      {Name: "a\x00b"},
+		"name not UTF-8":            {Name: "\xff"},
+		"path not UTF-8":            {Path: "/home/\xff"},
+		"digest without hash":       {Digest: make([]byte, 32)},
+		"hash without digest":       {Hash: BLAKE3},
+		"unknown hash":              {Hash: "MD5", Digest: make([]byte, 16)},
+		"digest of another size":    {Hash: SHA256, Digest: make([]byte, 31)},
+		"custom key not UTF-8":      {Custom: map[string]string{"\xff": "v"}},
+		"custom value not UTF-8":    {Custom: map[string]string{"k": "\xff"}},
+		"created before 1678":       {Created: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)},
+		"modified after 2262":       {Modified: time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)},
+		"larger than a chunk holds": tooLarge,
+	} {
+		sc := newStorageCipher(t, CipherTypeAES256GCM)
+		if _, err := sc.Seal(nil, nil, info); !errors.Is(err, errInvalidStorageInfo) {
+			t.Errorf("%s: Seal: got %v, want errInvalidStorageInfo", name, err)
+		}
+		var buf bytes.Buffer
+		if _, err := sc.NewWriter(&buf, nil, info); !errors.Is(err, errInvalidStorageInfo) || buf.Len() > 0 {
+			t.Errorf("%s: NewWriter wrote %d bytes: got %v, want errInvalidStorageInfo", name, buf.Len(), err)
+		}
+	}
+}
+
+// TestStorageCipher_SealedInfo checks that every opener rejects a stream whose
+// metadata no writer seals, even when the stream's key sealed it: a length
+// past the chunk; an encoding that is not CBOR, has trailing bytes, is not
+// the deterministic one, has unknown or duplicate keys or tags; and metadata
+// without a creation time or that StorageInfo does not allow. It also opens
+// the hand-made encoding of a valid one, so that the rejections are not the
+// encodings' fault, and a stream without metadata.
+func TestStorageCipher_SealedInfo(t *testing.T) {
+	t.Parallel()
+
+	const (
+		created = "67" + "63726561746564" // "created"
+		name    = "64" + "6e616d65"       // "name"
+		path    = "64" + "70617468"       // "path"
+		digest  = "66" + "646967657374"   // "digest"
+	)
+	sc := newStorageCipher(t, CipherTypeChaCha20Poly1305)
+	ad := []byte("item-1")
+	open := func(chunk []byte) ([]byte, *StorageInfo, error) {
+		return openStorageEvery(t, sc, sealStorageChunks(t, sc, ad, chunk), ad)
+	}
+
+	for encoded, want := range map[string]*StorageInfo{
+		"a1" + created + "01": {Created: time.Unix(0, 1).UTC()},
+		"":                    nil,
+	} {
+		data, info, err := open(storageFirstChunk(mustHex(t, encoded), []byte("data")))
+		if err != nil || string(data) != "data" || !reflect.DeepEqual(info, want) {
+			t.Fatalf("metadata %q opened %q, %+v, %v", encoded, data, info, err)
+		}
+	}
+
+	for name, chunk := range map[string][]byte{
+		"one byte":              {0},
+		"length past the chunk": slices.Concat([]byte{0xff, 0xff}, mustHex(t, "a1"+created+"01")),
+		"not CBOR":              storageFirstChunk([]byte{0xff}, nil),
+		"trailing byte":         storageFirstChunk(mustHex(t, "a1"+created+"01"+"00"), nil),
+		"no creation time":      storageFirstChunk(mustHex(t, "a0"), nil),
+		"null creation time":    storageFirstChunk(mustHex(t, "a1"+created+"f6"), nil),
+		"unknown key":           storageFirstChunk(mustHex(t, "a2"+"6178"+"01"+created+"01"), nil),
+		"duplicate key":         storageFirstChunk(mustHex(t, "a2"+created+"01"+created+"02"), nil),
+		"overlong integer":      storageFirstChunk(mustHex(t, "a1"+created+"1801"), nil),
+		"indefinite map":        storageFirstChunk(mustHex(t, "bf"+created+"01"+"ff"), nil),
+		"tag":                   storageFirstChunk(mustHex(t, "a1"+created+"c101"), nil),
+		"keys out of order":     storageFirstChunk(mustHex(t, "a2"+created+"01"+name+"6161"), nil),
+		"empty path":            storageFirstChunk(mustHex(t, "a2"+path+"60"+created+"01"), nil),
+		"path as bytes":         storageFirstChunk(mustHex(t, "a2"+path+"4161"+created+"01"), nil),
+		"path not UTF-8":        storageFirstChunk(mustHex(t, "a2"+path+"61ff"+created+"01"), nil),
+		"name with a slash":     storageFirstChunk(mustHex(t, "a2"+name+"63612f62"+created+"01"), nil),
+		"name not UTF-8":        storageFirstChunk(mustHex(t, "a2"+name+"61ff"+created+"01"), nil),
+		"digest without hash":   storageFirstChunk(mustHex(t, "a2"+digest+"4100"+created+"01"), nil),
+	} {
+		if _, _, err := open(chunk); !errors.Is(err, errStorageInfo) {
+			t.Errorf("%s: got %v, want errStorageInfo", name, err)
+		}
+	}
+}
+
+// TestStorageCipher_KeyID checks that a stream carries the key ID of the
+// cipher that sealed it, which StorageVersion reads; that a cipher refuses a
+// stream with another key ID, even with the same key, so that a program that
+// picked the wrong key learns so; and that the key ID is authenticated: a
+// stream whose ID was changed to the opening cipher's does not open.
+func TestStorageCipher_KeyID(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			km := newTestKeyMaker(t, KeyMakerTypeHKDFSHA512)
+			ciphers := make(map[uint8]StorageCipher)
+			for _, id := range []uint8{1, 2, 255} {
+				sc, err := NewStorageCipher(ct, km, "test storage", id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ciphers[id] = sc
+			}
+			ad := []byte("item-1")
+			sealed, err := ciphers[2].Seal([]byte("data"), ad, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if version, id, err := StorageVersion(sealed); version != storageVersion || id != 2 || err != nil {
+				t.Fatalf("StorageVersion: %d, %d, %v", version, id, err)
+			}
+			if data, _, err := openStorageEvery(t, ciphers[2], sealed, ad); err != nil || string(data) != "data" {
+				t.Fatalf("opened %q, %v", data, err)
+			}
+			for _, id := range []uint8{1, 255} {
+				if _, _, err := openStorageEvery(t, ciphers[id], sealed, ad); !errors.Is(err, errStorageKeyID) || !errors.Is(err, ErrDecryptionFailed) {
+					t.Errorf("key ID %d: got %v, want errStorageKeyID", id, err)
+				}
+			}
+			relabeled := slices.Clone(sealed)
+			relabeled[1] = 1
+			if _, _, err := openStorageEvery(t, ciphers[1], relabeled, ad); !errors.Is(err, errStorageChunk) {
+				t.Errorf("stream relabeled to key ID 1: got %v, want errStorageChunk", err)
+			}
+		})
+	}
+}
+
+// TestStorageVersion checks that StorageVersion reads the version and key ID
+// of a stream from its first two bytes, also of a stream cut after them, and
+// fails for fewer bytes and for a version that crop does not read, whose
+// version it still returns.
+func TestStorageVersion(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		sealed      []byte
+		version, id uint8
+		ok          bool
+	}{
+		{nil, 0, 0, false},
+		{[]byte{storageVersion}, 0, 0, false},
+		{[]byte{storageVersion, 9}, storageVersion, 9, true},
+		{[]byte{2, 9, 0}, 2, 0, false},
+		{[]byte{0, 0}, 0, 0, false},
+	} {
+		version, id, err := StorageVersion(tc.sealed)
+		if version != tc.version || id != tc.id || (err == nil) != tc.ok || err != nil && !errors.Is(err, ErrDecryptionFailed) {
+			t.Errorf("StorageVersion(%x): %d, %d, %v", tc.sealed, version, id, err)
+		}
+	}
+}
+
+// TestStorageCipher_EmptyData checks that a stream of empty data, as of a
+// lock file, is the header and one chunk, which holds the metadata, whether
+// Seal seals it or a writer that is closed without writes; and that every
+// opener opens it as no data and its metadata, a ReaderAt of size 0.
+func TestStorageCipher_EmptyData(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			sc := fixStorageCipher(newStorageCipher(t, ct))
+			for _, info := range []*StorageInfo{nil, {Created: storageTestTime, Name: "index.lock"}} {
+				size := storageHeaderSize + storageChunkOverhead + storageInfoLengthSize + len(encodedStorageInfo(t, info))
+				sealed, err := sc.Seal(nil, []byte("lock"), info)
+				if err != nil || len(sealed) != size {
+					t.Fatalf("sealed empty data into %d bytes, want %d: %v", len(sealed), size, err)
+				}
+				var buf bytes.Buffer
+				w, err := sc.NewWriter(&buf, []byte("lock"), info)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil || buf.Len() != size {
+					t.Fatalf("writer wrote %d bytes, want %d: %v", buf.Len(), size, err)
+				}
+				for _, stream := range [][]byte{sealed, buf.Bytes()} {
+					data, opened, err := openStorageEvery(t, sc, stream, []byte("lock"))
+					if err != nil || len(data) != 0 || !reflect.DeepEqual(opened, info) {
+						t.Fatalf("opened %d bytes, %+v, %v", len(data), opened, err)
+					}
+				}
+				ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), []byte("lock"))
+				if err != nil || ra.Size() != 0 {
+					t.Fatalf("NewReaderAt: %v", err)
+				}
+				if n, err := ra.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, io.EOF) {
+					t.Fatalf("ReadAt: %d, %v", n, err)
+				}
+			}
+		})
+	}
+}
+
+// TestStorageCipher_Tamper checks that Open, the reader and the ReaderAt
+// reject every changed stream with ErrDecryptionFailed: other additional data,
+// so that sealed items cannot be swapped; a changed version, key ID, salt,
+// nonce, ciphertext or tag; chunks swapped, dropped or repeated; a stream cut
+// at a chunk boundary, inside a chunk or inside the header, or extended by a
+// byte or a chunk; and a stream that ends in an empty chunk after a full one,
+// which the writers never make, sealed with the stream's own key.
 func TestStorageCipher_Tamper(t *testing.T) {
 	t.Parallel()
 
@@ -1030,41 +1475,62 @@ func TestStorageCipher_Tamper(t *testing.T) {
 			t.Parallel()
 
 			sc := newStorageCipher(t, ct)
-			sealed, err := sc.Seal([]byte("secret key"), []byte("key-1"))
+			ad := []byte("item-1")
+			sealed, err := sc.Seal(storagePlaintext(2*storageChunkSize+100), ad, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
+			header := sealed[:storageHeaderSize]
+			chunk := func(i int) []byte {
+				start := storageHeaderSize + i*storageSealedChunkSize
+				return sealed[start:min(start+storageSealedChunkSize, len(sealed))]
+			}
+			encoded := encodedStorageInfo(t, nil)
+			full := storageFirstChunk(encoded, storagePlaintext(storageChunkSize-storageInfoLengthSize-len(encoded)))
+
 			for name, tc := range map[string]struct {
 				sealed, ad []byte
 			}{
-				"other additional data": {sealed, []byte("key-2")},
-				"nonce":                 {flipped(sealed, 0), []byte("key-1")},
-				"ciphertext":            {flipped(sealed, cipherNonceSize), []byte("key-1")},
-				"tag":                   {flipped(sealed, len(sealed)-1), []byte("key-1")},
-				"truncated":             {sealed[:len(sealed)-1], []byte("key-1")},
-				"shorter than overhead": {sealed[:sc.Overhead()-1], []byte("key-1")},
+				"other additional data":             {sealed, []byte("item-2")},
+				"version":                           {flipped(sealed, 0), ad},
+				"key ID":                            {flipped(sealed, 1), ad},
+				"salt":                              {flipped(sealed, 2), ad},
+				"nonce":                             {flipped(sealed, storageHeaderSize), ad},
+				"ciphertext":                        {flipped(sealed, storageHeaderSize+cipherNonceSize), ad},
+				"tag":                               {flipped(sealed, storageHeaderSize+storageSealedChunkSize-1), ad},
+				"tag of the last chunk":             {flipped(sealed, len(sealed)-1), ad},
+				"chunks swapped":                    {slices.Concat(header, chunk(1), chunk(0), chunk(2)), ad},
+				"chunk dropped":                     {slices.Concat(header, chunk(0), chunk(2)), ad},
+				"chunk repeated":                    {slices.Concat(header, chunk(0), chunk(0), chunk(1), chunk(2)), ad},
+				"cut at a chunk boundary":           {slices.Concat(header, chunk(0), chunk(1)), ad},
+				"cut inside a chunk":                {sealed[:len(sealed)-1], ad},
+				"cut inside the header":             {sealed[:storageHeaderSize-1], ad},
+				"header only":                       {header, ad},
+				"extended by a byte":                {slices.Concat(sealed, []byte{0}), ad},
+				"extended by a chunk":               {slices.Concat(sealed, chunk(0)), ad},
+				"empty last chunk after a full one": {sealStorageChunks(t, sc, ad, full, nil), ad},
+				"empty":                             {nil, ad},
 			} {
-				if _, err := sc.Open(tc.sealed, tc.ad); !errors.Is(err, ErrDecryptionFailed) {
+				if _, _, err := openStorageEvery(t, sc, tc.sealed, tc.ad); !errors.Is(err, ErrDecryptionFailed) {
 					t.Errorf("%s: got %v, want ErrDecryptionFailed", name, err)
 				}
+			}
+			if _, _, err := openStorageEvery(t, sc, sealStorageChunks(t, sc, ad, full), ad); err != nil {
+				t.Errorf("the full first chunk alone: %v", err)
 			}
 		})
 	}
 }
 
-// oversizedStorageMessage returns a buffer one byte longer than the longest
-// message a StorageCipher opens. It is made once and kept, so that it costs
-// address space only: Go zeroes a freed span before it reuses it, which would
-// touch the whole GiB.
-var oversizedStorageMessage = sync.OnceValue(func() []byte {
-	return make([]byte, cipherNonceSize+storageMaxMessageSize+cipherTagSize+1)
-})
-
-// TestStorageCipher_Limits checks the per-key limits: Seal fails with
-// ErrLimitReached after 2³² messages or 2⁵² bytes, as random nonces then
-// collide too likely, refuses a plaintext over 1 GiB, on which the AEADs would
-// panic, and Open rejects a message over that bound before any work.
-func TestStorageCipher_Limits(t *testing.T) {
+// TestStorageCipher_PartialReads checks that NewReader and NewReaderAt
+// authenticate the first chunk, which holds the metadata, before they return,
+// and NewReaderAt the last chunk too, which authenticates the size; that the
+// reader returns the data of the chunks before a changed one, which it
+// authenticated, and none of the changed chunk's, and that its error is final;
+// and that the ReaderAt reads the authentic chunks of a stream with a changed
+// one, and fails on the changed one, also when the source is shorter than the
+// size.
+func TestStorageCipher_PartialReads(t *testing.T) {
 	t.Parallel()
 
 	for _, ct := range allCipherTypes {
@@ -1072,39 +1538,140 @@ func TestStorageCipher_Limits(t *testing.T) {
 			t.Parallel()
 
 			sc := newStorageCipher(t, ct)
-			impl := sc.(*storageCipher)
-			impl.sealed = storageMaxSeals - 1
-			if _, err := sc.Seal([]byte("m"), nil); err != nil {
+			data, ad := storagePlaintext(2*storageChunkSize+100), []byte("item-1")
+			sealed, err := sc.Seal(data, ad, nil)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := sc.Seal([]byte("m"), nil); !errors.Is(err, ErrLimitReached) {
-				t.Fatalf("after 2³² messages: got %v, want ErrLimitReached", err)
+			first := flipped(sealed, storageHeaderSize+cipherNonceSize)
+			second := flipped(sealed, storageHeaderSize+storageSealedChunkSize+cipherNonceSize)
+
+			if _, err := sc.NewReader(bytes.NewReader(first), ad); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("NewReader with a changed first chunk: %v", err)
+			}
+			if _, err := sc.NewReaderAt(bytes.NewReader(first), int64(len(first)), ad); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("NewReaderAt with a changed first chunk: %v", err)
+			}
+			if _, err := sc.NewReaderAt(bytes.NewReader(flipped(sealed, len(sealed)-1)), int64(len(sealed)), ad); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("NewReaderAt with a changed last chunk: %v", err)
+			}
+			if _, err := sc.NewReaderAt(bytes.NewReader(sealed[:len(sealed)-10]), int64(len(sealed)), ad); !errors.Is(err, errStorageTruncated) {
+				t.Fatalf("NewReaderAt of a source shorter than the size: %v", err)
 			}
 
-			impl.sealed, impl.sealedBytes = 0, storageMaxBytes-5
-			if _, err := sc.Seal([]byte("12345"), nil); err != nil {
+			r, err := sc.NewReader(bytes.NewReader(second), ad)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := sc.Seal([]byte("6"), nil); !errors.Is(err, ErrLimitReached) {
-				t.Fatalf("after 2⁵² bytes: got %v, want ErrLimitReached", err)
+			read, err := io.ReadAll(r)
+			if !errors.Is(err, ErrDecryptionFailed) || !bytes.Equal(read, data[:storageInFirst]) {
+				t.Fatalf("read %d bytes before %v, want the first chunk's", len(read), err)
+			}
+			if n, err := r.Read(make([]byte, 1)); n != 0 || !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("read after the error: %d, %v", n, err)
 			}
 
-			impl.sealedBytes = 0
-			big := oversizedStorageMessage()
-			if _, err := sc.Seal(big[:storageMaxMessageSize+1], nil); !errors.Is(err, errMessageTooLarge) {
-				t.Fatalf("over 1 GiB: got %v, want errMessageTooLarge", err)
+			ra, err := sc.NewReaderAt(bytes.NewReader(second), int64(len(second)), ad)
+			if err != nil {
+				t.Fatal(err)
 			}
-			// The bound's own error, not the AEAD's, which would reject the
-			// message too.
-			if _, err := sc.Open(big, nil); !errors.Is(err, errOpenTooLong) {
-				t.Fatalf("open over 1 GiB: got %v, want errOpenTooLong", err)
+			buf := make([]byte, 10)
+			if n, err := ra.ReadAt(buf, 5); n != 10 || err != nil || !bytes.Equal(buf, data[5:15]) {
+				t.Fatalf("ReadAt in the first chunk: %d, %v", n, err)
+			}
+			if n, err := ra.ReadAt(buf, storageInFirst-5); n != 5 || !errors.Is(err, ErrDecryptionFailed) || !bytes.Equal(buf[:5], data[storageInFirst-5:storageInFirst]) {
+				t.Fatalf("ReadAt into the changed chunk: %d, %v", n, err)
 			}
 		})
 	}
 }
 
-// TestStorageCipher_Burn checks that after Burn, Seal and Open fail with
-// ErrBurned before any other check.
+// failingReaderAt is an io.ReaderAt that fails the test if it is read.
+type failingReaderAt struct{ t *testing.T }
+
+func (f failingReaderAt) ReadAt([]byte, int64) (int, error) {
+	f.t.Error("read a stream whose size no stream has")
+	return 0, io.EOF
+}
+
+// TestStorageCipher_Limits checks the bound of 2³² chunks, which keeps chunk
+// indexes from repeating: the writer refuses a chunk past the last index, but
+// seals the last index; the reader refuses a chunk past it; and NewReaderAt
+// refuses a size past it, as it refuses every size that no stream has, before
+// it reads anything.
+func TestStorageCipher_Limits(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		size int64
+		ok   bool
+	}{
+		{-1, false},
+		{0, false},
+		{storageHeaderSize + storageChunkOverhead, false},
+		{storageHeaderSize + storageChunkOverhead + 1, true},
+		{storageHeaderSize + storageSealedChunkSize, true},
+		{storageHeaderSize + storageSealedChunkSize + storageChunkOverhead, false},
+		{storageHeaderSize + storageSealedChunkSize + storageChunkOverhead + 1, true},
+		{storageHeaderSize + storageMaxChunks*storageSealedChunkSize, true},
+		{storageHeaderSize + storageMaxChunks*storageSealedChunkSize + storageChunkOverhead + 1, false},
+		{math.MaxInt64, false},
+	} {
+		if _, _, ok := storageLayout(tc.size); ok != tc.ok {
+			t.Errorf("storageLayout(%d): %t, want %t", tc.size, ok, tc.ok)
+		}
+	}
+
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			sc := newStorageCipher(t, ct)
+			for _, more := range []bool{false, true} {
+				w, err := sc.NewWriter(io.Discard, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sw := w.(*storageWriter)
+				sw.index = storageMaxChunks - 1
+				data := storagePlaintext(storageChunkSize - len(sw.chunk))
+				if more {
+					data = append(data, 0)
+				}
+				_, err = w.Write(data)
+				if err == nil {
+					err = w.Close()
+				}
+				if more != errors.Is(err, errMessageTooLarge) || !more && err != nil {
+					t.Fatalf("a chunk at the last index, more: %t: %v", more, err)
+				}
+			}
+
+			sealed, err := sc.Seal(storagePlaintext(storageChunkSize), nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := sc.NewReader(bytes.NewReader(sealed), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.(*storageReader).index = storageMaxChunks
+			if _, err := io.ReadAll(r); !errors.Is(err, errStorageFormat) {
+				t.Fatalf("a chunk past the last index: %v", err)
+			}
+
+			if _, err := sc.NewReaderAt(failingReaderAt{t}, storageHeaderSize+storageMaxChunks*storageSealedChunkSize+storageChunkOverhead+1, nil); !errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("NewReaderAt past the last index: %v", err)
+			}
+		})
+	}
+}
+
+// TestStorageCipher_Burn checks that after Burn every method fails with
+// ErrBurned before any other check, and so do the readers and ReaderAts made
+// before, at their next call, whatever they returned before: the reader that
+// holds the data of an open chunk, which it clears, and the one that reached
+// io.EOF; and that Burn clears the key material.
 func TestStorageCipher_Burn(t *testing.T) {
 	t.Parallel()
 
@@ -1113,20 +1680,390 @@ func TestStorageCipher_Burn(t *testing.T) {
 			t.Parallel()
 
 			sc := newStorageCipher(t, ct)
-			sc.Burn()
-			sc.Burn()
-			if _, err := sc.Seal([]byte("m"), nil); !errors.Is(err, ErrBurned) {
-				t.Fatalf("Seal: got %v, want ErrBurned", err)
+			data := storagePlaintext(storageChunkSize + 1)
+			sealed, err := sc.Seal(data, nil, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if _, err := sc.Open(nil, nil); !errors.Is(err, ErrBurned) {
-				t.Fatalf("Open: got %v, want ErrBurned", err)
+			r, err := sc.NewReader(bytes.NewReader(sealed), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Read(make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			ended, err := sc.NewReader(bytes.NewReader(sealed), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadAll(ended); err != nil {
+				t.Fatal(err)
+			}
+			ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys := sc.(*storageCipher).streamKeys
+
+			sc.Burn()
+			sc.Burn()
+			if _, err := keys.DeriveKey("ctx", "party", cipherKeySize); !errors.Is(err, ErrBurned) {
+				t.Fatalf("key material left after Burn: %v", err)
+			}
+			if _, err := sc.Seal(nil, nil, nil); !errors.Is(err, ErrBurned) {
+				t.Errorf("Seal: got %v, want ErrBurned", err)
+			}
+			if _, _, err := sc.Open(nil, nil); !errors.Is(err, ErrBurned) {
+				t.Errorf("Open: got %v, want ErrBurned", err)
+			}
+			if _, err := sc.NewWriter(nil, nil, nil); !errors.Is(err, ErrBurned) {
+				t.Errorf("NewWriter: got %v, want ErrBurned", err)
+			}
+			if _, err := sc.NewReader(nil, nil); !errors.Is(err, ErrBurned) {
+				t.Errorf("NewReader: got %v, want ErrBurned", err)
+			}
+			if _, err := sc.NewReaderAt(nil, 0, nil); !errors.Is(err, ErrBurned) {
+				t.Errorf("NewReaderAt: got %v, want ErrBurned", err)
+			}
+			if _, err := ended.Read(make([]byte, 1)); !errors.Is(err, ErrBurned) {
+				t.Errorf("reader at io.EOF: got %v, want ErrBurned", err)
+			}
+			if read, err := io.ReadAll(r); !errors.Is(err, ErrBurned) || len(read) > 0 {
+				t.Errorf("reader: read %d bytes, %v; want ErrBurned", len(read), err)
+			}
+			if !allZero(r.(*storageReader).plaintext[:storageChunkSize]) {
+				t.Error("the reader kept the open chunk's plaintext after Burn")
+			}
+			if _, err := ra.ReadAt(make([]byte, 1), 0); !errors.Is(err, ErrBurned) {
+				t.Errorf("ReaderAt: got %v, want ErrBurned", err)
 			}
 		})
 	}
 }
 
+// TestStorageCipher_BurnWriters checks that after Burn the writers made
+// before fail with ErrBurned at their next call, whatever they returned
+// before: the writer that holds data, which it clears, at Close as at Write;
+// the one that failed; and the closed one, but for Close, which cannot fail.
+func TestStorageCipher_BurnWriters(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			sc := newStorageCipher(t, ct)
+			w, err := sc.NewWriter(io.Discard, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte("secret")); err != nil {
+				t.Fatal(err)
+			}
+			closed, err := sc.NewWriter(io.Discard, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := closed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			failed, err := sc.NewWriter(&failingWriter{after: storageHeaderSize}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := failed.Write(storagePlaintext(storageChunkSize + 1)); !errors.Is(err, errFailingWriter) {
+				t.Fatal(err)
+			}
+
+			sc.Burn()
+			if err := w.Close(); !errors.Is(err, ErrBurned) {
+				t.Errorf("writer's Close: got %v, want ErrBurned", err)
+			}
+			if sw := w.(*storageWriter); !allZero(sw.chunk[:cap(sw.chunk)]) {
+				t.Error("the writer kept the data written to it after Burn")
+			}
+			if n, err := w.Write([]byte("m")); n != 0 || !errors.Is(err, ErrBurned) {
+				t.Errorf("writer: wrote %d bytes, got %v, want ErrBurned", n, err)
+			}
+			if err := failed.Close(); !errors.Is(err, ErrBurned) {
+				t.Errorf("failed writer's Close: got %v, want ErrBurned", err)
+			}
+			if err := closed.Close(); err != nil {
+				t.Errorf("closed writer's Close: got %v, want nil", err)
+			}
+			if _, err := closed.Write([]byte("m")); !errors.Is(err, ErrBurned) {
+				t.Errorf("closed writer: got %v, want ErrBurned", err)
+			}
+			if err := closed.Close(); err != nil {
+				t.Errorf("closed writer's Close after Write: got %v, want nil", err)
+			}
+		})
+	}
+}
+
+// burningWriter burns the storage cipher when a chunk is written to it.
+type burningWriter struct {
+	sc     StorageCipher
+	header bool
+}
+
+func (b *burningWriter) Write(p []byte) (int, error) {
+	if b.header {
+		b.sc.Burn()
+	}
+	b.header = true
+	return len(p), nil
+}
+
+// TestStorageCipher_BurnDuringWrite checks that a Write of several chunks,
+// during which the cipher is burned, fails with ErrBurned at the next chunk,
+// and clears the plaintext that the writer holds.
+func TestStorageCipher_BurnDuringWrite(t *testing.T) {
+	t.Parallel()
+
+	sc := newStorageCipher(t, CipherTypeAES256GCM)
+	w, err := sc.NewWriter(&burningWriter{sc: sc}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(storagePlaintext(3 * storageChunkSize)); !errors.Is(err, ErrBurned) {
+		t.Fatalf("Write: got %v, want ErrBurned", err)
+	}
+	if sw := w.(*storageWriter); !allZero(sw.chunk[:cap(sw.chunk)]) {
+		t.Error("the writer kept plaintext after Burn")
+	}
+}
+
+// TestStorageCipher_ReaderClears checks that the reader clears the plaintext
+// it holds once Read returned an error, io.EOF too, so that Open, which reads
+// through it, leaves no copy of the data in it.
+func TestStorageCipher_ReaderClears(t *testing.T) {
+	t.Parallel()
+
+	sc := newStorageCipher(t, CipherTypeChaCha20Poly1305)
+	data := storagePlaintext(storageChunkSize + 1)
+	sealed, err := sc.Seal(data, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		sealed []byte
+		want   error
+	}{
+		"to the end":         {sealed, nil},
+		"to a changed chunk": {flipped(sealed, len(sealed)-1), ErrDecryptionFailed},
+	} {
+		r, err := sc.NewReader(bytes.NewReader(tc.sealed), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(r); !errors.Is(err, tc.want) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !allZero(r.(*storageReader).plaintext[:storageChunkSize]) {
+			t.Errorf("%s: the reader kept plaintext", name)
+		}
+	}
+}
+
+// TestStorageCipher_Writer checks the writer's calls around Close and errors:
+// Close of a writer that no data was written to writes a stream of no data,
+// which opens; Write after Close fails; a second Close returns nil; an error
+// of the underlying writer, at the header, at a chunk or at the last chunk,
+// which Close writes, is final, also one that wraps the error of a closed
+// storage writer; and a missing writer or reader fails.
+func TestStorageCipher_Writer(t *testing.T) {
+	t.Parallel()
+
+	sc := newStorageCipher(t, CipherTypeAES256GCM)
+	var buf bytes.Buffer
+	w, err := sc.NewWriter(&buf, []byte("item-1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := openStorageEvery(t, sc, buf.Bytes(), []byte("item-1")); err != nil || len(data) != 0 {
+		t.Fatalf("a stream of no data opened %d bytes, %v", len(data), err)
+	}
+	if _, err := w.Write([]byte("m")); !errors.Is(err, errStorageWriterClosed) {
+		t.Fatalf("Write after Close: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	if _, err := sc.NewWriter(&failingWriter{}, nil, nil); !errors.Is(err, errFailingWriter) {
+		t.Fatalf("NewWriter to a failing writer: %v", err)
+	}
+	w, err = sc.NewWriter(&failingWriter{after: storageHeaderSize}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(storagePlaintext(storageChunkSize + 1)); !errors.Is(err, errFailingWriter) {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, err := w.Write([]byte("m")); !errors.Is(err, errFailingWriter) {
+		t.Fatalf("Write after the error: %v", err)
+	}
+	if err := w.Close(); !errors.Is(err, errFailingWriter) {
+		t.Fatalf("Close after the error: %v", err)
+	}
+
+	// The last chunk, which Close writes, fails to write.
+	w, err = sc.NewWriter(&failingWriter{after: storageHeaderSize}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := w.Close(); !errors.Is(err, errFailingWriter) {
+			t.Fatalf("Close whose last chunk fails to write: %v", err)
+		}
+	}
+
+	// The writer writes to a closed storage writer, whose error wraps
+	// errStorageWriterClosed: Close fails, as the stream has no last chunk.
+	inner, err := sc.NewWriter(io.Discard, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer, err := sc.NewWriter(inner, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outer.Write(storagePlaintext(storageChunkSize + 1)); !errors.Is(err, errStorageWriterClosed) {
+		t.Fatalf("Write to a closed storage writer: %v", err)
+	}
+	for range 2 {
+		if err := outer.Close(); !errors.Is(err, errStorageWriterClosed) {
+			t.Fatalf("Close of a writer whose chunk failed to write: %v", err)
+		}
+	}
+
+	if _, err := sc.NewWriter(nil, nil, nil); err == nil {
+		t.Error("NewWriter without a writer succeeded")
+	}
+	if _, err := sc.NewReader(nil, nil); err == nil {
+		t.Error("NewReader without a reader succeeded")
+	}
+	if _, err := sc.NewReaderAt(nil, 100, nil); err == nil {
+		t.Error("NewReaderAt without a reader succeeded")
+	}
+}
+
+// errFailingSource is the error of the failing sources of
+// TestStorageCipher_SourceErrors.
+var errFailingSource = errors.New("failing source")
+
+// failingSourceAt is an io.ReaderAt that fails with errFailingSource at and
+// past failAt.
+type failingSourceAt struct {
+	r      *bytes.Reader
+	failAt int64
+}
+
+func (f failingSourceAt) ReadAt(p []byte, off int64) (int, error) {
+	if off+int64(len(p)) > f.failAt {
+		return 0, errFailingSource
+	}
+	return f.r.ReadAt(p, off)
+}
+
+// TestStorageCipher_SourceErrors checks that the readers return the errors of
+// their sources, at the header, the first chunk and a later one, rather than
+// take them for the end of the stream.
+func TestStorageCipher_SourceErrors(t *testing.T) {
+	t.Parallel()
+
+	sc := newStorageCipher(t, CipherTypeAES256GCM)
+	sealed, err := sc.Seal(storagePlaintext(storageChunkSize+1), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failingAfter := func(n int) io.Reader {
+		return io.MultiReader(bytes.NewReader(sealed[:n]), iotest.ErrReader(errFailingSource))
+	}
+	for _, n := range []int{0, storageHeaderSize} {
+		if _, err := sc.NewReader(failingAfter(n), nil); !errors.Is(err, errFailingSource) {
+			t.Errorf("NewReader of a source that fails after %d bytes: %v", n, err)
+		}
+		if _, err := sc.NewReaderAt(failingSourceAt{bytes.NewReader(sealed), int64(n)}, int64(len(sealed)), nil); !errors.Is(err, errFailingSource) {
+			t.Errorf("NewReaderAt of a source that fails at %d: %v", n, err)
+		}
+	}
+	r, err := sc.NewReader(failingAfter(storageHeaderSize+storageSealedChunkSize+1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); !errors.Is(err, errFailingSource) {
+		t.Errorf("reader of a source that fails at the second chunk: %v", err)
+	}
+	ra, err := sc.NewReaderAt(failingSourceAt{bytes.NewReader(sealed), storageHeaderSize + storageSealedChunkSize}, int64(len(sealed)), nil)
+	if !errors.Is(err, errFailingSource) || ra != nil {
+		t.Errorf("NewReaderAt of a source that fails at the last chunk: %v", err)
+	}
+}
+
+// TestStorageCipher_RandomNonces checks that AES-256-GCM storage that seals
+// with Go's GCM with random nonces, as in Go's FIPS 140 mode, makes streams
+// that every opener opens, also at a cipher that seals with counter nonces,
+// and that its nonces are random: a chunk's nonce does not end in its index.
+func TestStorageCipher_RandomNonces(t *testing.T) {
+	t.Parallel()
+
+	km := newTestKeyMaker(t, KeyMakerTypeHKDFSHA512)
+	random, err := CipherTypeAES256GCM.newStorage(km, "test storage", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter, err := CipherTypeAES256GCM.newStorage(km, "test storage", 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := storagePlaintext(storageChunkSize + 1)
+	sealed, err := random.Seal(data, []byte("item-1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range []StorageCipher{random, counter} {
+		if opened, _, err := openStorageEvery(t, sc, sealed, []byte("item-1")); err != nil || !bytes.Equal(opened, data) {
+			t.Fatalf("opened %d bytes, %v", len(opened), err)
+		}
+	}
+	// A counter nonce ends in the chunk's index, 1; a random one does so
+	// once in 2³² streams.
+	second := storageHeaderSize + storageSealedChunkSize
+	if bytes.HasSuffix(sealed[:second+cipherNonceSize], []byte{0, 0, 0, 1}) {
+		t.Error("sealed the second chunk with a counter nonce")
+	}
+}
+
+// errFailingWriter is the error of a failingWriter.
+var errFailingWriter = errors.New("failing writer")
+
+// failingWriter accepts the first after bytes, then fails.
+type failingWriter struct{ after int }
+
+func (f *failingWriter) Write(p []byte) (int, error) {
+	if len(p) > f.after {
+		n := f.after
+		f.after = 0
+		return n, errFailingWriter
+	}
+	f.after -= len(p)
+	return len(p), nil
+}
+
 // TestStorageCipher_Concurrent checks, under the race detector, that Seal,
-// Open and Burn on one storage cipher never race.
+// Open, NewWriter, ReadAt of one ReaderAt and Burn on one storage cipher never
+// race.
 func TestStorageCipher_Concurrent(t *testing.T) {
 	t.Parallel()
 
@@ -1135,23 +2072,46 @@ func TestStorageCipher_Concurrent(t *testing.T) {
 			t.Parallel()
 
 			sc := newStorageCipher(t, ct)
-			sealed, err := sc.Seal([]byte("m"), nil)
+			data := storagePlaintext(storageChunkSize + 10)
+			sealed, err := sc.Seal(data, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
+			ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ok := func(err error) {
+				if err != nil && !errors.Is(err, ErrBurned) {
+					t.Error(err)
+				}
+			}
 			var wg sync.WaitGroup
-			for i := range 50 {
+			for i := range 20 {
 				wg.Go(func() {
-					if _, err := sc.Seal([]byte("m"), nil); err != nil && !errors.Is(err, ErrBurned) {
-						t.Error(err)
-					}
+					_, err := sc.Seal(data, nil, nil)
+					ok(err)
 				})
 				wg.Go(func() {
-					if _, err := sc.Open(sealed, nil); err != nil && !errors.Is(err, ErrBurned) {
-						t.Error(err)
+					_, _, err := sc.Open(sealed, nil)
+					ok(err)
+				})
+				wg.Go(func() {
+					w, err := sc.NewWriter(io.Discard, nil, nil)
+					if err == nil {
+						_, err = w.Write(data)
+						ok(err)
+						err = w.Close()
+					}
+					ok(err)
+				})
+				wg.Go(func() {
+					_, err := ra.ReadAt(make([]byte, 20), ra.Size()-15)
+					if !errors.Is(err, io.EOF) {
+						ok(err)
 					}
 				})
-				if i == 25 {
+				if i == 10 {
 					wg.Go(sc.Burn)
 				}
 			}
@@ -1188,7 +2148,7 @@ func TestCipher_TypeBinding(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := NewStorageCipher(ct, rkm, "ctx"); err != nil {
+		if _, err := NewStorageCipher(ct, rkm, "ctx", 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1290,18 +2250,26 @@ func TestCipher_FIPS140OnlyMode(t *testing.T) {
 	if _, err := NewSessionCipher(CipherTypeChaCha20Poly1305, km, "ctx", "a", "b", false); !errors.Is(err, errChaCha20Poly1305FIPS140Only) {
 		t.Errorf("ChaCha20-Poly1305 session: got %v, want errChaCha20Poly1305FIPS140Only", err)
 	}
-	if _, err := NewStorageCipher(CipherTypeChaCha20Poly1305, km, "ctx"); !errors.Is(err, errChaCha20Poly1305FIPS140Only) {
+	if _, err := NewStorageCipher(CipherTypeChaCha20Poly1305, km, "ctx", 0); !errors.Is(err, errChaCha20Poly1305FIPS140Only) {
 		t.Errorf("ChaCha20-Poly1305 storage: got %v, want errChaCha20Poly1305FIPS140Only", err)
 	}
 
+	// AES-256-GCM storage seals with random nonces, opens them, and opens
+	// the counter nonces of streams sealed outside FIPS 140 mode.
 	sc := newStorageCipher(t, CipherTypeAES256GCM)
-	sealed, err := sc.Seal([]byte("m"), nil)
+	sealed, err := sc.Seal([]byte("m"), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sc.Open(sealed, nil); err != nil {
+	if _, _, err := openStorageEvery(t, sc, sealed, nil); err != nil {
 		t.Fatal(err)
 	}
+	// A counter nonce ends in the chunk's index, 0; a random one does so
+	// once in 2³² streams.
+	if bytes.HasSuffix(sealed[:storageHeaderSize+cipherNonceSize], make([]byte, 4)) {
+		t.Error("sealed with a counter nonce in FIPS 140-only mode")
+	}
+	openStorageVectors(t, KeyMakerTypeHKDFSHA512, CipherTypeAES256GCM)
 }
 
 // TestSessionCipher_FIPS140Interop checks that the AES-256-GCM sessions that

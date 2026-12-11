@@ -31,7 +31,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `keypair_composite.go` | `CompositeKeyPair`: RFC 10073 composite signatures (ML-DSA with Ed25519 or ECDSA P-521) |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
 | `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
-| `cipher.go` | `CipherType`: authenticated encryption (AES-256-GCM, ChaCha20-Poly1305); `SessionCipher` (numbered messages, key periods) and `StorageCipher` (data at rest) |
+| `cipher.go` | `CipherType`: authenticated encryption (AES-256-GCM, ChaCha20-Poly1305); `SessionCipher` (numbered messages, key periods) and `StorageCipher` (data at rest: streams of chunks with metadata) |
 | `sequence.go` | `SequenceChecker`: strict and windowed replay checks |
 | `allow.go` | the process-wide allow list: `SetAllowedSuites`, `AddAllowedSuites`, `SetAllowedAlgorithms`, `AddAllowedAlgorithms`, `DefaultAllowedSuites`; `checkAllowed` |
 | `storage.go` | `StoredKey`: text, CBOR and JSON key encodings |
@@ -139,10 +139,10 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 - **Wire formats are frozen once released**: the `ValueHasher` stream, key derivation
   (including the key material of a key exchange — for the hybrid KEMs, the HPKE info and the
   64-byte export — and the parties of MAC keys), the MAC layout, the challenge response, the
-  session and storage cipher formats (including the session key schedule), the RFC 10073 key
-  and signature encodings and the `StoredKey` encodings. The known-answer vectors in
-  `vectors_test.go` pin them. A test that fails on a vector means the format changed — fix the
-  code, never the vector.
+  session and storage cipher formats (including the session key schedule and the storage
+  metadata's encoding), the RFC 10073 key and signature encodings and the `StoredKey`
+  encodings. The known-answer vectors in `vectors_test.go` pin them. A test that fails on a
+  vector means the format changed — fix the code, never the vector.
 - **Approval-only** — propose the change and wait for the maintainer; never edit these on your
   own:
   - the existing vectors in `vectors_test.go` (adding vectors for a new algorithm is fine);

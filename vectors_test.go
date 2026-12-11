@@ -19,6 +19,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hpke"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mustHex decodes a hex vector.
@@ -976,31 +978,132 @@ func TestVectors_SessionCipher(t *testing.T) {
 	}
 }
 
+// storageVectorInfo is the metadata of the storage cipher's metadata vector,
+// with every field set.
+var storageVectorInfo = StorageInfo{
+	Created:  time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC),
+	Modified: time.Date(2026, 6, 7, 8, 9, 10, 11, time.UTC),
+	Name:     "vector.txt",
+	Path:     "/crop/vector.txt",
+	Hash:     BLAKE3,
+	Digest:   BLAKE3.Digest([]byte("crop storage vector")),
+	Custom:   map[string]string{"crop": "vector"},
+}
+
+// storageCipherVectors are the storage cipher's vectors of every cipher type
+// over both key maker types, all sealed by a cipher with the key context
+// "vector" and the key ID 7, with the additional data "key-1" and the salt
+// 00 01 … 1f. short
+// seals "crop storage vector" without metadata, with counter nonces, whose
+// prefix continues the salt's count, 20 21 … 27; random seals it with Go's GCM
+// with random nonces, as in Go's FIPS 140 mode, for AES-256-GCM; twoChunks is
+// the SHA-256 digest of the stream that seals 65 537 bytes of storagePlaintext
+// without metadata with counter nonces, in two chunks. info seals "crop
+// storage vector" with storageVectorInfo, for one key maker type and cipher
+// type, as the metadata's encoding does not depend on them.
+var storageCipherVectors = []struct {
+	kmt                            KeyMakerType
+	ct                             CipherType
+	short, random, twoChunks, info string
+}{
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeAES256GCM,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000000000dfcb3d412f164a041492076de8bf9ae175ef8ee2fdc21048f52fcb882499166b3642b9fe4",
+		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f573cf40d5717f7475ca970d806ceec047b033895d9abdd587b62fdc04986313d964b69d21820c98727b8a53abffbbe6b50",
+		twoChunks: "1eae602747b8bec50269fb64e83b0730a895b8607ba0458e6083505d20fb8ba7",
+	},
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeChaCha20Poly1305,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000c8558fd98590a98f26fd3e87e2b792255de62c9638502e029efdf396eabc65e6828e2786b7",
+		twoChunks: "8c06276c37be3f0adddc5814687fb7aa49681044dfa26ef549a8951b77144ea1",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeAES256GCM,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000000008877b2435a5ef335ef8b8a13f3c4b88d7be711e107f02e756a2d4c2a0427785015e8f968c5",
+		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2a08b2d449bb4e7cda37b293a8d1d671c971eaf444eafd04ef82d440e7bcf1506f00411dcd99bdb13f8a443b64fccd8134",
+		twoChunks: "aa967d8916e7b4ab3ce3ff7a178067d723dd99104d95b3353c224dcddd534404",
+		info:      "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526270000000088e476555d4fa02efda6b433dfe4ab9f70e508eb1fc747fc9ff973b9df599b72f403e4270a4f4dd8b3020a9d4728fcf4c0db0bf723805eaa715d0521145ad9fc12fc09148ed09b8a29a054bc57fb3bf8c511cb10f2fb98e6260e73ec7cadf82a6c89f80b69f6b2df0f7b6b263ebddd84984826480163ce9d0038bf89f07c1542f87fabfa77071f9c61c0cb6a8e7131f079dc16faa5ac4404d972db97dc92d398a94f6abcab66553245338fb75765fc15b63eeab84b39b27b",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeChaCha20Poly1305,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000b5ec369831205a649781c8a8395abffdefb8bc54f3e398e1fdc69c1960dad16398d7a7f33e",
+		twoChunks: "f1346ed0c21c53284fc1a24623bf436330c030851ac0371ab2560dbca704d85b",
+	},
+}
+
+// openStorageVectors checks that a storage cipher of the key maker type and
+// cipher type, made as a program makes it, opens the type's vectors as their
+// data and metadata.
+func openStorageVectors(t *testing.T, kmt KeyMakerType, ct CipherType) {
+	t.Helper()
+
+	sc, err := NewStorageCipher(ct, newVectorKeyMaker(t, kmt), "vector", 7)
+	if err != nil {
+		t.Fatalf("%s %s: NewStorageCipher: %v", kmt, ct, err)
+	}
+	for _, v := range storageCipherVectors {
+		if v.kmt != kmt || v.ct != ct {
+			continue
+		}
+		for _, vector := range []struct {
+			sealed string
+			info   *StorageInfo
+		}{
+			{v.short, nil},
+			{v.random, nil},
+			{v.info, &storageVectorInfo},
+		} {
+			if vector.sealed == "" {
+				continue
+			}
+			opened, info, err := sc.Open(mustHex(t, vector.sealed), []byte("key-1"))
+			if err != nil || string(opened) != "crop storage vector" || !reflect.DeepEqual(info, vector.info) {
+				t.Fatalf("%s %s: vector opened %q, %+v, %v", kmt, ct, opened, info, err)
+			}
+		}
+	}
+}
+
 // TestVectors_StorageCipher pins the storage cipher of every cipher type over
-// both key maker types: the key derived for the cipher type and the format
-// nonce ‖ ciphertext ‖ tag. The nonces are random, so the vectors are checked
-// by opening them. A change makes data stored by an earlier version unreadable.
+// both key maker types: the key derived for the cipher type, each stream's
+// key, the format version ‖ key ID ‖ salt, then chunks of nonce ‖
+// ciphertext ‖ tag, the counter nonces, the chunks' additional data and size,
+// and the metadata's encoding. A cipher with fixed random bytes and time must seal
+// the vectors exactly, and a cipher made as a program makes it must open
+// them. A change makes data stored by an earlier version unreadable.
 func TestVectors_StorageCipher(t *testing.T) {
 	t.Parallel()
 
-	for _, v := range []struct {
-		kmt    KeyMakerType
-		ct     CipherType
-		sealed string
-	}{
-		{KeyMakerTypeBLAKE3, CipherTypeAES256GCM, "6d682a1c83f857472243c8085c648ca0a6976ff0ace38b7e611ded5288e71475d701ac62d6ab998cbca7bbfea86bef"},
-		{KeyMakerTypeBLAKE3, CipherTypeChaCha20Poly1305, "218acba2bd0e1be363c0426ded0bea84b74e82814a7b83ead2a2d09d4265c3be6227e6ebad39c3d5800112d165d828"},
-		{KeyMakerTypeHKDFSHA512, CipherTypeAES256GCM, "1075e0bd7d405d59ba31f895bf16e6d96d113e3824f8fd86db2613fa64e7ff46647e6b3af23976eb57faa8f8e44d5e"},
-		{KeyMakerTypeHKDFSHA512, CipherTypeChaCha20Poly1305, "523c34bdd4bebd58ab92b3e94e267a747ea4fca9c0c08e28383298236d23ccdcae58252a1fdaf2e322d1b7fc56d4c8"},
-	} {
-		sc, err := NewStorageCipher(v.ct, newVectorKeyMaker(t, v.kmt), "vector")
-		if err != nil {
-			t.Fatalf("%s %s: NewStorageCipher: %v", v.kmt, v.ct, err)
+	for _, v := range storageCipherVectors {
+		seal := func(data []byte, info *StorageInfo) []byte {
+			t.Helper()
+
+			sc, err := NewStorageCipher(v.ct, newVectorKeyMaker(t, v.kmt), "vector", 7)
+			if err != nil {
+				t.Fatalf("%s %s: NewStorageCipher: %v", v.kmt, v.ct, err)
+			}
+			sealed, err := fixStorageCipher(sc).Seal(data, []byte("key-1"), info)
+			if err != nil {
+				t.Fatalf("%s %s: Seal: %v", v.kmt, v.ct, err)
+			}
+			return sealed
 		}
-		opened, err := sc.Open(mustHex(t, v.sealed), []byte("key-1"))
-		if err != nil || string(opened) != "crop storage vector" {
-			t.Fatalf("%s %s: vector opened %q, %v", v.kmt, v.ct, opened, err)
+		if sealed := seal([]byte("crop storage vector"), nil); !bytes.Equal(sealed, mustHex(t, v.short)) {
+			t.Fatalf("%s %s: vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, v.short)
 		}
+		if digest := sha256.Sum256(seal(storagePlaintext(storageChunkSize+1), nil)); !bytes.Equal(digest[:], mustHex(t, v.twoChunks)) {
+			t.Fatalf("%s %s: two-chunk vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, digest, v.twoChunks)
+		}
+		if v.info != "" {
+			if sealed := seal([]byte("crop storage vector"), &storageVectorInfo); !bytes.Equal(sealed, mustHex(t, v.info)) {
+				t.Fatalf("%s %s: metadata vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, v.info)
+			}
+		}
+		openStorageVectors(t, v.kmt, v.ct)
 	}
 }
 

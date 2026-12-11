@@ -96,9 +96,12 @@
 //     whole key period in a row, 2²⁰ or 2²⁴ messages, cannot catch up and
 //     needs a new session; so does a sender whose Seal fails with an error
 //     that matches [ErrNewKeyNeeded].
-//   - Derive a [StorageCipher]'s key from key material kept for storage, with
-//     a key context per item, and put what identifies the item, such as its
-//     name, into the additional data, so that sealed items cannot be swapped.
+//   - Derive a [StorageCipher]'s key from key material kept for storage, and
+//     put what identifies the item, such as its name, into the additional
+//     data, so that sealed items cannot be swapped. Treat what a
+//     [StorageReader] read as unauthenticated until it returned io.EOF, and
+//     check the name or path of a stream's [StorageInfo] before you write to
+//     it: whoever has the key chooses them.
 //
 // Single-use objects enforce their limits: a [KeyExchange] makes keys once, a
 // [Challenge] accepts one response, a [MsgAuthCodeHandler] accepts each
@@ -107,7 +110,7 @@
 // one end of a session only, so that its keys seal and open in one cipher
 // each; a [KeyMaker] of your own, or one that wraps crop's, does not. A
 // SessionCipher changes keys before one reaches its limit, and a
-// [StorageCipher] stops at its limits with [ErrLimitReached].
+// [StorageCipher] keys each stream on its own and seals at most 256 TiB in one.
 //
 // Burn makes an object unusable, and the calls that can fail return [ErrBurned]
 // afterwards. What it wipes differs:
@@ -121,8 +124,8 @@
 //     the keys, as neither crypto/ecdh, crypto/hpke nor the hash packages can
 //     clear a private key or a hash state.
 //   - A [SessionCipher] clears its chain keys and nonce IVs, and drops its
-//     AEADs; a [StorageCipher] drops its AEAD. crypto/cipher cannot clear an
-//     AEAD's key schedule.
+//     AEADs; a [StorageCipher] clears its key material, and its writers and
+//     readers fail too. crypto/cipher cannot clear an AEAD's key schedule.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop

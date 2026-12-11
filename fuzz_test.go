@@ -10,6 +10,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 )
 
 // FuzzMACVerify checks that Verify never panics on malformed MACs. The
@@ -345,33 +346,98 @@ func FuzzSessionRoundTrip(f *testing.F) {
 	})
 }
 
-// FuzzStorageOpen checks that a storage cipher's Open never panics on any
-// message and additional data, and that what Seal returns opens.
+// FuzzStorageOpen checks that Open, the reader and the ReaderAt of a storage
+// cipher never panic on any stream and additional data, and agree on what
+// they open and reject; and that the stream sealed with the input as its data
+// opens again.
 func FuzzStorageOpen(f *testing.F) {
 	ciphers := make([]StorageCipher, 0, len(allCipherTypes))
 	for _, ct := range allCipherTypes {
 		sc := newStorageCipher(f, ct)
 		ciphers = append(ciphers, sc)
-		sealed, err := sc.Seal([]byte("secret"), []byte("key-1"))
-		if err != nil {
-			f.Fatal(err)
+		for _, info := range []*StorageInfo{nil, {Name: "key.txt", Hash: BLAKE3, Digest: BLAKE3.Digest(nil), Custom: map[string]string{"k": "v"}}} {
+			sealed, err := sc.Seal([]byte("secret"), []byte("key-1"), info)
+			if err != nil {
+				f.Fatal(err)
+			}
+			f.Add(sealed, []byte("key-1"))
 		}
-		f.Add(sealed, []byte("key-1"))
 	}
 	f.Add([]byte(nil), []byte(nil))
 	f.Add(bytes.Repeat([]byte{0xFF}, 64), []byte("key-1"))
 
 	f.Fuzz(func(t *testing.T, sealed, ad []byte) {
 		for _, sc := range ciphers {
-			_, _ = sc.Open(sealed, ad)
-			// Whatever the input, sealed as plaintext it opens again.
-			again, err := sc.Seal(sealed, ad)
+			_, _, _ = openStorageEvery(t, sc, sealed, ad)
+			again, err := sc.Seal(sealed, ad, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if opened, err := sc.Open(again, ad); err != nil || !bytes.Equal(opened, sealed) {
+			if opened, _, err := sc.Open(again, ad); err != nil || !bytes.Equal(opened, sealed) {
 				t.Fatalf("%s: round trip opened %q, %v", sc.Type(), opened, err)
 			}
+		}
+	})
+}
+
+// FuzzStorageFirstChunk checks that Open, the reader and the ReaderAt never
+// panic on any plaintext of a stream's first chunk, which holds the metadata
+// and which whoever has the key chooses, alone or followed by another chunk,
+// and agree on what they open and reject.
+func FuzzStorageFirstChunk(f *testing.F) {
+	ciphers := make([]StorageCipher, 0, len(allCipherTypes))
+	for _, ct := range allCipherTypes {
+		ciphers = append(ciphers, newStorageCipher(f, ct))
+	}
+	for _, info := range []*StorageInfo{nil, {Name: "key.txt"}} {
+		encoded, err := encodeStorageInfo(info, time.Unix(0, 1))
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(storageFirstChunk(encoded, []byte("data")), false)
+		f.Add(storageFirstChunk(encoded, storagePlaintext(storageChunkSize-storageInfoLengthSize-len(encoded))), true)
+	}
+	f.Add([]byte{0xff, 0xff}, false)
+
+	f.Fuzz(func(t *testing.T, first []byte, more bool) {
+		if len(first) > storageChunkSize {
+			return
+		}
+		chunks := [][]byte{first}
+		if more {
+			chunks = append(chunks, []byte("more"))
+		}
+		for _, sc := range ciphers {
+			_, _, _ = openStorageEvery(t, sc, sealStorageChunks(t, sc, nil, chunks...), nil)
+		}
+	})
+}
+
+// FuzzStorageInfo checks that decoding a stream's metadata never panics on
+// any input, and that what it accepts is the one encoding of the metadata, so
+// that no metadata has two.
+func FuzzStorageInfo(f *testing.F) {
+	for _, info := range []*StorageInfo{
+		nil,
+		{Modified: time.Unix(0, 1), Name: "key.txt", Path: "/keys/key.txt", Hash: SHA256, Digest: SHA256.Digest(nil), Custom: map[string]string{"a": "b", "": ""}},
+	} {
+		encoded, err := encodeStorageInfo(info, time.Unix(0, -1))
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(encoded)
+	}
+	f.Add([]byte{0xa0})
+
+	f.Fuzz(func(t *testing.T, encoded []byte) {
+		info, err := decodeStorageInfo(encoded)
+		if err != nil {
+			return
+		}
+		// No metadata, and only it, encodes as nothing.
+		again, err := encodeStorageInfo(info, time.Time{})
+		if err != nil || !bytes.Equal(again, encoded) {
+			t.Fatalf("decoded %x, which encodes as %x, %v", encoded, again, err)
 		}
 	})
 }

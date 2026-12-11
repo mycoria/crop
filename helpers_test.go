@@ -7,10 +7,13 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"io"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"testing"
+	"time"
 )
 
 // startAllowList is the allow list crop starts with, before TestMain changes
@@ -346,6 +349,105 @@ func flipped(b []byte, i int) []byte {
 	return b
 }
 
+// storagePlaintext returns n bytes of a pattern that differs from chunk to
+// chunk of a stream, so that a chunk in the wrong place shows.
+func storagePlaintext(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i % 251)
+	}
+	return b
+}
+
+// openStorageEvery opens the stream with Open, a reader and a ReaderAt, fails
+// the test unless all three open it alike, and returns what Open returned.
+func openStorageEvery(tb testing.TB, sc StorageCipher, sealed, additionalData []byte) ([]byte, *StorageInfo, error) {
+	tb.Helper()
+
+	opened, info, openErr := sc.Open(sealed, additionalData)
+
+	var (
+		read     []byte
+		readInfo *StorageInfo
+	)
+	r, readErr := sc.NewReader(bytes.NewReader(sealed), additionalData)
+	if readErr == nil {
+		readInfo = r.Info()
+		read, readErr = io.ReadAll(r)
+	}
+
+	var (
+		readAt     []byte
+		readAtInfo *StorageInfo
+	)
+	ra, readAtErr := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), additionalData)
+	if readAtErr == nil {
+		readAtInfo = ra.Info()
+		readAt, readAtErr = io.ReadAll(io.NewSectionReader(ra, 0, ra.Size()))
+	}
+
+	switch {
+	case (openErr == nil) != (readErr == nil) || (openErr == nil) != (readAtErr == nil):
+		tb.Fatalf("openers disagree: Open %v, reader %v, ReaderAt %v", openErr, readErr, readAtErr)
+	case openErr == nil && (!bytes.Equal(opened, read) || !bytes.Equal(opened, readAt)):
+		tb.Fatal("openers opened different data")
+	case openErr == nil && (!reflect.DeepEqual(info, readInfo) || !reflect.DeepEqual(info, readAtInfo)):
+		tb.Fatalf("openers opened different metadata: %+v, %+v, %+v", info, readInfo, readAtInfo)
+	}
+	return opened, info, openErr
+}
+
+// sealStorageChunks seals a stream of the chunks' plaintexts with the stream's
+// own key, as a writer does, but takes the plaintexts as they are, so that the
+// tests make streams that no writer makes.
+func sealStorageChunks(tb testing.TB, sc StorageCipher, additionalData []byte, chunks ...[]byte) []byte {
+	tb.Helper()
+
+	impl := sc.(*storageCipher)
+	header := make([]byte, storageHeaderSize)
+	header[0] = storageVersion
+	header[1] = impl.keyID
+	impl.random(header[2:])
+	stream, err := impl.newStream(header, additionalData, true)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sealed := header
+	for i, chunk := range chunks {
+		sealed = stream.seal(sealed, chunk, uint64(i), i == len(chunks)-1)
+	}
+	return sealed
+}
+
+// storageFirstChunk returns the plaintext of a first chunk: the length of the
+// encoded metadata, the metadata and the data.
+func storageFirstChunk(encodedInfo, data []byte) []byte {
+	length := binary.BigEndian.AppendUint16(nil, uint16(len(encodedInfo))) //nolint:gosec // The tests encode no more than a chunk.
+	return slices.Concat(length, encodedInfo, data)
+}
+
+// storageTestTime is the time of sealing of the tests' fixed storage ciphers.
+var storageTestTime = time.Date(2026, 12, 11, 12, 0, 0, 123456789, time.UTC)
+
+// fixStorageCipher makes the storage cipher seal the same bytes every time,
+// with counter nonces: its random bytes count up from 0, and its time
+// is storageTestTime.
+func fixStorageCipher(sc StorageCipher) *storageCipher {
+	impl := sc.(*storageCipher)
+	var next byte
+	impl.random = func(b []byte) {
+		for i := range b {
+			b[i] = next
+			next++
+		}
+	}
+	impl.now = func() time.Time { return storageTestTime }
+	if impl.cipherType.nonceInMessage() {
+		impl.gcmCounter = true
+	}
+	return impl
+}
+
 // newStorageCipher returns a storage cipher of the type, keyed from
 // testKeyMaterial32.
 func newStorageCipher(tb testing.TB, ct CipherType) StorageCipher {
@@ -353,7 +455,7 @@ func newStorageCipher(tb testing.TB, ct CipherType) StorageCipher {
 
 	km := newTestKeyMaker(tb, KeyMakerTypeHKDFSHA512)
 	defer km.Burn()
-	sc, err := NewStorageCipher(ct, km, "test storage")
+	sc, err := NewStorageCipher(ct, km, "test storage", 0)
 	if err != nil {
 		tb.Fatal(err)
 	}

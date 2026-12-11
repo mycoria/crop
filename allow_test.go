@@ -194,14 +194,29 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 			return ignoreValue(NewSessionCipher(ct, km, "test", "a", "b", false))
 		}
 	}
+	// A storage cipher checks its cipher type, and then its key maker's type,
+	// as it makes a key maker of that type for its streams' keys.
+	newStorage := func(ct CipherType, kmt KeyMakerType, viaType bool) func() error {
+		return func() error {
+			km, err := newKeyMaker(kmt, NewSecret(32))
+			if err != nil {
+				return err
+			}
+			if viaType {
+				return ignoreValue(ct.NewStorage(km, "test", 0))
+			}
+			return ignoreValue(NewStorageCipher(ct, km, "test", 0))
+		}
+	}
 	for _, ct := range allCipherTypes {
 		hkdf := []Algorithm{KeyMakerTypeHKDFSHA512}
 		addWith(ct, hkdf, "NewSessionCipher", newSession(ct, KeyMakerTypeHKDFSHA512, false))
 		addWith(ct, hkdf, "CipherType.NewSession", newSession(ct, KeyMakerTypeHKDFSHA512, true))
-		add(ct, "NewStorageCipher", func() error { return ignoreValue(NewStorageCipher(ct, keyMaker, "test")) })
-		add(ct, "CipherType.NewStorage", func() error { return ignoreValue(ct.NewStorage(keyMaker, "test")) })
+		addWith(ct, hkdf, "NewStorageCipher", newStorage(ct, KeyMakerTypeHKDFSHA512, false))
+		addWith(ct, hkdf, "CipherType.NewStorage", newStorage(ct, KeyMakerTypeHKDFSHA512, true))
 		for _, km := range allKeyMakers {
 			addWith(km.kmt, []Algorithm{ct}, "NewSessionCipher of "+string(ct), newSession(ct, km.kmt, false))
+			addWith(km.kmt, []Algorithm{ct}, "NewStorageCipher of "+string(ct), newStorage(ct, km.kmt, false))
 		}
 	}
 	return entries
@@ -247,7 +262,7 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 		"ChallengeType":   ignoreValue(ChallengeType("unknown").New("test", "a", "b")),
 		"MsgAuthCodeType": ignoreValue(MsgAuthCodeType("unknown").New(testSignKey, testVerifyKey, NewStrictSequenceChecker())),
 		"CipherType":      ignoreValue(CipherType("unknown").NewSession(nil, "test", "a", "b", false)),
-		"storage":         ignoreValue(CipherType("unknown").NewStorage(nil, "test")),
+		"storage":         ignoreValue(CipherType("unknown").NewStorage(nil, "test", 0)),
 	} {
 		if err == nil || errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s with an unknown name: got %v, want its invalid type error", name, err)
@@ -319,7 +334,7 @@ func TestAllowList_BeforeOtherChecks(t *testing.T) { //nolint:paralleltest // Ch
 		if _, err := ct.NewSession(nil, "test", "a", "a", true); !errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s session without key maker, with equal parties: got %v, want ErrNotAllowed", ct, err)
 		}
-		if _, err := ct.NewStorage(nil, "test"); !errors.Is(err, ErrNotAllowed) {
+		if _, err := ct.NewStorage(nil, "test", 0); !errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s storage without key maker: got %v, want ErrNotAllowed", ct, err)
 		}
 	}

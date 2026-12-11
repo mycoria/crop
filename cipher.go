@@ -1,6 +1,7 @@
 package crop
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/fips140"
@@ -8,10 +9,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math"
 	"slices"
+	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
+	"github.com/fxamacker/cbor/v2"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -23,7 +30,8 @@ const (
 	// 800-38D). A SessionCipher seals with counter nonces (8.2.1), and in Go's
 	// FIPS 140 mode (GODEBUG=fips140=on or only) with random nonces (8.2.2),
 	// as FIPS 140-only mode refuses GCM with nonces from the caller; a
-	// StorageCipher always seals with random nonces. It is constant-time only
+	// StorageCipher seals its chunks with counter nonces, and in FIPS 140
+	// mode with random nonces. It is constant-time only
 	// on CPUs with AES instructions: Go's software AES uses lookup tables.
 	CipherTypeAES256GCM CipherType = "AES-256-GCM"
 	// CipherTypeChaCha20Poly1305 uses ChaCha20-Poly1305 (RFC 8439), which is
@@ -58,16 +66,38 @@ const (
 	// the headers of network protocols need.
 	gcmADBufferSize = 8 + 120
 
-	// storageMaxSeals and storageMaxBytes bound what a StorageCipher seals,
-	// for a failure chance of at most 2⁻³² per key, the bound NIST SP 800-38D
-	// (8.3) sets for random 96-bit nonces: 2³² messages for nonce collisions,
-	// and 2⁵² bytes for AES-GCM's (σ+q)²/2¹²⁹.
-	storageMaxSeals = 1 << 32
-	storageMaxBytes = 1 << 52
-	// storageMaxMessageSize bounds the plaintext of a stored message: far
-	// above what keys and settings need, and below the limits of both AEADs,
-	// which panic beyond theirs.
-	storageMaxMessageSize = 1 << 30
+	// storageVersion is the first byte of a sealed stream, which names its
+	// format, so that a reader refuses a format it does not know.
+	storageVersion = 0x01
+	// storageHeaderSize is the size of a stream's header: the version, the
+	// key ID and a 32-byte random salt, from which each stream gets its own
+	// key.
+	storageHeaderSize = 1 + 1 + 32
+	// storageChunkSize is the plaintext of every chunk of a stream but the
+	// last, which holds 1 to storageChunkSize bytes.
+	storageChunkSize = 64 << 10
+	// storageChunkOverhead is what sealing adds to a chunk: its nonce and
+	// tag.
+	storageChunkOverhead = cipherNonceSize + cipherTagSize
+	// storageSealedChunkSize is the size of a sealed chunk of
+	// storageChunkSize bytes.
+	storageSealedChunkSize = storageChunkSize + storageChunkOverhead
+	// storageMaxChunks bounds the chunks of a stream, 256 TiB, as the
+	// additional data holds a chunk's index in 32 bits. With random nonces, as
+	// in FIPS 140 mode, it is also the 2³² messages that NIST SP 800-38D (8.3)
+	// allows a key with random 96-bit nonces.
+	storageMaxChunks = 1 << 32
+	// storageADSize is the size of a chunk's additional data: its index and
+	// whether it is the last.
+	storageADSize = 4 + 1
+	// storageNoncePrefixSize is how many bytes of a counter nonce are the
+	// stream's random prefix: the 4 bytes after them hold the chunk's index.
+	storageNoncePrefixSize = cipherNonceSize - 4
+	// storageInfoLengthSize is the size of the length of a stream's metadata.
+	storageInfoLengthSize = 2
+	// storageMaxInfoSize bounds the encoded metadata of a stream, so that it
+	// and its length fit into the first chunk, which a reader opens first.
+	storageMaxInfoSize = storageChunkSize - storageInfoLengthSize
 )
 
 // IsValid returns whether this cipher type is supported.
@@ -122,6 +152,19 @@ var (
 	errOpenSeqZero    = fmt.Errorf("%w: sequence number 0", ErrDecryptionFailed)
 	errOpenOutOfRange = fmt.Errorf("%w: sequence number out of range", ErrDecryptionFailed)
 	errOpenReplay     = fmt.Errorf("%w: sequence number already accepted or too old", ErrDecryptionFailed)
+
+	// The errors for streams that a StorageCipher rejects.
+	errStorageFormat    = fmt.Errorf("%w: not a sealed stream of a known format", ErrDecryptionFailed)
+	errStorageTruncated = fmt.Errorf("%w: stream shorter than its size", ErrDecryptionFailed)
+	errStorageChunk     = fmt.Errorf("%w: chunk does not open", ErrDecryptionFailed)
+	errStorageInfo      = fmt.Errorf("%w: invalid metadata", ErrDecryptionFailed)
+	errStorageKeyID     = fmt.Errorf("%w: sealed with another key ID", ErrDecryptionFailed)
+	// errInvalidStorageInfo is returned for metadata that a StorageCipher
+	// does not seal.
+	errInvalidStorageInfo = errors.New("invalid storage info")
+	// errStorageWriterClosed is returned by a storage writer's Write after
+	// Close.
+	errStorageWriterClosed = errors.New("write to a closed storage writer")
 )
 
 // newAEAD returns the AEAD of the cipher type for the key; it copies the key.
@@ -799,149 +842,1008 @@ func (s *sessionCipher) Burn() {
 	s.sealChain, s.openChain = nil, nil
 }
 
-// StorageCipher encrypts data at rest, such as private keys in a file, with
-// one key and a random nonce per message. A sealed message is
+// StorageCipher encrypts data at rest, such as private keys or backups, as a
+// stream of chunks that it seals and opens one at a time, so that sealing or
+// opening data of any size, up to 256 TiB, takes about 128 KiB of memory: a
+// chunk's plaintext and its sealed form. Seal and Open seal and open a stream
+// held in memory, NewWriter, NewReader and NewReaderAt stream it, and all
+// write and read the same format:
 //
-//	nonce ‖ ciphertext ‖ tag
+//	header:  version (0x01) ‖ key ID (1 byte) ‖ salt (32 bytes from crypto/rand)
+//	chunk i: nonce (12 bytes) ‖ ciphertext ‖ tag (16 bytes)
 //
-// with a 12-byte nonce from crypto/rand.
+// The key ID is the cipher's, which the program chose, so that a program
+// that keeps several keys, such as during a key rotation, finds the one that
+// opens a stream with StorageVersion. It is not secret, and each stream's key
+// binds it with the rest of the header.
 //
-// It seals at most 2³² messages and 2⁵² bytes, after which Seal fails with
-// ErrLimitReached. It cannot count what other StorageCipher objects, or
-// earlier runs of the program, sealed with the same key: derive one key per
-// item, with its own key context, so that no key comes near the limits.
+// The chunks seal the stream's plaintext, which starts with its metadata,
+// StorageInfo: its length (2 bytes, big-endian), then the metadata as a CBOR
+// map, or nothing in a stream without metadata, then the data. Every chunk holds 64 KiB of that plaintext but the last,
+// which holds 1 byte to 64 KiB. Each stream has its own key, derived from the
+// cipher's key with the header and the additional data, so that no key seals
+// the chunks of two streams. Each chunk authenticates its index and whether it
+// is the last as additional data (4 bytes, big-endian, then 1 or 0), so that a
+// stream whose chunks were changed, reordered, removed or added, or that was
+// cut or extended, fails to open. The writer makes each nonce of 8 random
+// bytes, drawn once per stream, and the chunk's index, as SP 800-38D, section
+// 8.2.1, describes, and in Go's FIPS 140 mode, which approves no nonces from
+// crop, of 12 random bytes; the reader opens both alike. A stream adds 34
+// bytes, 28 bytes per chunk and its metadata: 64 bytes to data of up to
+// 65 534 bytes without metadata. Data may be empty: its stream is the header
+// and one chunk, which holds the metadata.
 //
-// All methods are safe for concurrent use.
+// Its methods are safe for concurrent use. The writers and readers that it
+// makes are not, but for the StorageReaderAt.
 type StorageCipher interface {
 	// Type returns the cipher type.
 	Type() CipherType
-	// Overhead returns how many bytes a sealed message is longer than its
-	// plaintext: 28, the nonce and the tag.
-	Overhead() int
-	// Seal encrypts and authenticates plaintext, authenticates
-	// additionalData, and returns the sealed message in a new slice. Put into
-	// additionalData what identifies the data, such as its name, so that
-	// sealed messages cannot be swapped. The plaintext may be at most 1 GiB.
-	// It fails with ErrLimitReached once the limits are reached, and with
-	// ErrBurned after Burn.
-	Seal(plaintext, additionalData []byte) ([]byte, error)
-	// Open authenticates and decrypts a sealed message, and returns the
-	// plaintext in a new slice. Every message it rejects returns
-	// ErrDecryptionFailed. It fails with ErrBurned after Burn.
-	Open(sealed, additionalData []byte) ([]byte, error)
-	// Burn makes the cipher unusable: Seal and Open fail with ErrBurned. Go
-	// cannot wipe the AEAD's key schedule, which is only released for garbage
-	// collection.
+	// Seal encrypts and authenticates the metadata of info, or none for nil,
+	// and plaintext, authenticates additionalData, and returns the sealed
+	// stream in a new slice. Put into additionalData what identifies the
+	// data, such as its name, so that sealed data cannot be swapped. It fails
+	// for metadata that StorageInfo does not allow, and with ErrBurned after
+	// Burn.
+	Seal(plaintext, additionalData []byte, info *StorageInfo) ([]byte, error)
+	// Open authenticates and decrypts a sealed stream, and returns its
+	// plaintext in a new slice and its metadata, nil for a stream without
+	// metadata. Every stream it rejects
+	// returns ErrDecryptionFailed. It fails with ErrBurned after Burn.
+	Open(sealed, additionalData []byte) ([]byte, *StorageInfo, error)
+	// NewWriter writes the header of a new stream to w, and returns a writer
+	// that seals the metadata of info, or none for nil, and what is written
+	// to it into the stream, a chunk at a time. Close writes the last chunk: a
+	// stream is complete only once Close returned nil, and readers reject a
+	// stream whose writer was not closed. Close does not close w. Close of a
+	// closed writer returns nil; once another call failed, later calls return
+	// its error, but for Burn. Close and a failed call clear the
+	// plaintext that the writer holds; a writer dropped before keeps up to a
+	// chunk of it, which is only released for garbage collection. Don't Close
+	// a writer to abandon its stream: that completes a stream of the data
+	// written so far. It fails for metadata that StorageInfo does not allow,
+	// and with ErrBurned after Burn, and so does every later call of the
+	// writer, whatever it returned before, but Close of a closed writer, as
+	// Burn cannot undo a complete stream.
+	NewWriter(w io.Writer, additionalData []byte, info *StorageInfo) (io.WriteCloser, error)
+	// NewReader reads the header and the first chunk of a stream from r,
+	// which hold its metadata, and returns a reader of its data. r must end
+	// where the stream ends, as the reader takes bytes after it for an
+	// extension of the stream: wrap a stream within other data in an
+	// io.LimitReader of its size. The reader returns a chunk's data only once
+	// it authenticated the chunk, but it returns the chunks before a changed
+	// or missing one: treat what it read as unauthenticated until Read
+	// returned io.EOF. It clears the data's plaintext that it holds once Read
+	// returned an error, io.EOF too; a reader dropped before keeps a chunk's
+	// plaintext, and every reader keeps the metadata that Info returns, which
+	// are only released for garbage collection. Every stream it rejects
+	// returns ErrDecryptionFailed, also from Read, whose errors are final but
+	// for Burn: it fails with ErrBurned after Burn, and so does every later
+	// Read, whatever error it returned before.
+	NewReader(r io.Reader, additionalData []byte) (StorageReader, error)
+	// NewReaderAt returns a reader of any range of the data of the stream of
+	// size bytes in r. It authenticates the stream's first chunk, which holds
+	// its metadata, and its last chunk, which authenticates the size, before
+	// it returns, and ReadAt authenticates each chunk it reads. Every stream
+	// it rejects returns ErrDecryptionFailed, also from ReadAt. ReadAt takes
+	// about 128 KiB of memory per call, whose plaintext it clears before it
+	// returns. The reader keeps the metadata that Info returns, which is only
+	// released for garbage collection. It fails with ErrBurned after Burn, and
+	// so does ReadAt.
+	NewReaderAt(r io.ReaderAt, size int64, additionalData []byte) (StorageReaderAt, error)
+	// Burn makes the cipher unusable and clears its key material: its
+	// methods, and every later call of the writers and readers it made, fail
+	// with ErrBurned, but Close of a closed writer, which cannot fail. Go
+	// cannot wipe the key schedules of the AEADs of the streams it made,
+	// which are only released for garbage collection.
 	Burn()
 }
 
+// StorageReader reads the data of a sealed stream; see
+// StorageCipher.NewReader.
+type StorageReader interface {
+	io.Reader
+	// Info returns a copy of the stream's metadata, which NewReader
+	// authenticated, or nil for a stream without metadata.
+	Info() *StorageInfo
+}
+
+// StorageReaderAt reads any range of the data of a sealed stream; see
+// StorageCipher.NewReaderAt. Its methods are safe for concurrent use.
+type StorageReaderAt interface {
+	io.ReaderAt
+	// Info returns a copy of the stream's metadata, which NewReaderAt
+	// authenticated, or nil for a stream without metadata.
+	Info() *StorageInfo
+	// Size returns the size of the stream's data, which NewReaderAt
+	// authenticated.
+	Size() int64
+}
+
+// StorageInfo is the metadata of a sealed stream, which a StorageCipher seals
+// with it, at the start of its plaintext: it is as confidential as the data,
+// and the stream's first chunk holds it. Its encoding takes at most 65 534
+// bytes. Every field is optional; crop stores them as given, and checks only
+// what their comments say. A stream sealed without metadata, for a nil
+// *StorageInfo, opens with nil, so that sealing what a stream opened with
+// seals the same metadata. A stream's metadata is what its sealer said: a
+// program that writes a file to the name or path of a stream must check them
+// first, or a stream can make it write elsewhere.
+type StorageInfo struct {
+	// Created is when the data was created. If it is zero, Seal and NewWriter
+	// set it to the time of sealing, unless they seal no metadata. It must
+	// lie between the years 1678 and 2262, which Unix nanoseconds hold.
+	Created time.Time
+	// Modified is when the data was last modified, within the years of
+	// Created.
+	Modified time.Time
+	// Name is the data's file name: UTF-8, and neither ".", ".." nor holding
+	// a path separator ("/" or "\") or a NUL byte.
+	Name string
+	// Path is the data's full file path, in UTF-8.
+	Path string
+	// Hash and Digest are a digest of the data that the caller made: crop
+	// neither makes nor checks it. Set both or neither; Digest must have the
+	// size of Hash's digests.
+	Hash   Hash
+	Digest []byte
+	// Custom holds fields of the caller's own, in UTF-8.
+	Custom map[string]string
+}
+
+// storageInfoWire is the encoding of StorageInfo: a CBOR map with text keys,
+// in CBOR's core deterministic encoding, and times in Unix nanoseconds.
+type storageInfoWire struct {
+	Created  *int64            `cbor:"created"`
+	Modified *int64            `cbor:"modified,omitempty"`
+	Name     string            `cbor:"name,omitempty"`
+	Path     string            `cbor:"path,omitempty"`
+	Hash     string            `cbor:"hash,omitempty"`
+	Digest   []byte            `cbor:"digest,omitempty"`
+	Custom   map[string]string `cbor:"custom,omitempty"`
+}
+
+var (
+	// storageInfoEncMode encodes metadata in CBOR's core deterministic
+	// encoding, so that each metadata has one encoding.
+	storageInfoEncMode = mustEncMode(cbor.CoreDetEncOptions())
+	// storageInfoDecMode decodes metadata strictly: unknown and duplicate
+	// keys, indefinite lengths, tags and invalid UTF-8 fail, so that a reader
+	// refuses what no writer of this format makes.
+	storageInfoDecMode = mustDecMode(cbor.DecOptions{
+		DupMapKey:         cbor.DupMapKeyEnforcedAPF,
+		IndefLength:       cbor.IndefLengthForbidden,
+		TagsMd:            cbor.TagsForbidden,
+		ExtraReturnErrors: cbor.ExtraDecErrorUnknownField,
+		UTF8:              cbor.UTF8RejectInvalid,
+	})
+
+	// storageMinTime and storageMaxTime are the times that Unix nanoseconds
+	// in an int64 hold.
+	storageMinTime = time.Unix(0, math.MinInt64)
+	storageMaxTime = time.Unix(0, math.MaxInt64)
+)
+
+// mustEncMode returns the CBOR encoding mode of the options, which are fixed
+// in the code, so that an error is a programmer error.
+func mustEncMode(opts cbor.EncOptions) cbor.EncMode {
+	mode, err := opts.EncMode()
+	if err != nil {
+		panic(err)
+	}
+	return mode
+}
+
+// mustDecMode returns the CBOR decoding mode of the options, which are fixed
+// in the code, so that an error is a programmer error.
+func mustDecMode(opts cbor.DecOptions) cbor.DecMode {
+	mode, err := opts.DecMode()
+	if err != nil {
+		panic(err)
+	}
+	return mode
+}
+
+// check returns an error for metadata that StorageInfo does not allow.
+func (info *StorageInfo) check() error {
+	for _, t := range []time.Time{info.Created, info.Modified} {
+		if !t.IsZero() && (t.Before(storageMinTime) || t.After(storageMaxTime)) {
+			return fmt.Errorf("%w: time %s out of range", errInvalidStorageInfo, t)
+		}
+	}
+	switch {
+	case !utf8.ValidString(info.Name):
+		return fmt.Errorf("%w: name is not UTF-8", errInvalidStorageInfo)
+	case !utf8.ValidString(info.Path):
+		return fmt.Errorf("%w: path is not UTF-8", errInvalidStorageInfo)
+	case info.Name == "." || info.Name == ".." || strings.ContainsAny(info.Name, "/\\\x00"):
+		// A name that holds a path would let a program that writes the data
+		// under its name write elsewhere.
+		return fmt.Errorf("%w: name %q is not a file name", errInvalidStorageInfo, info.Name)
+	case info.Hash == "" && len(info.Digest) > 0:
+		return fmt.Errorf("%w: digest without hash", errInvalidStorageInfo)
+	case info.Hash != "" && !info.Hash.IsValid():
+		return fmt.Errorf("%w: unknown hash %q", errInvalidStorageInfo, info.Hash)
+	case info.Hash != "" && len(info.Digest) != info.Hash.New().Size():
+		return fmt.Errorf("%w: %s digest of %d bytes", errInvalidStorageInfo, info.Hash, len(info.Digest))
+	}
+	for key, value := range info.Custom {
+		if !utf8.ValidString(key) || !utf8.ValidString(value) {
+			return fmt.Errorf("%w: custom field is not UTF-8", errInvalidStorageInfo)
+		}
+	}
+	return nil
+}
+
+// encodeStorageInfo checks and encodes the metadata, whose zero creation
+// time becomes now; no metadata, for nil, encodes as nothing.
+func encodeStorageInfo(info *StorageInfo, now time.Time) ([]byte, error) {
+	if info == nil {
+		return nil, nil
+	}
+	if err := info.check(); err != nil {
+		return nil, err
+	}
+	created := info.Created
+	if created.IsZero() {
+		created = now
+	}
+	wire := storageInfoWire{
+		Created: unixNano(created),
+		Name:    info.Name,
+		Path:    info.Path,
+		Hash:    string(info.Hash),
+		Digest:  info.Digest,
+		Custom:  info.Custom,
+	}
+	if !info.Modified.IsZero() {
+		wire.Modified = unixNano(info.Modified)
+	}
+	encoded, err := storageInfoEncMode.Marshal(&wire)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidStorageInfo, err)
+	}
+	if len(encoded) > storageMaxInfoSize {
+		return nil, fmt.Errorf("%w: %d bytes encoded, the limit is %d", errInvalidStorageInfo, len(encoded), storageMaxInfoSize)
+	}
+	return encoded, nil
+}
+
+// unixNano returns a pointer to the time's Unix nanoseconds.
+func unixNano(t time.Time) *int64 {
+	ns := t.UnixNano()
+	return &ns
+}
+
+// decodeStorageInfo decodes and checks the metadata of a stream, nil for
+// none. It refuses metadata that a writer does not write: an encoding other
+// than the deterministic one, without a creation time, or that StorageInfo
+// does not allow.
+func decodeStorageInfo(encoded []byte) (*StorageInfo, error) {
+	if len(encoded) == 0 {
+		return nil, nil //nolint:nilnil // nil is no metadata, which is valid.
+	}
+	var wire storageInfoWire
+	if err := storageInfoDecMode.Unmarshal(encoded, &wire); err != nil || wire.Created == nil {
+		return nil, errStorageInfo
+	}
+	info := &StorageInfo{
+		Created: time.Unix(0, *wire.Created).UTC(),
+		Name:    wire.Name,
+		Path:    wire.Path,
+		Hash:    Hash(wire.Hash),
+		Digest:  wire.Digest,
+		Custom:  wire.Custom,
+	}
+	if wire.Modified != nil {
+		info.Modified = time.Unix(0, *wire.Modified).UTC()
+	}
+	if info.check() != nil {
+		return nil, errStorageInfo
+	}
+	// Refuse other encodings of the same metadata, so that each has one.
+	if again, err := storageInfoEncMode.Marshal(&wire); err != nil || !bytes.Equal(again, encoded) {
+		return nil, errStorageInfo
+	}
+	return info, nil
+}
+
+// clone returns a copy of the metadata that shares no memory with it, nil for
+// nil.
+func (info *StorageInfo) clone() *StorageInfo {
+	if info == nil {
+		return nil
+	}
+	c := *info
+	c.Digest = slices.Clone(info.Digest)
+	c.Custom = maps.Clone(info.Custom)
+	return &c
+}
+
 // NewStorageCipher returns a StorageCipher with its key derived from the key
-// maker under the given key context and the cipher type, and cleared once the
-// cipher holds it. Reserve the key context for this cipher. The key maker is
-// used only here. It returns [ErrNotAllowed] for a type that the allow list
-// does not allow (see [SetAllowedSuites]).
-func NewStorageCipher(ct CipherType, km KeyMaker, keyContext string) (StorageCipher, error) {
-	return ct.NewStorage(km, keyContext)
+// maker under the given key context and the cipher type, which becomes the
+// material of a key maker of the same type that derives each stream's key.
+// Reserve the key context for this cipher. The key maker is used only here.
+// Its type must be one crop knows. keyID names the key in the header of every
+// stream that the cipher seals, and the cipher opens only streams with its
+// key ID; with one key, any ID does, such as 0. It returns [ErrNotAllowed] if
+// the allow list does not allow the cipher type or the key maker's type (see
+// [SetAllowedSuites]).
+func NewStorageCipher(ct CipherType, km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
+	return ct.NewStorage(km, keyContext, keyID)
 }
 
 // NewStorage is NewStorageCipher.
-func (ct CipherType) NewStorage(km KeyMaker, keyContext string) (StorageCipher, error) {
+func (ct CipherType) NewStorage(km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
+	return ct.newStorage(km, keyContext, keyID, !fips140.Enabled())
+}
+
+// StorageVersion returns the format version and the key ID of a stream
+// sealed by a StorageCipher from its first two bytes, so that a program that
+// keeps several keys picks the one that opens it. Neither is authenticated
+// until the stream opens. It fails with ErrDecryptionFailed for fewer than two
+// bytes and for a version that crop does not read, for which it returns the
+// version, which tells a newer format.
+func StorageVersion(sealed []byte) (version, keyID uint8, err error) {
+	switch {
+	case len(sealed) < 2:
+		return 0, 0, errStorageFormat
+	case sealed[0] != storageVersion:
+		return sealed[0], 0, errStorageFormat
+	}
+	return sealed[0], sealed[1], nil
+}
+
+// newStorage is NewStorage. If gcmCounter is false, AES-256-GCM seals with
+// random nonces, as Go's FIPS 140 module approves no others from its callers.
+func (ct CipherType) newStorage(km KeyMaker, keyContext string, keyID uint8, gcmCounter bool) (*storageCipher, error) {
 	if err := ct.check(); err != nil {
 		return nil, err
 	}
 	if km == nil {
 		return nil, errMissingKeyMaker
 	}
+	// The cipher makes a key maker of this type for its stream keys: a
+	// refused type must not make one, also not through a key maker made
+	// before the allow list changed.
+	kmt := km.Type()
+	if err := kmt.check(); err != nil {
+		return nil, err
+	}
 
-	key, err := km.DeriveKey(keyContext, ct.String()+" storage", cipherKeySize)
+	material, err := km.DeriveKey(keyContext, ct.String()+" storage", cipherKeySize)
 	if err != nil {
 		return nil, fmt.Errorf("derive key: %w", err)
 	}
-	defer clear(key)
-
-	aead, err := ct.newAEAD(key)
+	// The stream key maker takes the material, and its Burn clears it.
+	streamKeys, err := newKeyMaker(kmt, material)
 	if err != nil {
-		return nil, err
+		clear(material)
+		return nil, fmt.Errorf("make stream key maker: %w", err)
 	}
-	return &storageCipher{cipherType: ct, aead: aead}, nil
+	return &storageCipher{
+		cipherType: ct,
+		keyID:      keyID,
+		gcmCounter: gcmCounter && ct.nonceInMessage(),
+		random:     func(b []byte) { _, _ = rand.Read(b) }, // crypto/rand.Read never returns an error.
+		now:        time.Now,
+		streamKeys: streamKeys,
+	}, nil
 }
 
 // storageCipher implements StorageCipher.
 type storageCipher struct {
 	cipherType CipherType
+	keyID      uint8
+	// gcmCounter is whether AES-256-GCM seals with counter nonces; see
+	// newStorage.
+	gcmCounter bool
+	// random fills salts and the prefixes of counter nonces, and now returns
+	// the time of sealing; the tests fix both.
+	random func([]byte)
+	now    func() time.Time
 
-	lock        sync.Mutex
-	aead        cipher.AEAD
-	sealed      uint64
-	sealedBytes uint64
+	// lock keeps Burn from clearing the key maker while it derives a key.
+	lock       sync.RWMutex
+	streamKeys KeyMaker
 }
 
 func (s *storageCipher) Type() CipherType {
 	return s.cipherType
 }
 
-func (s *storageCipher) Overhead() int {
-	return cipherNonceSize + cipherTagSize
-}
+// burned returns whether Burn was called.
+func (s *storageCipher) burned() bool {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
 
-func (s *storageCipher) Seal(plaintext, additionalData []byte) ([]byte, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	switch {
-	case s.aead == nil:
-		return nil, ErrBurned
-	case len(plaintext) > storageMaxMessageSize:
-		return nil, fmt.Errorf("%w: %d bytes, the limit is %d", errMessageTooLarge, len(plaintext), storageMaxMessageSize)
-	case s.sealed >= storageMaxSeals || s.sealedBytes+uint64(len(plaintext)) > storageMaxBytes:
-		return nil, ErrLimitReached
-	}
-	s.sealed++
-	s.sealedBytes += uint64(len(plaintext))
-
-	sealed := make([]byte, 0, s.Overhead()+len(plaintext))
-	if s.cipherType.nonceInMessage() {
-		// Go's GCM with random nonces draws the nonce and prepends it.
-		return s.aead.Seal(sealed, nil, plaintext, additionalData), nil //nolint:gosec // GCM with random nonces draws the nonce itself.
-	}
-	// Draw the nonce into the start of the output, and seal after it.
-	nonce := sealed[:cipherNonceSize]
-	_, _ = rand.Read(nonce) // crypto/rand.Read never returns an error.
-
-	return s.aead.Seal(nonce, nonce, plaintext, additionalData), nil //nolint:gosec // The nonce comes from crypto/rand, read into it above.
-}
-
-func (s *storageCipher) Open(sealed, additionalData []byte) ([]byte, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	switch {
-	case s.aead == nil:
-		return nil, ErrBurned
-	case len(sealed) < s.Overhead():
-		return nil, errOpenTooShort
-	case len(sealed) > storageMaxMessageSize+s.Overhead():
-		return nil, errOpenTooLong
-	}
-
-	var (
-		plaintext []byte
-		err       error
-	)
-	if s.cipherType.nonceInMessage() {
-		plaintext, err = s.aead.Open(nil, nil, sealed, additionalData)
-	} else {
-		plaintext, err = s.aead.Open(nil, sealed[:cipherNonceSize], sealed[cipherNonceSize:], additionalData)
-	}
-	if err != nil {
-		return nil, ErrDecryptionFailed
-	}
-	return plaintext, nil
+	return s.streamKeys == nil
 }
 
 func (s *storageCipher) Burn() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	s.aead = nil
+	if s.streamKeys != nil {
+		s.streamKeys.Burn()
+		s.streamKeys = nil
+	}
+}
+
+// storageStream seals or opens the chunks of one stream.
+type storageStream struct {
+	// cipher is the cipher that made the stream, whose Burn ends it.
+	cipher *storageCipher
+	// aead holds no state between calls, as Go's AEADs do not, so that
+	// ReadAt may call it concurrently.
+	aead cipher.AEAD
+	// randomNonces is whether aead is Go's GCM with random nonces, which
+	// draws the nonce of a chunk it seals, and takes the nonce of a chunk it
+	// opens from the chunk.
+	randomNonces bool
+	// noncePrefix starts the counter nonces of the chunks that the stream
+	// seals.
+	noncePrefix [storageNoncePrefixSize]byte
+}
+
+// newStream returns the stream with the header, keyed for sealing or for
+// opening.
+func (s *storageCipher) newStream(header, additionalData []byte, seal bool) (*storageStream, error) {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	if s.streamKeys == nil {
+		return nil, ErrBurned
+	}
+	// Each stream has its own key, from its header's random salt, so that no
+	// key seals two streams' chunks, whose nonces would repeat; the key also
+	// binds the additional data, once for all chunks. Another header or other
+	// additional data give another key, with which no chunk opens.
+	key, err := s.streamKeys.DeriveKey(string(header), string(additionalData), cipherKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive stream key: %w", err)
+	}
+	defer clear(key)
+
+	stream := &storageStream{cipher: s}
+	switch {
+	case !s.cipherType.nonceInMessage():
+		stream.aead, err = s.cipherType.newAEAD(key)
+	case seal && s.gcmCounter:
+		stream.aead, err = newCounterGCM(key)
+	default:
+		// Go's GCM with random nonces seals in FIPS 140 mode, and opens in
+		// every mode, as FIPS 140-only mode refuses GCM with nonces from the
+		// caller.
+		stream.aead, err = s.cipherType.newAEAD(key)
+		stream.randomNonces = true
+	}
+	if err != nil {
+		return nil, err
+	}
+	if seal && !stream.randomNonces {
+		// The chunks' indexes make the nonces unique under the stream's key;
+		// the random prefix keeps them apart even if a stream's key ever
+		// repeated.
+		s.random(stream.noncePrefix[:])
+	}
+	return stream, nil
+}
+
+// checkHeader refuses the header of a stream in another format, or sealed
+// under another key ID, whose key the cipher does not hold.
+func (s *storageCipher) checkHeader(header []byte) error {
+	switch {
+	case header[0] != storageVersion:
+		return errStorageFormat
+	case header[1] != s.keyID:
+		return fmt.Errorf("%w: %d, not %d", errStorageKeyID, header[1], s.keyID)
+	}
+	return nil
+}
+
+// storageChunkAD returns the additional data of a chunk: its index and
+// whether it is the last, so that chunks cannot be reordered, and a stream
+// cannot be cut or extended at a chunk boundary.
+func storageChunkAD(index uint64, last bool) [storageADSize]byte {
+	var ad [storageADSize]byte
+	binary.BigEndian.PutUint32(ad[:4], uint32(index)) //nolint:gosec // Indexes are below storageMaxChunks.
+	if last {
+		ad[4] = 1
+	}
+	return ad
+}
+
+// seal appends the chunk with the index, sealed, to dst.
+func (st *storageStream) seal(dst, plaintext []byte, index uint64, last bool) []byte {
+	ad := storageChunkAD(index, last)
+	if st.randomNonces {
+		// Go's GCM with random nonces draws the nonce and prepends it.
+		return st.aead.Seal(dst, nil, plaintext, ad[:]) //nolint:gosec // GCM with random nonces draws the nonce itself.
+	}
+	var nonce [cipherNonceSize]byte
+	copy(nonce[:], st.noncePrefix[:])
+	binary.BigEndian.PutUint32(nonce[storageNoncePrefixSize:], uint32(index)) //nolint:gosec // Indexes are below storageMaxChunks.
+	dst = append(dst, nonce[:]...)
+	return st.aead.Seal(dst, nonce[:], plaintext, ad[:])
+}
+
+// open authenticates and decrypts the sealed chunk with the index, and
+// appends its plaintext to dst.
+func (st *storageStream) open(dst, chunk []byte, index uint64, last bool) ([]byte, error) {
+	// Writers never seal an empty chunk; refuse one, so that each plaintext
+	// has one form.
+	if len(chunk) <= storageChunkOverhead {
+		return nil, errStorageFormat
+	}
+	ad := storageChunkAD(index, last)
+	var (
+		plaintext []byte
+		err       error
+	)
+	if st.randomNonces {
+		plaintext, err = st.aead.Open(dst, nil, chunk, ad[:])
+	} else {
+		plaintext, err = st.aead.Open(dst, chunk[:cipherNonceSize], chunk[cipherNonceSize:], ad[:])
+	}
+	if err != nil {
+		return nil, errStorageChunk
+	}
+	return plaintext, nil
+}
+
+// storageLayout returns the number of chunks and the plaintext size of a
+// stream of size bytes, and false for a size that no stream has.
+func storageLayout(size int64) (chunks, plaintextSize int64, ok bool) {
+	payload := size - storageHeaderSize
+	if payload <= storageChunkOverhead || payload > storageMaxChunks*storageSealedChunkSize {
+		return 0, 0, false
+	}
+	chunks = (payload + storageSealedChunkSize - 1) / storageSealedChunkSize
+	// Every chunk holds a byte at least.
+	if payload-(chunks-1)*storageSealedChunkSize <= storageChunkOverhead {
+		return 0, 0, false
+	}
+	return chunks, payload - chunks*storageChunkOverhead, true
+}
+
+// splitStorageInfo returns the metadata at the start of the plaintext of the
+// first chunk, and the data after it.
+func splitStorageInfo(first []byte) (*StorageInfo, []byte, error) {
+	if len(first) < storageInfoLengthSize {
+		return nil, nil, errStorageInfo
+	}
+	end := storageInfoLengthSize + int(binary.BigEndian.Uint16(first))
+	if end > len(first) {
+		return nil, nil, errStorageInfo
+	}
+	info, err := decodeStorageInfo(first[storageInfoLengthSize:end])
+	if err != nil {
+		return nil, nil, err
+	}
+	return info, first[end:], nil
+}
+
+func (s *storageCipher) Seal(plaintext, additionalData []byte, info *StorageInfo) ([]byte, error) {
+	var sealed bytes.Buffer
+	sealed.Grow(storageHeaderSize + len(plaintext) + (len(plaintext)/storageChunkSize+2)*storageChunkOverhead + 512)
+	w, err := s.NewWriter(&sealed, additionalData, info)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(plaintext); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return sealed.Bytes(), nil
+}
+
+func (s *storageCipher) Open(sealed, additionalData []byte) ([]byte, *StorageInfo, error) {
+	r, err := s.NewReader(bytes.NewReader(sealed), additionalData)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The data is shorter than the stream, so reading it ends at io.EOF; the
+	// buffer is never reallocated, which would leave a copy of the data.
+	plaintext := make([]byte, len(sealed))
+	n, err := io.ReadFull(r, plaintext)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		clear(plaintext)
+		return nil, nil, err
+	}
+	return plaintext[:n], r.Info(), nil
+}
+
+// storageWriter seals the stream written to it, a chunk at a time.
+type storageWriter struct {
+	w io.Writer
+	// cipher is the cipher that made the writer, whose Burn ends it; stream
+	// seals its chunks, until it is closed.
+	cipher *storageCipher
+	stream *storageStream
+	// chunk holds the plaintext of the chunk being filled, and sealed the
+	// chunk being written; both are reused.
+	chunk  []byte
+	sealed []byte
+	index  uint64
+	// err is the writer's final error: once writing failed, or after Close,
+	// it writes nothing more. closed is whether Close completed the stream,
+	// which an error that wraps errStorageWriterClosed does not tell, such as
+	// one of another storage writer that w is.
+	err    error
+	closed bool
+}
+
+func (s *storageCipher) NewWriter(w io.Writer, additionalData []byte, info *StorageInfo) (io.WriteCloser, error) {
+	if s.burned() {
+		return nil, ErrBurned
+	}
+	encoded, err := encodeStorageInfo(info, s.now())
+	if err != nil {
+		return nil, err
+	}
+	return s.newWriter(w, additionalData, encoded)
+}
+
+// newWriter is NewWriter with the encoded metadata, which the tests choose.
+func (s *storageCipher) newWriter(w io.Writer, additionalData, encodedInfo []byte) (*storageWriter, error) {
+	if w == nil {
+		return nil, errors.New("missing writer")
+	}
+	header := make([]byte, storageHeaderSize)
+	header[0] = storageVersion
+	header[1] = s.keyID
+	s.random(header[2:])
+	stream, err := s.newStream(header, additionalData, true)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(header); err != nil {
+		return nil, fmt.Errorf("write header: %w", err)
+	}
+
+	chunk := make([]byte, 0, storageChunkSize)
+	chunk = binary.BigEndian.AppendUint16(chunk, uint16(len(encodedInfo))) //nolint:gosec // At most storageMaxInfoSize.
+	chunk = append(chunk, encodedInfo...)
+	return &storageWriter{w: w, cipher: s, stream: stream, chunk: chunk}, nil
+}
+
+func (sw *storageWriter) Write(p []byte) (int, error) {
+	sw.checkBurned()
+	var n int
+	for len(p) > 0 {
+		if sw.err != nil {
+			return n, sw.err
+		}
+		if len(sw.chunk) == storageChunkSize {
+			// More plaintext follows, so the full chunk is not the last.
+			sw.flush(false)
+			continue
+		}
+		k := copy(sw.chunk[len(sw.chunk):storageChunkSize], p)
+		sw.chunk = sw.chunk[:len(sw.chunk)+k]
+		p = p[k:]
+		n += k
+	}
+	return n, sw.err
+}
+
+// flush seals the chunk and writes it; it sets err if that fails.
+func (sw *storageWriter) flush(last bool) {
+	switch {
+	case sw.cipher.burned():
+		sw.err = ErrBurned
+	case !last && sw.index == storageMaxChunks-1:
+		// Another chunk follows, past the last index.
+		sw.err = fmt.Errorf("%w: a stream holds at most 256 TiB", errMessageTooLarge)
+	default:
+		sw.sealed = sw.stream.seal(sw.sealed[:0], sw.chunk, sw.index, last)
+		clear(sw.chunk)
+		sw.chunk = sw.chunk[:0]
+		sw.index++
+		if _, err := sw.w.Write(sw.sealed); err != nil {
+			sw.err = fmt.Errorf("write chunk: %w", err)
+		}
+	}
+	if sw.err != nil {
+		sw.fail(sw.err)
+	}
+}
+
+// fail ends the writer with err, and clears the plaintext it holds.
+func (sw *storageWriter) fail(err error) {
+	sw.err = err
+	clear(sw.chunk)
+	sw.stream = nil
+}
+
+// checkBurned ends the writer with ErrBurned after Burn, whatever error ended
+// it before, so that every later call fails with ErrBurned.
+func (sw *storageWriter) checkBurned() {
+	if !errors.Is(sw.err, ErrBurned) && sw.cipher.burned() {
+		sw.fail(ErrBurned)
+	}
+}
+
+func (sw *storageWriter) Close() error {
+	// Burn cannot undo a complete stream, so a later Close cannot fail.
+	if sw.closed {
+		return nil
+	}
+	sw.checkBurned()
+	if sw.err != nil {
+		return sw.err
+	}
+	sw.flush(true)
+	if sw.err != nil {
+		return sw.err
+	}
+	sw.stream = nil
+	sw.closed = true
+	sw.err = errStorageWriterClosed
+	return nil
+}
+
+// storageReader opens the stream it reads, a chunk at a time.
+type storageReader struct {
+	r io.Reader
+	// cipher is the cipher that made the reader, whose Burn ends it; stream
+	// opens its chunks, until the last.
+	cipher *storageCipher
+	stream *storageStream
+	info   *StorageInfo
+	// sealed holds the chunk being read and the byte after it, which tells
+	// that the chunk is not the last; carried is whether that byte, read
+	// with the chunk before, is at the start of sealed.
+	sealed  []byte
+	carried bool
+	// plaintext holds the opened chunk, and unread what of its data Read has
+	// not returned yet.
+	plaintext []byte
+	unread    []byte
+	index     uint64
+	// err is the reader's final error, io.EOF after the last chunk.
+	err error
+}
+
+func (s *storageCipher) NewReader(r io.Reader, additionalData []byte) (StorageReader, error) {
+	if s.burned() {
+		return nil, ErrBurned
+	}
+	if r == nil {
+		return nil, errors.New("missing reader")
+	}
+	header := make([]byte, storageHeaderSize)
+	if _, err := io.ReadFull(r, header); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, errStorageFormat
+		}
+		return nil, fmt.Errorf("read header: %w", err)
+	}
+	if err := s.checkHeader(header); err != nil {
+		return nil, err
+	}
+	stream, err := s.newStream(header, additionalData, false)
+	if err != nil {
+		return nil, err
+	}
+
+	sr := &storageReader{
+		r:         r,
+		cipher:    s,
+		stream:    stream,
+		sealed:    make([]byte, storageSealedChunkSize+1),
+		plaintext: make([]byte, 0, storageChunkSize),
+	}
+	// Open the first chunk, which holds the metadata, so that Info returns
+	// authenticated metadata only.
+	sr.next()
+	if sr.err != nil && sr.err != io.EOF { //nolint:errorlint // next sets io.EOF itself.
+		return nil, sr.err
+	}
+	sr.info, sr.unread, err = splitStorageInfo(sr.unread)
+	if err != nil {
+		sr.fail(err)
+		return nil, err
+	}
+	return sr, nil
+}
+
+func (sr *storageReader) Info() *StorageInfo {
+	return sr.info.clone()
+}
+
+func (sr *storageReader) Read(p []byte) (int, error) {
+	if !errors.Is(sr.err, ErrBurned) && sr.cipher.burned() {
+		sr.fail(ErrBurned)
+	}
+	for len(sr.unread) == 0 {
+		if sr.err != nil {
+			// The reader returned all plaintext it will: clear it.
+			clear(sr.plaintext[:cap(sr.plaintext)])
+			return 0, sr.err
+		}
+		sr.next()
+	}
+	n := copy(p, sr.unread)
+	sr.unread = sr.unread[n:]
+	return n, nil
+}
+
+// next reads, authenticates and decrypts the next chunk into unread; it sets
+// err if that fails, and to io.EOF after the last chunk.
+func (sr *storageReader) next() {
+	start := 0
+	if sr.carried {
+		start = 1
+	}
+	n, err := io.ReadFull(sr.r, sr.sealed[start:])
+	n += start
+	var last bool
+	switch {
+	case err == nil:
+		// A byte follows the chunk, so it is not the last.
+		n = storageSealedChunkSize
+	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+		last = true
+	default:
+		sr.fail(fmt.Errorf("read chunk: %w", err))
+		return
+	}
+	// A stream of more chunks than indexes would repeat an index.
+	if sr.index >= storageMaxChunks {
+		sr.fail(errStorageFormat)
+		return
+	}
+
+	plaintext, err := sr.stream.open(sr.plaintext[:0], sr.sealed[:n], sr.index, last)
+	if err != nil {
+		sr.fail(err)
+		return
+	}
+	sr.unread = plaintext
+	sr.index++
+	if last {
+		sr.err = io.EOF
+		sr.stream = nil
+		return
+	}
+	sr.sealed[0] = sr.sealed[storageSealedChunkSize]
+	sr.carried = true
+}
+
+// fail ends the reader with err, and clears the plaintext it holds.
+func (sr *storageReader) fail(err error) {
+	sr.err = err
+	sr.stream = nil
+	clear(sr.plaintext[:cap(sr.plaintext)])
+	sr.unread = nil
+}
+
+// storageReaderAt opens the chunks of a stream that ReadAt reads.
+type storageReaderAt struct {
+	r      io.ReaderAt
+	stream *storageStream
+	info   *StorageInfo
+	size   int64
+	chunks int64
+	// dataStart is where the data starts in the plaintext of the stream,
+	// after the metadata, and plaintextEnd where that plaintext ends.
+	dataStart    int64
+	plaintextEnd int64
+}
+
+func (s *storageCipher) NewReaderAt(r io.ReaderAt, size int64, additionalData []byte) (StorageReaderAt, error) {
+	if s.burned() {
+		return nil, ErrBurned
+	}
+	if r == nil {
+		return nil, errors.New("missing reader")
+	}
+	chunks, plaintextSize, ok := storageLayout(size)
+	if !ok {
+		return nil, errStorageFormat
+	}
+	header := make([]byte, storageHeaderSize)
+	if err := readFullAt(r, header, 0); err != nil {
+		return nil, err
+	}
+	if err := s.checkHeader(header); err != nil {
+		return nil, err
+	}
+	stream, err := s.newStream(header, additionalData, false)
+	if err != nil {
+		return nil, err
+	}
+
+	ra := &storageReaderAt{r: r, stream: stream, size: size, chunks: chunks, plaintextEnd: plaintextSize}
+	sealedBuf, plaintextBuf := make([]byte, storageSealedChunkSize), make([]byte, 0, storageChunkSize)
+	defer clear(plaintextBuf[:cap(plaintextBuf)])
+	first, err := ra.openChunk(0, sealedBuf, plaintextBuf)
+	if err != nil {
+		return nil, err
+	}
+	info, data, err := splitStorageInfo(first)
+	if err != nil {
+		return nil, err
+	}
+	ra.info, ra.dataStart = info, int64(len(first)-len(data))
+	// Open the last chunk, which authenticates the size: no chunk before it
+	// is flagged as the last, so a stream cut or extended at a chunk boundary
+	// fails here.
+	if chunks > 1 {
+		if _, err := ra.openChunk(chunks-1, sealedBuf, plaintextBuf); err != nil {
+			return nil, err
+		}
+	}
+	return ra, nil
+}
+
+// readFullAt reads len(p) bytes at off of r. A source that ends before fails
+// with ErrDecryptionFailed, as the stream is shorter than its size.
+func readFullAt(r io.ReaderAt, p []byte, off int64) error {
+	n, err := r.ReadAt(p, off)
+	switch {
+	case n == len(p):
+		// ReadAt may return io.EOF with the last bytes of the source.
+		return nil
+	case err == nil || errors.Is(err, io.EOF):
+		return errStorageTruncated
+	default:
+		return fmt.Errorf("read: %w", err)
+	}
+}
+
+// openChunk reads, authenticates and decrypts the chunk with the index, into
+// the buffers.
+func (ra *storageReaderAt) openChunk(index int64, sealedBuf, plaintextBuf []byte) ([]byte, error) {
+	off := storageHeaderSize + index*storageSealedChunkSize
+	chunk := sealedBuf[:min(off+storageSealedChunkSize, ra.size)-off]
+	if err := readFullAt(ra.r, chunk, off); err != nil {
+		return nil, err
+	}
+	return ra.stream.open(plaintextBuf[:0], chunk, uint64(index), index == ra.chunks-1) //nolint:gosec // Indexes are not negative.
+}
+
+func (ra *storageReaderAt) Info() *StorageInfo {
+	return ra.info.clone()
+}
+
+func (ra *storageReaderAt) Size() int64 {
+	return ra.plaintextEnd - ra.dataStart
+}
+
+func (ra *storageReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if ra.stream.cipher.burned() {
+		return 0, ErrBurned
+	}
+	switch {
+	case off < 0:
+		return 0, errors.New("negative offset")
+	case off >= ra.Size() && len(p) > 0:
+		// Also keeps the position below from overflowing.
+		return 0, io.EOF
+	}
+
+	sealedBuf := make([]byte, storageSealedChunkSize)
+	plaintextBuf := make([]byte, 0, storageChunkSize)
+	defer clear(plaintextBuf[:cap(plaintextBuf)])
+	var n int
+	// pos is the position in the plaintext of the stream, after the
+	// metadata.
+	for pos := ra.dataStart + off; n < len(p) && pos < ra.plaintextEnd; {
+		index := pos / storageChunkSize
+		plaintext, err := ra.openChunk(index, sealedBuf, plaintextBuf)
+		if err != nil {
+			return n, err
+		}
+		k := copy(p[n:], plaintext[pos-index*storageChunkSize:])
+		n += k
+		pos += int64(k)
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
 }
