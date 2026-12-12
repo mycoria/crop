@@ -216,6 +216,10 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 - Use table-driven subtests, call `t.Parallel()` in every test and subtest — except in the
   tests that change the process-wide allow list, which Go then runs before any parallel
   test, and which restore it — and put new shared helpers in `helpers_test.go`. Tests use only the standard library's `testing` package.
+- A table whose cases are steps in order on one shared object, such as a sequence checker,
+  a session cipher or a stream writer, stays a plain loop: running such steps as parallel
+  subtests would make them race or test nothing. Its test's doc comment says so, e.g. "The
+  steps run in order on one checker."
 - A test's doc comment states the invariant it guards and the failure it prevents, in the
   present tense — not the story of the bug that led to it.
 - New code that parses or verifies untrusted input gets a fuzz target; `scripts/fuzz.sh` picks
