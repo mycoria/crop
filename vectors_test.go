@@ -1011,27 +1011,27 @@ var storageCipherVectors = []struct {
 		ct:        CipherTypeAES256GCM,
 		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000000000dfcb3d412f164a041492076de8bf9ae175ef8ee2fdc21048f52fcb882499166b3642b9fe4",
 		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f573cf40d5717f7475ca970d806ceec047b033895d9abdd587b62fdc04986313d964b69d21820c98727b8a53abffbbe6b50",
-		twoChunks: "1eae602747b8bec50269fb64e83b0730a895b8607ba0458e6083505d20fb8ba7",
+		twoChunks: "737675fe03e58ebf2585e30c07d7d299b68d44bea1a04175c591a64e40f48e00",
 	},
 	{
 		kmt:       KeyMakerTypeBLAKE3,
 		ct:        CipherTypeChaCha20Poly1305,
 		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000c8558fd98590a98f26fd3e87e2b792255de62c9638502e029efdf396eabc65e6828e2786b7",
-		twoChunks: "8c06276c37be3f0adddc5814687fb7aa49681044dfa26ef549a8951b77144ea1",
+		twoChunks: "6fc220a78d15dfe58fbfc4bafa130c6d8f2ecccfdb2eefc25d3c5bc90b8793af",
 	},
 	{
 		kmt:       KeyMakerTypeHKDFSHA512,
 		ct:        CipherTypeAES256GCM,
 		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000000008877b2435a5ef335ef8b8a13f3c4b88d7be711e107f02e756a2d4c2a0427785015e8f968c5",
 		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2a08b2d449bb4e7cda37b293a8d1d671c971eaf444eafd04ef82d440e7bcf1506f00411dcd99bdb13f8a443b64fccd8134",
-		twoChunks: "aa967d8916e7b4ab3ce3ff7a178067d723dd99104d95b3353c224dcddd534404",
+		twoChunks: "63bf99cbc5f65b420665c0ea40a381263e0efb3cd839db25904c28357ef40069",
 		info:      "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526270000000088e476555d4fa02efda6b433dfe4ab9f70e508eb1fc747fc9ff973b9df599b72f403e4270a4f4dd8b3020a9d4728fcf4c0db0bf723805eaa715d0521145ad9fc12fc09148ed09b8a29a054bc57fb3bf8c511cb10f2fb98e6260e73ec7cadf82a6c89f80b69f6b2df0f7b6b263ebddd84984826480163ce9d0038bf89f07c1542f87fabfa77071f9c61c0cb6a8e7131f079dc16faa5ac4404d972db97dc92d398a94f6abcab66553245338fb75765fc15b63eeab84b39b27b",
 	},
 	{
 		kmt:       KeyMakerTypeHKDFSHA512,
 		ct:        CipherTypeChaCha20Poly1305,
 		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000b5ec369831205a649781c8a8395abffdefb8bc54f3e398e1fdc69c1960dad16398d7a7f33e",
-		twoChunks: "f1346ed0c21c53284fc1a24623bf436330c030851ac0371ab2560dbca704d85b",
+		twoChunks: "f2dd9192eb3c3c275998d4f42edfc49c367eb668ece584d7078e9987654cb6cc",
 	},
 }
 
@@ -1095,7 +1095,7 @@ func TestVectors_StorageCipher(t *testing.T) {
 		if sealed := seal([]byte("crop storage vector"), nil); !bytes.Equal(sealed, mustHex(t, v.short)) {
 			t.Fatalf("%s %s: vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, v.short)
 		}
-		if digest := sha256.Sum256(seal(storagePlaintext(storageChunkSize+1), nil)); !bytes.Equal(digest[:], mustHex(t, v.twoChunks)) {
+		if digest := sha256.Sum256(seal(storagePlaintext(65_537), nil)); !bytes.Equal(digest[:], mustHex(t, v.twoChunks)) {
 			t.Fatalf("%s %s: two-chunk vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, digest, v.twoChunks)
 		}
 		if v.info != "" {

@@ -73,19 +73,25 @@ const (
 	// key ID and a 32-byte random salt, from which each stream gets its own
 	// key.
 	storageHeaderSize = 1 + 1 + 32
-	// storageChunkSize is the plaintext of every chunk of a stream but the
-	// last, which holds 1 to storageChunkSize bytes.
-	storageChunkSize = 64 << 10
+	// storageBlockSize is the size of the blocks of a stream: block 0 holds
+	// the header and chunk 0, block i chunk i, and every block but the last
+	// is full. It is a power of two, so that block i starts at
+	// i × storageBlockSize, aligned to the disk sectors, file system blocks
+	// and memory pages of up to 64 KiB, as unbuffered I/O needs.
+	storageBlockSize = 64 << 10
 	// storageChunkOverhead is what sealing adds to a chunk: its nonce and
 	// tag.
 	storageChunkOverhead = cipherNonceSize + cipherTagSize
-	// storageSealedChunkSize is the size of a sealed chunk of
-	// storageChunkSize bytes.
-	storageSealedChunkSize = storageChunkSize + storageChunkOverhead
-	// storageMaxChunks bounds the chunks of a stream, 256 TiB, as the
-	// additional data holds a chunk's index in 32 bits. With random nonces, as
-	// in FIPS 140 mode, it is also the 2³² messages that NIST SP 800-38D (8.3)
-	// allows a key with random 96-bit nonces.
+	// storageChunkSize is the plaintext of a chunk that fills its block, and
+	// storageFirstChunkSize that of chunk 0, whose block holds the header too.
+	// Every chunk but the last fills its block; the last holds 1 byte up to
+	// that.
+	storageChunkSize      = storageBlockSize - storageChunkOverhead
+	storageFirstChunkSize = storageChunkSize - storageHeaderSize
+	// storageMaxChunks bounds the chunks of a stream to 2³² blocks, 256 TiB,
+	// as the additional data holds a chunk's index in 32 bits. With random
+	// nonces, as in FIPS 140 mode, it is also the 2³² messages that NIST SP
+	// 800-38D (8.3) allows a key with random 96-bit nonces.
 	storageMaxChunks = 1 << 32
 	// storageADSize is the size of a chunk's additional data: its index and
 	// whether it is the last.
@@ -97,7 +103,7 @@ const (
 	storageInfoLengthSize = 2
 	// storageMaxInfoSize bounds the encoded metadata of a stream, so that it
 	// and its length fit into the first chunk, which a reader opens first.
-	storageMaxInfoSize = storageChunkSize - storageInfoLengthSize
+	storageMaxInfoSize = storageFirstChunkSize - storageInfoLengthSize
 )
 
 // IsValid returns whether this cipher type is supported.
@@ -844,13 +850,20 @@ func (s *sessionCipher) Burn() {
 
 // StorageCipher encrypts data at rest, such as private keys or backups, as a
 // stream of chunks that it seals and opens one at a time, so that sealing or
-// opening data of any size, up to 256 TiB, takes about 128 KiB of memory: a
+// opening data of any size below 256 TiB takes about 128 KiB of memory: a
 // chunk's plaintext and its sealed form. Seal and Open seal and open a stream
 // held in memory, NewWriter, NewReader and NewReaderAt stream it, and all
 // write and read the same format:
 //
+//	block 0: header ‖ chunk 0
+//	block i: chunk i
 //	header:  version (0x01) ‖ key ID (1 byte) ‖ salt (32 bytes from crypto/rand)
-//	chunk i: nonce (12 bytes) ‖ ciphertext ‖ tag (16 bytes)
+//	chunk:   nonce (12 bytes) ‖ ciphertext ‖ tag (16 bytes)
+//
+// Every block is 64 KiB but the last, which is shorter, so that block i starts
+// at i × 64 KiB: the blocks line up with the disk sectors, file system blocks
+// and memory pages of up to 64 KiB, and a program can read them with
+// unbuffered I/O, such as O_DIRECT, which needs that alignment.
 //
 // The key ID is the cipher's, which the program chose, so that a program
 // that keeps several keys, such as during a key rotation, finds the one that
@@ -859,19 +872,21 @@ func (s *sessionCipher) Burn() {
 //
 // The chunks seal the stream's plaintext, which starts with its metadata,
 // StorageInfo: its length (2 bytes, big-endian), then the metadata as a CBOR
-// map, or nothing in a stream without metadata, then the data. Every chunk holds 64 KiB of that plaintext but the last,
-// which holds 1 byte to 64 KiB. Each stream has its own key, derived from the
-// cipher's key with the header and the additional data, so that no key seals
-// the chunks of two streams. Each chunk authenticates its index and whether it
-// is the last as additional data (4 bytes, big-endian, then 1 or 0), so that a
-// stream whose chunks were changed, reordered, removed or added, or that was
-// cut or extended, fails to open. The writer makes each nonce of 8 random
-// bytes, drawn once per stream, and the chunk's index, as SP 800-38D, section
-// 8.2.1, describes, and in Go's FIPS 140 mode, which approves no nonces from
-// crop, of 12 random bytes; the reader opens both alike. A stream adds 34
-// bytes, 28 bytes per chunk and its metadata: 64 bytes to data of up to
-// 65 534 bytes without metadata. Data may be empty: its stream is the header
-// and one chunk, which holds the metadata.
+// map, or nothing in a stream without metadata, then the data. Every chunk but
+// the last fills its block: chunk 0 holds 65 474 bytes of that plaintext,
+// which its block leaves after the header, and every other chunk 65 508 bytes.
+// The last chunk holds 1 byte up to that. Each stream has its own key, derived
+// from the cipher's key with the header and the additional data, so that no
+// key seals the chunks of two streams. Each chunk authenticates its index and
+// whether it is the last as additional data (4 bytes, big-endian, then 1 or
+// 0), so that a stream whose chunks were changed, reordered, removed or added,
+// or that was cut or extended, fails to open. The writer makes each nonce of 8
+// random bytes, drawn once per stream, and the chunk's index, as SP 800-38D,
+// section 8.2.1, describes, and in Go's FIPS 140 mode, which approves no
+// nonces from crop, of 12 random bytes; the reader opens both alike. A stream
+// adds 34 bytes, 28 bytes per chunk and its metadata: 64 bytes to data of up
+// to 65 472 bytes without metadata. Data may be empty: its stream is the
+// header and one chunk, which holds the metadata.
 //
 // Its methods are safe for concurrent use. The writers and readers that it
 // makes are not, but for the StorageReaderAt.
@@ -961,7 +976,7 @@ type StorageReaderAt interface {
 
 // StorageInfo is the metadata of a sealed stream, which a StorageCipher seals
 // with it, at the start of its plaintext: it is as confidential as the data,
-// and the stream's first chunk holds it. Its encoding takes at most 65 534
+// and the stream's first chunk holds it. Its encoding takes at most 65 472
 // bytes. Every field is optional; crop stores them as given, and checks only
 // what their comments say. A stream sealed without metadata, for a nil
 // *StorageInfo, opens with nil, so that sealing what a stream opened with
@@ -1394,16 +1409,24 @@ func (st *storageStream) open(dst, chunk []byte, index uint64, last bool) ([]byt
 // storageLayout returns the number of chunks and the plaintext size of a
 // stream of size bytes, and false for a size that no stream has.
 func storageLayout(size int64) (chunks, plaintextSize int64, ok bool) {
-	payload := size - storageHeaderSize
-	if payload <= storageChunkOverhead || payload > storageMaxChunks*storageSealedChunkSize {
+	// Every chunk holds a byte at least, also chunk 0 after the header.
+	if size <= storageHeaderSize+storageChunkOverhead || size > storageMaxChunks*storageBlockSize {
 		return 0, 0, false
 	}
-	chunks = (payload + storageSealedChunkSize - 1) / storageSealedChunkSize
-	// Every chunk holds a byte at least.
-	if payload-(chunks-1)*storageSealedChunkSize <= storageChunkOverhead {
+	chunks = (size + storageBlockSize - 1) / storageBlockSize
+	if size-(chunks-1)*storageBlockSize <= storageChunkOverhead {
 		return 0, 0, false
 	}
-	return chunks, payload - chunks*storageChunkOverhead, true
+	return chunks, size - storageHeaderSize - chunks*storageChunkOverhead, true
+}
+
+// storageChunkCap returns the plaintext of the chunk with the index when it
+// fills its block: block 0 holds the header too.
+func storageChunkCap(index uint64) int {
+	if index == 0 {
+		return storageFirstChunkSize
+	}
+	return storageChunkSize
 }
 
 // splitStorageInfo returns the metadata at the start of the plaintext of the
@@ -1516,12 +1539,13 @@ func (sw *storageWriter) Write(p []byte) (int, error) {
 		if sw.err != nil {
 			return n, sw.err
 		}
-		if len(sw.chunk) == storageChunkSize {
+		full := storageChunkCap(sw.index)
+		if len(sw.chunk) == full {
 			// More plaintext follows, so the full chunk is not the last.
 			sw.flush(false)
 			continue
 		}
-		k := copy(sw.chunk[len(sw.chunk):storageChunkSize], p)
+		k := copy(sw.chunk[len(sw.chunk):full], p)
 		sw.chunk = sw.chunk[:len(sw.chunk)+k]
 		p = p[k:]
 		n += k
@@ -1633,7 +1657,7 @@ func (s *storageCipher) NewReader(r io.Reader, additionalData []byte) (StorageRe
 		r:         r,
 		cipher:    s,
 		stream:    stream,
-		sealed:    make([]byte, storageSealedChunkSize+1),
+		sealed:    make([]byte, storageBlockSize+1),
 		plaintext: make([]byte, 0, storageChunkSize),
 	}
 	// Open the first chunk, which holds the metadata, so that Info returns
@@ -1678,13 +1702,14 @@ func (sr *storageReader) next() {
 	if sr.carried {
 		start = 1
 	}
-	n, err := io.ReadFull(sr.r, sr.sealed[start:])
+	full := storageChunkCap(sr.index) + storageChunkOverhead
+	n, err := io.ReadFull(sr.r, sr.sealed[start:full+1])
 	n += start
 	var last bool
 	switch {
 	case err == nil:
 		// A byte follows the chunk, so it is not the last.
-		n = storageSealedChunkSize
+		n = full
 	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
 		last = true
 	default:
@@ -1709,7 +1734,7 @@ func (sr *storageReader) next() {
 		sr.stream = nil
 		return
 	}
-	sr.sealed[0] = sr.sealed[storageSealedChunkSize]
+	sr.sealed[0] = sr.sealed[full]
 	sr.carried = true
 }
 
@@ -1758,7 +1783,7 @@ func (s *storageCipher) NewReaderAt(r io.ReaderAt, size int64, additionalData []
 	}
 
 	ra := &storageReaderAt{r: r, stream: stream, size: size, chunks: chunks, plaintextEnd: plaintextSize}
-	sealedBuf, plaintextBuf := make([]byte, storageSealedChunkSize), make([]byte, 0, storageChunkSize)
+	sealedBuf, plaintextBuf := make([]byte, storageBlockSize), make([]byte, 0, storageChunkSize)
 	defer clear(plaintextBuf[:cap(plaintextBuf)])
 	first, err := ra.openChunk(0, sealedBuf, plaintextBuf)
 	if err != nil {
@@ -1798,8 +1823,11 @@ func readFullAt(r io.ReaderAt, p []byte, off int64) error {
 // openChunk reads, authenticates and decrypts the chunk with the index, into
 // the buffers.
 func (ra *storageReaderAt) openChunk(index int64, sealedBuf, plaintextBuf []byte) ([]byte, error) {
-	off := storageHeaderSize + index*storageSealedChunkSize
-	chunk := sealedBuf[:min(off+storageSealedChunkSize, ra.size)-off]
+	// Chunk i fills block i, which starts at i × storageBlockSize, but for
+	// the header at the start of block 0.
+	block := index * storageBlockSize
+	off := max(block, storageHeaderSize)
+	chunk := sealedBuf[:min(block+storageBlockSize, ra.size)-off]
 	if err := readFullAt(ra.r, chunk, off); err != nil {
 		return nil, err
 	}
@@ -1826,19 +1854,21 @@ func (ra *storageReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 
-	sealedBuf := make([]byte, storageSealedChunkSize)
+	sealedBuf := make([]byte, storageBlockSize)
 	plaintextBuf := make([]byte, 0, storageChunkSize)
 	defer clear(plaintextBuf[:cap(plaintextBuf)])
 	var n int
 	// pos is the position in the plaintext of the stream, after the
-	// metadata.
+	// metadata. Counted with the header, which takes the place of plaintext
+	// in block 0, chunk i's plaintext ends at (i+1) × storageChunkSize.
 	for pos := ra.dataStart + off; n < len(p) && pos < ra.plaintextEnd; {
-		index := pos / storageChunkSize
+		index := (pos + storageHeaderSize) / storageChunkSize
 		plaintext, err := ra.openChunk(index, sealedBuf, plaintextBuf)
 		if err != nil {
 			return n, err
 		}
-		k := copy(p[n:], plaintext[pos-index*storageChunkSize:])
+		start := max(index*storageChunkSize-storageHeaderSize, 0)
+		k := copy(p[n:], plaintext[pos-start:])
 		n += k
 		pos += int64(k)
 	}

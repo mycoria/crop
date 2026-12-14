@@ -989,7 +989,7 @@ func TestRestoreSeq(t *testing.T) {
 
 // storageInFirst is how many bytes of data the first chunk of a stream
 // without metadata holds: all but the metadata's length.
-const storageInFirst = storageChunkSize - storageInfoLengthSize
+const storageInFirst = storageFirstChunkSize - storageInfoLengthSize
 
 // storageSizes are data sizes around the chunk boundaries of a stream without
 // metadata: empty, one byte, a full first chunk and a byte less or more, two
@@ -1000,7 +1000,9 @@ var storageSizes = []int{0, 1, storageInFirst - 1, storageInFirst, storageInFirs
 // data with metadata of infoSize bytes encoded.
 func storageSealedSize(size, infoSize int) int {
 	plaintext := storageInfoLengthSize + infoSize + size
-	chunks := (plaintext + storageChunkSize - 1) / storageChunkSize
+	// Counted with the header, which takes the place of plaintext in block 0,
+	// every chunk but the last holds storageChunkSize bytes.
+	chunks := (storageHeaderSize + plaintext + storageChunkSize - 1) / storageChunkSize
 	return storageHeaderSize + chunks*storageChunkOverhead + plaintext
 }
 
@@ -1476,17 +1478,17 @@ func TestStorageCipher_Tamper(t *testing.T) {
 
 			sc := newStorageCipher(t, ct)
 			ad := []byte("item-1")
-			sealed, err := sc.Seal(storagePlaintext(2*storageChunkSize+100), ad, nil)
+			sealed, err := sc.Seal(storagePlaintext(3*storageChunkSize+100), ad, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			header := sealed[:storageHeaderSize]
 			chunk := func(i int) []byte {
-				start := storageHeaderSize + i*storageSealedChunkSize
-				return sealed[start:min(start+storageSealedChunkSize, len(sealed))]
+				block := i * storageBlockSize
+				return sealed[max(block, storageHeaderSize):min(block+storageBlockSize, len(sealed))]
 			}
 			encoded := encodedStorageInfo(t, nil)
-			full := storageFirstChunk(encoded, storagePlaintext(storageChunkSize-storageInfoLengthSize-len(encoded)))
+			full := storageFirstChunk(encoded, storagePlaintext(storageFirstChunkSize-storageInfoLengthSize-len(encoded)))
 
 			for name, tc := range map[string]struct {
 				sealed, ad []byte
@@ -1497,17 +1499,17 @@ func TestStorageCipher_Tamper(t *testing.T) {
 				"salt":                              {flipped(sealed, 2), ad},
 				"nonce":                             {flipped(sealed, storageHeaderSize), ad},
 				"ciphertext":                        {flipped(sealed, storageHeaderSize+cipherNonceSize), ad},
-				"tag":                               {flipped(sealed, storageHeaderSize+storageSealedChunkSize-1), ad},
+				"tag":                               {flipped(sealed, storageBlockSize-1), ad},
 				"tag of the last chunk":             {flipped(sealed, len(sealed)-1), ad},
-				"chunks swapped":                    {slices.Concat(header, chunk(1), chunk(0), chunk(2)), ad},
-				"chunk dropped":                     {slices.Concat(header, chunk(0), chunk(2)), ad},
-				"chunk repeated":                    {slices.Concat(header, chunk(0), chunk(0), chunk(1), chunk(2)), ad},
-				"cut at a chunk boundary":           {slices.Concat(header, chunk(0), chunk(1)), ad},
+				"chunks swapped":                    {slices.Concat(header, chunk(0), chunk(2), chunk(1), chunk(3)), ad},
+				"chunk dropped":                     {slices.Concat(header, chunk(0), chunk(2), chunk(3)), ad},
+				"chunk repeated":                    {slices.Concat(header, chunk(0), chunk(1), chunk(1), chunk(2), chunk(3)), ad},
+				"cut at a chunk boundary":           {slices.Concat(header, chunk(0), chunk(1), chunk(2)), ad},
 				"cut inside a chunk":                {sealed[:len(sealed)-1], ad},
 				"cut inside the header":             {sealed[:storageHeaderSize-1], ad},
 				"header only":                       {header, ad},
 				"extended by a byte":                {slices.Concat(sealed, []byte{0}), ad},
-				"extended by a chunk":               {slices.Concat(sealed, chunk(0)), ad},
+				"extended by a chunk":               {slices.Concat(sealed, chunk(1)), ad},
 				"empty last chunk after a full one": {sealStorageChunks(t, sc, ad, full, nil), ad},
 				"empty":                             {nil, ad},
 			} {
@@ -1544,7 +1546,7 @@ func TestStorageCipher_PartialReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			first := flipped(sealed, storageHeaderSize+cipherNonceSize)
-			second := flipped(sealed, storageHeaderSize+storageSealedChunkSize+cipherNonceSize)
+			second := flipped(sealed, storageBlockSize+cipherNonceSize)
 
 			if _, err := sc.NewReader(bytes.NewReader(first), ad); !errors.Is(err, ErrDecryptionFailed) {
 				t.Fatalf("NewReader with a changed first chunk: %v", err)
@@ -1594,6 +1596,45 @@ func (f failingReaderAt) ReadAt([]byte, int64) (int, error) {
 	return 0, io.EOF
 }
 
+// TestStorageCipher_Blocks checks that a stream is made of blocks of 64 KiB:
+// data that fills k blocks seals to k × 64 KiB, a byte more starts block k,
+// and block i starts with chunk i's nonce, which ends in its index, so that
+// programs can read the blocks at offsets aligned to disk sectors.
+func TestStorageCipher_Blocks(t *testing.T) {
+	t.Parallel()
+
+	const block = 64 << 10
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			sc := newStorageCipher(t, ct)
+			for blocks := 1; blocks <= 3; blocks++ {
+				for _, more := range []int{0, 1} {
+					sealed, err := sc.Seal(storagePlaintext(storageInFirst+(blocks-1)*storageChunkSize+more), nil, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := blocks * block
+					if more > 0 {
+						want += storageChunkOverhead + 1
+					}
+					if len(sealed) != want {
+						t.Fatalf("%d full blocks and %d bytes more sealed into %d bytes, want %d", blocks, more, len(sealed), want)
+					}
+					prefix := sealed[storageHeaderSize : storageHeaderSize+storageNoncePrefixSize]
+					for i := 1; i < blocks+more; i++ {
+						nonce := sealed[i*block : i*block+cipherNonceSize]
+						if !bytes.Equal(nonce[:storageNoncePrefixSize], prefix) || binary.BigEndian.Uint32(nonce[storageNoncePrefixSize:]) != uint32(i) {
+							t.Fatalf("block %d of %d full blocks and %d bytes more starts with %x, not chunk %d's nonce", i, blocks, more, nonce, i)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestStorageCipher_Limits checks the bound of 2³² chunks, which keeps chunk
 // indexes from repeating: the writer refuses a chunk past the last index, but
 // seals the last index; the reader refuses a chunk past it; and NewReaderAt
@@ -1610,11 +1651,11 @@ func TestStorageCipher_Limits(t *testing.T) {
 		{0, false},
 		{storageHeaderSize + storageChunkOverhead, false},
 		{storageHeaderSize + storageChunkOverhead + 1, true},
-		{storageHeaderSize + storageSealedChunkSize, true},
-		{storageHeaderSize + storageSealedChunkSize + storageChunkOverhead, false},
-		{storageHeaderSize + storageSealedChunkSize + storageChunkOverhead + 1, true},
-		{storageHeaderSize + storageMaxChunks*storageSealedChunkSize, true},
-		{storageHeaderSize + storageMaxChunks*storageSealedChunkSize + storageChunkOverhead + 1, false},
+		{storageBlockSize, true},
+		{storageBlockSize + storageChunkOverhead, false},
+		{storageBlockSize + storageChunkOverhead + 1, true},
+		{storageMaxChunks * storageBlockSize, true},
+		{storageMaxChunks*storageBlockSize + storageChunkOverhead + 1, false},
 		{math.MaxInt64, false},
 	} {
 		if _, _, ok := storageLayout(tc.size); ok != tc.ok {
@@ -1660,7 +1701,7 @@ func TestStorageCipher_Limits(t *testing.T) {
 				t.Fatalf("a chunk past the last index: %v", err)
 			}
 
-			if _, err := sc.NewReaderAt(failingReaderAt{t}, storageHeaderSize+storageMaxChunks*storageSealedChunkSize+storageChunkOverhead+1, nil); !errors.Is(err, ErrDecryptionFailed) {
+			if _, err := sc.NewReaderAt(failingReaderAt{t}, storageMaxChunks*storageBlockSize+storageChunkOverhead+1, nil); !errors.Is(err, ErrDecryptionFailed) {
 				t.Fatalf("NewReaderAt past the last index: %v", err)
 			}
 		})
@@ -1998,14 +2039,14 @@ func TestStorageCipher_SourceErrors(t *testing.T) {
 			t.Errorf("NewReaderAt of a source that fails at %d: %v", n, err)
 		}
 	}
-	r, err := sc.NewReader(failingAfter(storageHeaderSize+storageSealedChunkSize+1), nil)
+	r, err := sc.NewReader(failingAfter(storageBlockSize+1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.ReadAll(r); !errors.Is(err, errFailingSource) {
 		t.Errorf("reader of a source that fails at the second chunk: %v", err)
 	}
-	ra, err := sc.NewReaderAt(failingSourceAt{bytes.NewReader(sealed), storageHeaderSize + storageSealedChunkSize}, int64(len(sealed)), nil)
+	ra, err := sc.NewReaderAt(failingSourceAt{bytes.NewReader(sealed), storageBlockSize}, int64(len(sealed)), nil)
 	if !errors.Is(err, errFailingSource) || ra != nil {
 		t.Errorf("NewReaderAt of a source that fails at the last chunk: %v", err)
 	}
@@ -2039,8 +2080,7 @@ func TestStorageCipher_RandomNonces(t *testing.T) {
 	}
 	// A counter nonce ends in the chunk's index, 1; a random one does so
 	// once in 2³² streams.
-	second := storageHeaderSize + storageSealedChunkSize
-	if bytes.HasSuffix(sealed[:second+cipherNonceSize], []byte{0, 0, 0, 1}) {
+	if bytes.HasSuffix(sealed[:storageBlockSize+cipherNonceSize], []byte{0, 0, 0, 1}) {
 		t.Error("sealed the second chunk with a counter nonce")
 	}
 }

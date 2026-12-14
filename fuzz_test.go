@@ -395,12 +395,12 @@ func FuzzStorageFirstChunk(f *testing.F) {
 			f.Fatal(err)
 		}
 		f.Add(storageFirstChunk(encoded, []byte("data")), false)
-		f.Add(storageFirstChunk(encoded, storagePlaintext(storageChunkSize-storageInfoLengthSize-len(encoded))), true)
+		f.Add(storageFirstChunk(encoded, storagePlaintext(storageFirstChunkSize-storageInfoLengthSize-len(encoded))), true)
 	}
 	f.Add([]byte{0xff, 0xff}, false)
 
 	f.Fuzz(func(t *testing.T, first []byte, more bool) {
-		if len(first) > storageChunkSize {
+		if len(first) > storageFirstChunkSize {
 			return
 		}
 		chunks := [][]byte{first}
