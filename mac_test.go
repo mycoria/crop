@@ -595,11 +595,16 @@ func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 
 // TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors checks that a failed
 // derivation of either key fails creating the handler with the key maker's
-// error, so that no handler is built with a missing key.
+// error, so that no handler is built with a missing key, and that a nil key
+// maker fails with an error instead of a panic.
 func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 	t.Parallel()
 
 	for _, act := range allAuthCodeTypes {
+		if handler, err := NewAuthCodeHandlerFromKeyMaker(act, nil, "ctx", "alice", "bob", NewLooseSequenceChecker()); !errors.Is(err, errMissingKeyMaker) || handler != nil {
+			t.Fatalf("%s: nil key maker: expected errMissingKeyMaker and no handler, got %v, %v", act, handler, err)
+		}
+
 		// A burned key maker fails at the first key, the sign key.
 		burned, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 		if err != nil {
