@@ -16,7 +16,7 @@ require (
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/mr-tron/base58 v1.3.1
 	github.com/zeebo/blake3 v0.2.4
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
