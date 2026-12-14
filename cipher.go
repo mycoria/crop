@@ -861,11 +861,13 @@ func (s *sessionCipher) Burn() {
 //	chunk:   nonce (12 bytes) ‖ ciphertext ‖ tag (16 bytes)
 //
 // Every block is 64 KiB but the last, which holds up to 64 KiB, so that block
-// i starts at i × 64 KiB: the blocks line up with the disk sectors, file
-// system blocks and memory pages of up to 64 KiB. The readers read the header
-// and each chunk at its own offset and size, into buffers of no particular
-// alignment: to read a stream with unbuffered I/O, such as O_DIRECT, give
-// NewReaderAt an io.ReaderAt that reads whole aligned blocks.
+// i starts at i × 64 KiB: in a stream that starts at an aligned offset, such
+// as the start of a file, the blocks line up with the disk sectors, file
+// system blocks and memory pages of up to 64 KiB. NewReaderAt reads the
+// header and each chunk at its own offset and size, and NewReader reads one
+// byte past each chunk, both into buffers of no particular alignment: to
+// read a stream with unbuffered I/O, such as O_DIRECT, give NewReaderAt an
+// io.ReaderAt that reads whole aligned blocks.
 //
 // The key ID is the cipher's, which the program chose, so that a program
 // that keeps several keys, such as during a key rotation, finds the one that
