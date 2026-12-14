@@ -1002,7 +1002,8 @@ type StorageInfo struct {
 	Path string
 	// Hash and Digest are a digest of the data that the caller made: crop
 	// neither makes nor checks it. Set both or neither; Digest must have the
-	// size of Hash's digests.
+	// size of Hash's digests, and Hash must not be one of the names that
+	// hashes had before v0.4.0.
 	Hash   Hash
 	Digest []byte
 	// Custom holds fields of the caller's own, in UTF-8.
@@ -1085,6 +1086,10 @@ func (info *StorageInfo) check() error {
 		return fmt.Errorf("%w: digest without hash", errInvalidStorageInfo)
 	case info.Hash != "" && !info.Hash.IsValid():
 		return fmt.Errorf("%w: unknown hash", errInvalidStorageInfo)
+	case oldHashNames[info.Hash] != "":
+		// Only the current names, so that each hash has one name in the
+		// format, and its streams still open once crop drops the old names.
+		return fmt.Errorf("%w: hash name from before v0.4.0, use %s", errInvalidStorageInfo, oldHashNames[info.Hash])
 	case info.Hash != "" && len(info.Digest) != info.Hash.New().Size():
 		return fmt.Errorf("%w: %s digest of %d bytes", errInvalidStorageInfo, info.Hash, len(info.Digest))
 	}

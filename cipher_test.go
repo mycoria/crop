@@ -1253,9 +1253,10 @@ func TestStorageCipher_Info(t *testing.T) {
 // metadata that StorageInfo does not allow, and write nothing: a name that is
 // not a file name, which a program that writes the data under its name would
 // write elsewhere with; text that is not UTF-8; a digest without its hash, of
-// an unknown hash or of another size; times that Unix nanoseconds do not
-// hold; and metadata that does not fit into the first chunk. Their errors do
-// not quote the metadata, which is as confidential as the data.
+// an unknown hash, of a hash named as before v0.4.0 or of another size; times
+// that Unix nanoseconds do not hold; and metadata that does not fit into the
+// first chunk. Their errors do not quote the metadata, which is as
+// confidential as the data.
 func TestStorageCipher_InvalidInfo(t *testing.T) {
 	t.Parallel()
 
@@ -1272,6 +1273,7 @@ func TestStorageCipher_InvalidInfo(t *testing.T) {
 		"digest without hash":       {Digest: make([]byte, 32)},
 		"hash without digest":       {Hash: BLAKE3},
 		"unknown hash":              {Hash: "MD5", Digest: make([]byte, 16)},
+		"hash named as before":      {Hash: "SHA2_256", Digest: make([]byte, 32)},
 		"digest of another size":    {Hash: SHA256, Digest: make([]byte, 31)},
 		"custom key not UTF-8":      {Custom: map[string]string{"\xff": "v"}},
 		"custom value not UTF-8":    {Custom: map[string]string{"k": "\xff"}},
@@ -1317,6 +1319,7 @@ func TestStorageCipher_SealedInfo(t *testing.T) {
 		name    = "64" + "6e616d65"       // "name"
 		path    = "64" + "70617468"       // "path"
 		digest  = "66" + "646967657374"   // "digest"
+		hash    = "64" + "68617368"       // "hash"
 	)
 	sc := newStorageCipher(t, CipherTypeChaCha20Poly1305)
 	ad := []byte("item-1")
@@ -1353,6 +1356,8 @@ func TestStorageCipher_SealedInfo(t *testing.T) {
 		"name with a slash":     storageFirstChunk(mustHex(t, "a2"+name+"63612f62"+created+"01"), nil),
 		"name not UTF-8":        storageFirstChunk(mustHex(t, "a2"+name+"61ff"+created+"01"), nil),
 		"digest without hash":   storageFirstChunk(mustHex(t, "a2"+digest+"4100"+created+"01"), nil),
+		"hash named as before": storageFirstChunk(mustHex(t, "a3"+hash+"68"+hex.EncodeToString([]byte("SHA2_256"))+
+			digest+"5820"+strings.Repeat("00", 32)+created+"01"), nil),
 	} {
 		if _, _, err := open(chunk); !errors.Is(err, errStorageInfo) {
 			t.Errorf("%s: got %v, want errStorageInfo", name, err)
