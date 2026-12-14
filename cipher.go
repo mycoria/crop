@@ -77,7 +77,7 @@ const (
 	// the header and chunk 0, block i chunk i, and every block but the last
 	// is full. It is a power of two, so that block i starts at
 	// i × storageBlockSize, aligned to the disk sectors, file system blocks
-	// and memory pages of up to 64 KiB, as unbuffered I/O needs.
+	// and memory pages of up to 64 KiB.
 	storageBlockSize = 64 << 10
 	// storageChunkOverhead is what sealing adds to a chunk: its nonce and
 	// tag.
@@ -850,20 +850,22 @@ func (s *sessionCipher) Burn() {
 
 // StorageCipher encrypts data at rest, such as private keys or backups, as a
 // stream of chunks that it seals and opens one at a time, so that sealing or
-// opening data of any size below 256 TiB takes about 128 KiB of memory: a
-// chunk's plaintext and its sealed form. Seal and Open seal and open a stream
-// held in memory, NewWriter, NewReader and NewReaderAt stream it, and all
-// write and read the same format:
+// opening a stream of any size, up to 2³² blocks of 64 KiB (256 TiB), takes
+// about 128 KiB of memory: a chunk's plaintext and its sealed form. Seal and
+// Open seal and open a stream held in memory, NewWriter, NewReader and
+// NewReaderAt stream it, and all write and read the same format:
 //
 //	block 0: header ‖ chunk 0
 //	block i: chunk i
 //	header:  version (0x01) ‖ key ID (1 byte) ‖ salt (32 bytes from crypto/rand)
 //	chunk:   nonce (12 bytes) ‖ ciphertext ‖ tag (16 bytes)
 //
-// Every block is 64 KiB but the last, which is shorter, so that block i starts
-// at i × 64 KiB: the blocks line up with the disk sectors, file system blocks
-// and memory pages of up to 64 KiB, and a program can read them with
-// unbuffered I/O, such as O_DIRECT, which needs that alignment.
+// Every block is 64 KiB but the last, which holds up to 64 KiB, so that block
+// i starts at i × 64 KiB: the blocks line up with the disk sectors, file
+// system blocks and memory pages of up to 64 KiB. The readers read the header
+// and each chunk at its own offset and size, into buffers of no particular
+// alignment: to read a stream with unbuffered I/O, such as O_DIRECT, give
+// NewReaderAt an io.ReaderAt that reads whole aligned blocks.
 //
 // The key ID is the cipher's, which the program chose, so that a program
 // that keeps several keys, such as during a key rotation, finds the one that

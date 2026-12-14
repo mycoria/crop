@@ -1599,7 +1599,9 @@ func (f failingReaderAt) ReadAt([]byte, int64) (int, error) {
 // TestStorageCipher_Blocks checks that a stream is made of blocks of 64 KiB:
 // data that fills k blocks seals to k × 64 KiB, a byte more starts block k,
 // and block i starts with chunk i's nonce, which ends in its index, so that
-// programs can read the blocks at offsets aligned to disk sectors.
+// programs can read the blocks at offsets aligned to disk sectors. Its
+// cipher seals with counter nonces, also in Go's FIPS 140 mode, as only
+// those show the index.
 func TestStorageCipher_Blocks(t *testing.T) {
 	t.Parallel()
 
@@ -1608,7 +1610,7 @@ func TestStorageCipher_Blocks(t *testing.T) {
 		t.Run(ct.String(), func(t *testing.T) {
 			t.Parallel()
 
-			sc := newStorageCipher(t, ct)
+			sc := fixStorageCipher(newStorageCipher(t, ct))
 			for blocks := 1; blocks <= 3; blocks++ {
 				for _, more := range []int{0, 1} {
 					sealed, err := sc.Seal(storagePlaintext(storageInFirst+(blocks-1)*storageChunkSize+more), nil, nil)
