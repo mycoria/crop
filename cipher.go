@@ -1064,9 +1064,12 @@ func mustDecMode(opts cbor.DecOptions) cbor.DecMode {
 
 // check returns an error for metadata that StorageInfo does not allow.
 func (info *StorageInfo) check() error {
+	// The errors quote no time and no text of the caller's, only the names of
+	// crop's own hashes, as the metadata is as confidential as the data that
+	// the caller is about to seal.
 	for _, t := range []time.Time{info.Created, info.Modified} {
 		if !t.IsZero() && (t.Before(storageMinTime) || t.After(storageMaxTime)) {
-			return fmt.Errorf("%w: time %s out of range", errInvalidStorageInfo, t)
+			return fmt.Errorf("%w: time out of range", errInvalidStorageInfo)
 		}
 	}
 	switch {
@@ -1077,11 +1080,11 @@ func (info *StorageInfo) check() error {
 	case info.Name == "." || info.Name == ".." || strings.ContainsAny(info.Name, "/\\\x00"):
 		// A name that holds a path would let a program that writes the data
 		// under its name write elsewhere.
-		return fmt.Errorf("%w: name %q is not a file name", errInvalidStorageInfo, info.Name)
+		return fmt.Errorf("%w: name is not a file name", errInvalidStorageInfo)
 	case info.Hash == "" && len(info.Digest) > 0:
 		return fmt.Errorf("%w: digest without hash", errInvalidStorageInfo)
 	case info.Hash != "" && !info.Hash.IsValid():
-		return fmt.Errorf("%w: unknown hash %q", errInvalidStorageInfo, info.Hash)
+		return fmt.Errorf("%w: unknown hash", errInvalidStorageInfo)
 	case info.Hash != "" && len(info.Digest) != info.Hash.New().Size():
 		return fmt.Errorf("%w: %s digest of %d bytes", errInvalidStorageInfo, info.Hash, len(info.Digest))
 	}

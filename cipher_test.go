@@ -1254,7 +1254,8 @@ func TestStorageCipher_Info(t *testing.T) {
 // not a file name, which a program that writes the data under its name would
 // write elsewhere with; text that is not UTF-8; a digest without its hash, of
 // an unknown hash or of another size; times that Unix nanoseconds do not
-// hold; and metadata that does not fit into the first chunk.
+// hold; and metadata that does not fit into the first chunk. Their errors do
+// not quote the metadata, which is as confidential as the data.
 func TestStorageCipher_InvalidInfo(t *testing.T) {
 	t.Parallel()
 
@@ -1285,6 +1286,18 @@ func TestStorageCipher_InvalidInfo(t *testing.T) {
 		var buf bytes.Buffer
 		if _, err := sc.NewWriter(&buf, nil, info); !errors.Is(err, errInvalidStorageInfo) || buf.Len() > 0 {
 			t.Errorf("%s: NewWriter wrote %d bytes: got %v, want errInvalidStorageInfo", name, buf.Len(), err)
+		}
+	}
+
+	sc := newStorageCipher(t, CipherTypeAES256GCM)
+	for _, info := range []*StorageInfo{
+		{Name: "secret/name"},
+		{Name: "secret", Created: time.Date(1600, 1, 2, 3, 4, 5, 0, time.UTC)},
+		{Hash: "secret", Digest: make([]byte, 16)},
+	} {
+		_, err := sc.Seal(nil, nil, info)
+		if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "1600") {
+			t.Errorf("Seal of %+v: error quotes the metadata: %v", info, err)
 		}
 	}
 }
