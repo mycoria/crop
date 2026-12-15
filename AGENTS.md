@@ -31,6 +31,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `keypair_composite.go` | `CompositeKeyPair`: RFC 10073 composite signatures (ML-DSA with Ed25519 or ECDSA P-521) |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
 | `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
+| `cipher.go` | `CipherType`: authenticated encryption (AES-256-GCM, ChaCha20-Poly1305); `SessionCipher` (numbered messages, key periods) and `StorageCipher` (data at rest: streams of chunks with metadata) |
 | `sequence.go` | `SequenceChecker`: strict and windowed replay checks |
 | `allow.go` | the process-wide allow list: `SetAllowedSuites`, `AddAllowedSuites`, `SetAllowedAlgorithms`, `AddAllowedAlgorithms`, `DefaultAllowedSuites`; `checkAllowed` |
 | `storage.go` | `StoredKey`: text, CBOR and JSON key encodings |
@@ -114,11 +115,12 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   interoperability. Bind the algorithm into derived keys, as
   `NewAuthCodeHandlerFromKeyMaker` does with the MAC type.
 - **Check the allow list.** Every constructor and loader of a key exchange, key maker, key
-  pair, MAC handler or challenge calls `checkAllowed` right after its name check, so that a
+  pair, MAC handler, challenge or cipher calls `checkAllowed` right after its name check, so that a
   program can refuse an algorithm, also one that a peer or a stored key brings. A new entry
   point gets a case in `allowListEntryPoints` (allow_test.go).
-- **Never reuse what must be single-use:** nonces come from `crypto/rand`; challenges, key
-  exchanges and sequence numbers are accepted once. Check a MAC before it may change any
+- **Never reuse what must be single-use:** nonces come from `crypto/rand`, or from a sequence
+  number that a key never seals twice, as in `SessionCipher`; challenges, key exchanges and
+  sequence numbers are accepted once. Check a MAC before it may change any
   state, such as the sequence window.
 - **Randomness comes from `crypto/rand` only** (`math/rand` is fine in tests, but not in examples, which users copy).
 - **Handle key material carefully.** Copy keys in and out unless the doc comment says the
@@ -136,11 +138,11 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   the maintainer's approval first.
 - **Wire formats are frozen once released**: the `ValueHasher` stream, key derivation
   (including the key material of a key exchange — for the hybrid KEMs, the HPKE info and the
-  64-byte export — and the parties of MAC keys), the MAC layout,
-  the challenge response, the RFC 10073 key and signature encodings and the `StoredKey`
-  encodings. The known-answer vectors in
-  `vectors_test.go` pin them. A test that fails on a vector means the format changed — fix the
-  code, never the vector.
+  64-byte export — and the parties of MAC keys), the MAC layout, the challenge response, the
+  session and storage cipher formats (including the session key schedule and the storage
+  metadata's encoding), the RFC 10073 key and signature encodings and the `StoredKey`
+  encodings. The known-answer vectors in `vectors_test.go` pin them. A test that fails on a
+  vector means the format changed — fix the code, never the vector.
 - **Approval-only** — propose the change and wait for the maintainer; never edit these on your
   own:
   - the existing vectors in `vectors_test.go` (adding vectors for a new algorithm is fine);
@@ -165,10 +167,11 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 - **Adding an algorithm:**
   - add its constant to the family's type, `IsValid` and `New` — for key pairs also to
     `AllKeyPairTypes` and `LoadKeyPair`, for hybrid KEMs also to `NewResponder` and
-    `newHybridKEMKeyExchange`; implement the interface, including `Burn`;
+    `newHybridKEMKeyExchange`, for ciphers to `newAEAD`, `nonceInMessage` and
+    `sessionPeriodBits` instead of `New`; implement the interface, including `Burn`;
   - add it to the lists that drive the shared tests and fuzz targets, or it silently skips
     them: `AllKeyPairTypes` for key pairs, and in the tests `allKeyExchangeTypes`,
-    `hybridKEMTypes` for hybrid KEMs, `allKeyMakers`, `allChallengeTypes`,
+    `hybridKEMTypes` for hybrid KEMs, `allKeyMakers`, `allChallengeTypes`, `allCipherTypes`,
     `compositeKeyPairTypes` for composite key pairs, and `allAuthCodeTypes` and
     `typedParties` for MACs — whose keys must also fit `macDerivedKeySize`. The fuzz
     targets loop over these lists; a new one does too, rather than naming a type. The
@@ -213,6 +216,10 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 - Use table-driven subtests, call `t.Parallel()` in every test and subtest — except in the
   tests that change the process-wide allow list, which Go then runs before any parallel
   test, and which restore it — and put new shared helpers in `helpers_test.go`. Tests use only the standard library's `testing` package.
+- A table whose cases are steps in order on one shared object, such as a sequence checker,
+  a session cipher or a stream writer, stays a plain loop: running such steps as parallel
+  subtests would make them race or test nothing. Its test's doc comment says so, e.g. "The
+  steps run in order on one checker."
 - A test's doc comment states the invariant it guards and the failure it prevents, in the
   present tense — not the story of the bug that led to it.
 - New code that parses or verifies untrusted input gets a fuzz target; `scripts/fuzz.sh` picks

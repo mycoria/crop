@@ -392,22 +392,6 @@ func TestBLAKE3KeyMaker_BurnDuringDerive(t *testing.T) {
 	}
 }
 
-// testKeyMaterial32 is key material that every key maker type accepts. Pass
-// each key maker a clone, as Burn clears it.
-var testKeyMaterial32 = []byte("thirty-two bytes of key material")
-
-// newTestKeyMaker creates a key maker of the type from a clone of
-// testKeyMaterial32.
-func newTestKeyMaker(t *testing.T, kmt KeyMakerType) KeyMaker {
-	t.Helper()
-
-	km, err := NewKeyMaker(kmt, bytes.Clone(testKeyMaterial32))
-	if err != nil {
-		t.Fatalf("NewKeyMaker(%s): %v", kmt, err)
-	}
-	return km
-}
-
 // TestKeyMakers_Material checks that every key maker type rejects key material
 // that is too short for it, or all zeros, as a cleared buffer is.
 func TestKeyMakers_Material(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 )
 
 // Algorithm is an algorithm of one of crop's families: a value of
-// KeyExchangeType, KeyMakerType, KeyPairType, ChallengeType or
-// MsgAuthCodeType. The allow list functions accept values of these five types
+// KeyExchangeType, KeyMakerType, KeyPairType, ChallengeType, MsgAuthCodeType
+// or CipherType. The allow list functions accept values of these types
 // only, and reject anything else that implements Algorithm, such as a pointer
 // to one of them.
 type Algorithm interface {
@@ -23,6 +23,7 @@ func (KeyMakerType) algorithmFamily() string    { return "key maker" }
 func (KeyPairType) algorithmFamily() string     { return "key pair" }
 func (ChallengeType) algorithmFamily() string   { return "challenge" }
 func (MsgAuthCodeType) algorithmFamily() string { return "MAC" }
+func (CipherType) algorithmFamily() string      { return "cipher" }
 
 // allowedKey identifies an algorithm in the allow list by its family and
 // name. The list keys on these strings rather than on the Algorithm values
@@ -31,7 +32,8 @@ type allowedKey struct {
 	family, name string
 }
 
-// keyOf returns the allow list key of an algorithm of one of the five types.
+// keyOf returns the allow list key of an algorithm of one of the algorithm
+// types.
 // The two names of the BLAKE3 challenge share a key, as they are one
 // algorithm.
 func keyOf(alg Algorithm) allowedKey {
@@ -68,8 +70,8 @@ func DefaultAllowedSuites() []Suite {
 // SetAllowedSuites from main, before crop is used: it replaces what packages
 // added in their init functions. Objects made before a change keep working;
 // every constructor and loader of a key exchange, key maker, key pair, MAC
-// handler or challenge returns ErrNotAllowed for an algorithm that the list
-// does not allow. Hash and ValueHasher are not on the list.
+// handler, challenge or cipher returns ErrNotAllowed for an algorithm that the
+// list does not allow. Hash and ValueHasher are not on the list.
 func SetAllowedSuites(suites ...Suite) error {
 	if err := validateSuites(suites); err != nil {
 		return err
@@ -110,8 +112,8 @@ func AddAllowedSuites(suites ...Suite) error {
 // SetAllowedSuites or AddAllowedSuites; use AddAllowedAlgorithms after
 // SetAllowedSuites to combine both. Without algorithms, it allows nothing. It
 // returns an error for an algorithm that crop does not know, or that is not a
-// value of one of the five algorithm types (see Algorithm), and then leaves
-// the list unchanged.
+// value of one of the algorithm types (see Algorithm), and then leaves the
+// list unchanged.
 //
 // The allow list is process-wide, and safe for concurrent use (see
 // SetAllowedSuites).
@@ -126,7 +128,7 @@ func SetAllowedAlgorithms(algorithms ...Algorithm) error {
 // AddAllowedAlgorithms adds the given algorithms to the allow list, e.g. an
 // algorithm that is in no suite, such as MsgAuthCodeTypeBLAKE3. It returns an
 // error for an algorithm that crop does not know, or that is not a value of
-// one of the five algorithm types (see Algorithm), and then leaves the list
+// one of the algorithm types (see Algorithm), and then leaves the list
 // unchanged.
 //
 // The allow list is process-wide, and safe for concurrent use (see
@@ -176,14 +178,14 @@ func allowedSet(keys []allowedKey) map[allowedKey]struct{} {
 }
 
 // validateAlgorithms returns an error unless every algorithm is a valid value
-// of one of the five algorithm types.
+// of one of the algorithm types.
 func validateAlgorithms(algorithms []Algorithm) error {
 	for _, alg := range algorithms {
 		// Accept only the value types: a pointer to one, or a struct
 		// embedding Algorithm, implements Algorithm too, but its methods may
 		// panic on nil.
 		switch alg.(type) {
-		case KeyExchangeType, KeyMakerType, KeyPairType, ChallengeType, MsgAuthCodeType:
+		case KeyExchangeType, KeyMakerType, KeyPairType, ChallengeType, MsgAuthCodeType, CipherType:
 		default:
 			return fmt.Errorf("not an algorithm type: %T", alg)
 		}

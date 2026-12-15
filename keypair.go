@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -123,8 +125,9 @@ const maxSignatureContextSize = 255
 type SignatureOptions struct {
 	// Context separates the signatures of different uses of one key: a
 	// signature made with a context verifies only with the same context. It
-	// is at most 255 bytes; the default is the empty context. Only composite
-	// key pairs support a context, as RFC 10073 defines it.
+	// is at most 255 bytes; the default is the empty context. Composite key
+	// pairs bind it as RFC 10073 defines, and Ed25519 key pairs sign with it as
+	// Ed25519ctx (RFC 8032); with the empty context, they sign pure Ed25519.
 	Context []byte
 	// RequireLowS makes Verify reject a signature whose ECDSA half has an s
 	// above half the curve order: the high-s twin that anyone can make from a
@@ -142,16 +145,20 @@ type SignatureOptions struct {
 // loaded, and every user of the KeyPair works unchanged. It copies the
 // context.
 //
-// For a CompositeKeyPair, the result shares the keys of kp, so Burn on either
-// burns both. ToPublic keeps the options; Export does not store them, so set
-// them again after LoadKeyPair. A key pair that already has options fails with
-// ErrUnsupported, as replacing them would drop its context: configure the
-// original key pair instead.
+// For a CompositeKeyPair or an Ed25519KeyPair, the result has the same type
+// and shares the keys of kp, so Burn on either burns both. ToPublic keeps the
+// options; Export does not store them, so set them again after LoadKeyPair. A
+// key pair that already has options fails with ErrUnsupported, as replacing
+// them would drop its context: configure the original key pair instead. For an
+// Ed25519KeyPair without options, an empty Context returns kp itself: pure
+// Ed25519 needs no options, as Go's verification already rejects an s that is
+// not reduced. Go's FIPS 140-only mode (GODEBUG=fips140=only) does not allow
+// Ed25519ctx, so there a Context for an Ed25519KeyPair fails, and so do Sign
+// and Verify of one configured inside fips140.WithoutEnforcement.
 //
-// For an Ed25519KeyPair, which has no context, a non-empty Context fails with
-// ErrUnsupported, and otherwise kp itself is returned. Any other KeyPair, and
-// nil, fails with ErrUnsupported. A Context longer than 255 bytes fails with
-// ErrInvalidFormat, and a key pair after Burn with ErrBurned.
+// Any other KeyPair, and nil, fails with ErrUnsupported. A Context longer than
+// 255 bytes fails with ErrInvalidFormat, and a key pair after Burn with
+// ErrBurned.
 func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 	if len(opts.Context) > maxSignatureContextSize {
 		return nil, fmt.Errorf("%w: signature context longer than %d bytes", ErrInvalidFormat, maxSignatureContextSize)
@@ -186,18 +193,27 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 		if kp == nil {
 			break
 		}
-		kp.lock.RLock()
-		burned := kp.burned
-		kp.lock.RUnlock()
+		keys := kp.keys()
+		keys.lock.RLock()
+		burned := keys.burned
+		keys.lock.RUnlock()
 		if burned {
 			return nil, ErrBurned
 		}
-		// Pure Ed25519 has no context, and Go's verification rejects a
-		// non-canonical s, so RequireLowS needs nothing.
-		if len(opts.Context) > 0 {
-			return nil, fmt.Errorf("%w: Ed25519 signatures have no context", ErrUnsupported)
+		if kp.configured {
+			return nil, fmt.Errorf("%w: key pair already has signature options", ErrUnsupported)
 		}
-		return kp, nil
+		if len(opts.Context) == 0 {
+			return kp, nil
+		}
+		if fips140.Enforced() {
+			return nil, errEd25519ctxFIPS140Only
+		}
+		return &Ed25519KeyPair{
+			shared:     keys,
+			context:    string(opts.Context),
+			configured: true,
+		}, nil
 	}
 	return nil, fmt.Errorf("%w: signature options for %T", ErrUnsupported, kp)
 }
@@ -341,8 +357,19 @@ func hasSmallOrder(pubKey ed25519.PublicKey) bool {
 	return slices.Contains(ed25519SmallOrderKeys[:], key)
 }
 
-// Ed25519KeyPair implements the KeyPair interface for Ed25519 signatures.
+// Ed25519KeyPair implements the KeyPair interface for Ed25519 signatures:
+// pure Ed25519, or Ed25519ctx with a context (see WithSignatureOptions).
 type Ed25519KeyPair struct {
+	// shared is the key pair whose keys and lock this one uses, set by
+	// WithSignatureOptions; nil for a key pair that holds its own, in the
+	// fields below. Use keys to get the holder.
+	shared *Ed25519KeyPair
+	// context and configured are the signature options of this key pair (see
+	// WithSignatureOptions). They never change, so they need no lock; context
+	// is at most 255 bytes, and empty for pure Ed25519.
+	context    string
+	configured bool
+
 	// lock keeps Burn from changing the keys while they are in use: a private
 	// key cleared during signing leaks the private key.
 	lock    sync.RWMutex
@@ -379,6 +406,36 @@ func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) (*
 	}, nil
 }
 
+// errEd25519ctxFIPS140Only refuses Ed25519ctx in Go's FIPS 140-only mode,
+// which does not allow it. crypto/ed25519 refuses it there too, but Verify
+// would report its refusal as an invalid signature.
+var errEd25519ctxFIPS140Only = errors.New("Ed25519ctx is not allowed in FIPS 140-only mode")
+
+// checkFIPS140 returns errEd25519ctxFIPS140Only for a key pair with a context
+// in Go's FIPS 140-only mode. It checks on every use, as
+// fips140.WithoutEnforcement lifts the mode only inside its function.
+func (edkp *Ed25519KeyPair) checkFIPS140() error {
+	if edkp.context != "" && fips140.Enforced() {
+		return errEd25519ctxFIPS140Only
+	}
+	return nil
+}
+
+// keys returns the key pair that holds the keys and the lock of this one:
+// itself, or the one it shares them with.
+func (edkp *Ed25519KeyPair) keys() *Ed25519KeyPair {
+	if edkp.shared != nil {
+		return edkp.shared
+	}
+	return edkp
+}
+
+// options returns the options for crypto/ed25519 that sign and verify with
+// the context of this key pair: Ed25519ctx, or pure Ed25519 without one.
+func (edkp *Ed25519KeyPair) options() *ed25519.Options {
+	return &ed25519.Options{Context: edkp.context}
+}
+
 func (edkp *Ed25519KeyPair) Type() KeyPairType {
 	return KeyPairTypeEd25519
 }
@@ -390,20 +447,26 @@ func (edkp *Ed25519KeyPair) PublicKey() crypto.PublicKey {
 }
 
 func (edkp *Ed25519KeyPair) HasPrivate() bool {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
+	keys := edkp.keys()
+	keys.lock.RLock()
+	defer keys.lock.RUnlock()
 
-	return edkp.privKey != nil
+	return keys.privKey != nil
 }
 
+// ToPublic returns a copy containing only the public key, with the signature
+// options of this key pair.
 func (edkp *Ed25519KeyPair) ToPublic() KeyPair {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
+	keys := edkp.keys()
+	keys.lock.RLock()
+	defer keys.lock.RUnlock()
 
 	pub := &Ed25519KeyPair{
-		pubKey:      bytes.Clone(edkp.pubKey),
-		pubKeyValid: edkp.pubKeyValid,
-		burned:      edkp.burned,
+		context:     edkp.context,
+		configured:  edkp.configured,
+		pubKey:      bytes.Clone(keys.pubKey),
+		pubKeyValid: keys.pubKeyValid,
+		burned:      keys.burned,
 	}
 	// The clone is owned, so an unvalidated key that proves valid can be
 	// validated once here instead of on every Verify.
@@ -414,26 +477,30 @@ func (edkp *Ed25519KeyPair) ToPublic() KeyPair {
 }
 
 func (edkp *Ed25519KeyPair) Sign(data []byte) (signature []byte, err error) {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
+	keys := edkp.keys()
+	keys.lock.RLock()
+	defer keys.lock.RUnlock()
 
-	if edkp.burned {
+	if keys.burned {
 		return nil, ErrBurned
 	}
+	if err := edkp.checkFIPS140(); err != nil {
+		return nil, err
+	}
 
-	switch len(edkp.privKey) {
+	switch len(keys.privKey) {
 	case 0:
 		return nil, ErrNoPrivateKey
 	case ed25519.PrivateKeySize:
 		// A key made without LoadKeyPair, or corrupted through an aliased
 		// slice (e.g. from MakeEd25519KeyPair or PrivateKeyData), may be
 		// inconsistent, so check it and sign with the seed-derived key.
-		derived, err := ed25519ConsistentKey(edkp.privKey)
+		derived, err := ed25519ConsistentKey(keys.privKey)
 		if err != nil {
 			return nil, err
 		}
 		defer clear(derived)
-		return derived.Sign(rand.Reader, data, &ed25519.Options{})
+		return derived.Sign(rand.Reader, data, edkp.options())
 	default:
 		// Signing would panic.
 		return nil, errEd25519PrivateKeySize
@@ -441,25 +508,30 @@ func (edkp *Ed25519KeyPair) Sign(data []byte) (signature []byte, err error) {
 }
 
 func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
+	keys := edkp.keys()
+	keys.lock.RLock()
+	defer keys.lock.RUnlock()
 
 	switch {
-	case edkp.burned:
+	case keys.burned:
 		return ErrBurned
-	case len(edkp.pubKey) == 0:
+	case len(keys.pubKey) == 0:
 		return ErrNoPublicKey
+	}
+	if err := edkp.checkFIPS140(); err != nil {
+		return err
 	}
 	// See pubKeyValid: an unvalidated key aliases the caller's slice and may
 	// be invalid or corrupted, so check it on every use.
-	if !edkp.pubKeyValid {
-		if err := validateEd25519PublicKey(edkp.pubKey); err != nil {
+	if !keys.pubKeyValid {
+		if err := validateEd25519PublicKey(keys.pubKey); err != nil {
 			return err
 		}
 	}
-	// The public key is valid and the options are fixed, so every error is
-	// about the signature.
-	if err := ed25519.VerifyWithOptions(edkp.pubKey, data, sig, &ed25519.Options{}); err != nil {
+	// The public key is valid, and so are the options: the context is at most
+	// 255 bytes, and allowed in the FIPS 140 mode, so every error is about the
+	// signature.
+	if err := ed25519.VerifyWithOptions(keys.pubKey, data, sig, edkp.options()); err != nil {
 		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	}
 	return nil
@@ -468,49 +540,62 @@ func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
 // PublicKeyData returns a copy of the raw public key bytes, so that no caller
 // can change the key the key pair verifies with.
 func (edkp *Ed25519KeyPair) PublicKeyData() []byte {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
+	keys := edkp.keys()
+	keys.lock.RLock()
+	defer keys.lock.RUnlock()
 
-	return bytes.Clone(edkp.pubKey)
+	return bytes.Clone(keys.pubKey)
 }
 
 // PrivateKeyData returns the raw private key bytes. The returned slice is the
-// key pair's own: do not modify it. Burn clears its secret seed, the first 32
-// bytes, also for holders of this slice, and keeps the public key that makes
-// up the rest; a private key of another size is cleared in full. Use Export
-// for a copy that outlives the key pair.
+// key pair's own, shared with the key pairs that share its keys: do not modify
+// it. Burn clears its secret seed, the first 32 bytes, also for holders of
+// this slice, and keeps the public key that makes up the rest; a private key
+// of another size is cleared in full. Use Export for a copy that outlives the
+// key pair.
 func (edkp *Ed25519KeyPair) PrivateKeyData() []byte {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
+	keys := edkp.keys()
+	keys.lock.RLock()
+	defer keys.lock.RUnlock()
 
-	return edkp.privKey
+	return keys.privKey
 }
 
+// Export serializes the key pair to a StoredKey, without its signature
+// options.
 func (edkp *Ed25519KeyPair) Export() (*StoredKey, error) {
-	edkp.lock.RLock()
-	defer edkp.lock.RUnlock()
+	keys := edkp.keys()
+	keys.lock.RLock()
+	defer keys.lock.RUnlock()
 
-	if edkp.burned {
+	if keys.burned {
 		return nil, ErrBurned
 	}
 
 	stored := &StoredKey{
 		Type:      string(edkp.Type()),
-		IsPrivate: edkp.privKey != nil,
+		IsPrivate: keys.privKey != nil,
 	}
 	// Copy the key, so that the stored key does not change with the key pair.
 	if stored.IsPrivate {
-		stored.Key = bytes.Clone(edkp.privKey)
+		stored.Key = bytes.Clone(keys.privKey)
 	} else {
-		if edkp.pubKey == nil {
+		if keys.pubKey == nil {
 			return nil, ErrNoPublicKey
 		}
-		stored.Key = bytes.Clone(edkp.pubKey)
+		stored.Key = bytes.Clone(keys.pubKey)
 	}
 	return stored, nil
 }
 
+// Burn makes the key pair and every key pair that shares its keys unusable;
+// see KeyPair.
 func (edkp *Ed25519KeyPair) Burn() {
+	edkp.keys().burn()
+}
+
+// burn clears the keys that this key pair holds; see Burn.
+func (edkp *Ed25519KeyPair) burn() {
 	edkp.lock.Lock()
 	defer edkp.lock.Unlock()
 

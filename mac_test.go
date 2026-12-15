@@ -593,28 +593,18 @@ func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 	}
 }
 
-// partyFailingKeyMaker is a KeyMaker that fails with ErrBurned to derive the
-// key of failParty, and derives every other key with the embedded KeyMaker.
-type partyFailingKeyMaker struct {
-	KeyMaker
-
-	failParty string
-}
-
-func (km partyFailingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	if keyParty == km.failParty {
-		return nil, ErrBurned
-	}
-	return km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
-}
-
 // TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors checks that a failed
 // derivation of either key fails creating the handler with the key maker's
-// error, so that no handler is built with a missing key.
+// error, so that no handler is built with a missing key, and that a nil key
+// maker fails with an error instead of a panic.
 func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 	t.Parallel()
 
 	for _, act := range allAuthCodeTypes {
+		if handler, err := NewAuthCodeHandlerFromKeyMaker(act, nil, "ctx", "alice", "bob", NewLooseSequenceChecker()); !errors.Is(err, errMissingKeyMaker) || handler != nil {
+			t.Fatalf("%s: nil key maker: expected errMissingKeyMaker and no handler, got %v, %v", act, handler, err)
+		}
+
 		// A burned key maker fails at the first key, the sign key.
 		burned, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
 		if err != nil {
@@ -640,15 +630,20 @@ func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 	}
 }
 
-// TestMsgAuthCodeTypeNamesHaveNoSpace pins the invariant the typed derivation
-// parties rest on: a MAC type name with a space could make two different
+// TestTypeNamesHaveNoSpace pins the invariant the typed derivation parties of
+// MACs and ciphers rest on: a type name with a space could make two different
 // (type, party) pairs derive the same key.
-func TestMsgAuthCodeTypeNamesHaveNoSpace(t *testing.T) {
+func TestTypeNamesHaveNoSpace(t *testing.T) {
 	t.Parallel()
 
 	for _, act := range allAuthCodeTypes {
 		if strings.Contains(act.String(), " ") {
 			t.Fatalf("MAC type name %q contains a space", act)
+		}
+	}
+	for _, ct := range allCipherTypes {
+		if strings.Contains(ct.String(), " ") {
+			t.Fatalf("cipher type name %q contains a space", ct)
 		}
 	}
 }
@@ -785,7 +780,8 @@ func TestHMACBLAKE3_FIPS140OnlyMode(t *testing.T) {
 			t.Fatal("the test process does not run in FIPS 140-only mode")
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v") //nolint:gosec // Runs this test binary again.
-		cmd.Env = append(os.Environ(), "GODEBUG=fips140=only", childEnv+"=1")
+		// The race detector would wait a second before the child exits.
+		cmd.Env = append(os.Environ(), "GODEBUG=fips140=only", childEnv+"=1", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 		out, err := cmd.CombinedOutput()
 		// Require the PASS line, so that a child that runs no test fails.
 		if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {

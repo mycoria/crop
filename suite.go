@@ -7,7 +7,8 @@ package crop
 //   - key pair: Ed25519;
 //   - challenge: context-hash-bl3, the BLAKE3 challenge under the name it had
 //     before v0.4.0;
-//   - MAC: HMAC-BLAKE3.
+//   - MAC: HMAC-BLAKE3;
+//   - cipher: ChaCha20-Poly1305.
 //
 // An attacker with a quantum computer can break its key exchange and
 // signatures. Use it only where peers or stored keys need the classic
@@ -22,6 +23,7 @@ var ClassicV1 = Suite{
 	// may compare them.
 	challenge:   ChallengeTypeContextHashBl3,
 	msgAuthCode: MsgAuthCodeTypeHMACBLAKE3,
+	cipher:      CipherTypeChaCha20Poly1305,
 }
 
 // Default is ClassicV1, the suite crop had before its post-quantum suites.
@@ -40,7 +42,9 @@ var Default = ClassicV1
 //   - key maker: HKDF-SHA512;
 //   - key pair: MLDSA65-Ed25519-SHA512 (RFC 10073);
 //   - challenge: context-hash-sha512;
-//   - MAC: HMAC-SHA512.
+//   - MAC: HMAC-SHA512;
+//   - cipher: ChaCha20-Poly1305, which is fast and constant-time in software
+//     on devices without AES instructions, but not FIPS 140-approved.
 //
 // Its post-quantum parts are NIST category 3. Its key exchange combines the
 // two secrets with Go's HPKE hybrid KEM, not with ETSI's CatKDF, its one
@@ -52,6 +56,7 @@ var LiteV1 = Suite{
 	keyPair:     KeyPairTypeMLDSA65Ed25519,
 	challenge:   ChallengeTypeContextHashSHA512,
 	msgAuthCode: MsgAuthCodeTypeHMACSHA512,
+	cipher:      CipherTypeChaCha20Poly1305,
 }
 
 // SolidV1 is the post-quantum suite with a 256-bit security target (NIST
@@ -63,7 +68,8 @@ var LiteV1 = Suite{
 //   - key maker: HKDF-SHA512;
 //   - key pair: MLDSA87-ECDSA-P521-SHA512 (RFC 10073);
 //   - challenge: context-hash-sha512;
-//   - MAC: HMAC-SHA512.
+//   - MAC: HMAC-SHA512;
+//   - cipher: AES-256-GCM.
 //
 // Its weakest part is the classical half of the key exchange: P-384 gives
 // about 192 bits, as Go's standard library pairs ML-KEM-1024 with no stronger
@@ -77,6 +83,7 @@ var SolidV1 = Suite{
 	keyPair:     KeyPairTypeMLDSA87ECDSAP521,
 	challenge:   ChallengeTypeContextHashSHA512,
 	msgAuthCode: MsgAuthCodeTypeHMACSHA512,
+	cipher:      CipherTypeAES256GCM,
 }
 
 // Suite defines a collection of cryptographic algorithms to be used together.
@@ -90,6 +97,7 @@ type Suite struct {
 	keyPair     KeyPairType
 	challenge   ChallengeType
 	msgAuthCode MsgAuthCodeType
+	cipher      CipherType
 }
 
 // KeyExchangeType returns the key exchange algorithm type for this suite.
@@ -117,7 +125,12 @@ func (s Suite) MsgAuthCodeType() MsgAuthCodeType {
 	return s.msgAuthCode
 }
 
-// algorithms returns the suite's five algorithms.
+// CipherType returns the authenticated encryption algorithm type for this suite.
+func (s Suite) CipherType() CipherType {
+	return s.cipher
+}
+
+// algorithms returns the suite's algorithms, one of each family.
 func (s Suite) algorithms() []Algorithm {
-	return []Algorithm{s.keyExchange, s.keyMaker, s.keyPair, s.challenge, s.msgAuthCode}
+	return []Algorithm{s.keyExchange, s.keyMaker, s.keyPair, s.challenge, s.msgAuthCode, s.cipher}
 }

@@ -68,6 +68,10 @@ type LooseSequenceChecker struct {
 
 const fullBitMap = 0xFFFF_FFFF_FFFF_FFFF
 
+// looseSequenceWindow is how far behind the highest sequence number a
+// LooseSequenceChecker accepts a message: the bits of its view bitmap.
+const looseSequenceWindow = 64
+
 // NewLooseSequenceChecker returns a new LooseSequenceChecker.
 func NewLooseSequenceChecker() *LooseSequenceChecker {
 	return &LooseSequenceChecker{
@@ -110,7 +114,7 @@ func (lsc *LooseSequenceChecker) CheckInSequence(seqNum uint64) (ok bool) {
 		// Check the view bitmap.
 		diff := lsc.inHighest - seqNum
 		// Return if the position would be out of view of the bitmap.
-		if diff > 64 {
+		if diff > looseSequenceWindow {
 			return false
 		}
 		// Calculate position in view bitmap.

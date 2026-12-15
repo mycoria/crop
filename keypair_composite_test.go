@@ -44,12 +44,6 @@ func TestCompositeKeyPair_RejectsTamperedSignatures(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			flip := func(sig []byte, i int) []byte {
-				sig = bytes.Clone(sig)
-				sig[i] ^= 0x01
-				return sig
-			}
-
 			if err := kp.Verify(signTestData, sig); err != nil {
 				t.Fatalf("valid signature: %v", err)
 			}
@@ -59,8 +53,8 @@ func TestCompositeKeyPair_RejectsTamperedSignatures(t *testing.T) {
 				sig  []byte
 			}{
 				{"wrong data", []byte("other data"), sig},
-				{"flipped bit in the ML-DSA half", signTestData, flip(sig, 100)},
-				{"flipped bit in the classical half", signTestData, flip(sig, len(sig)-1)},
+				{"flipped bit in the ML-DSA half", signTestData, flipped(sig, 100)},
+				{"flipped bit in the classical half", signTestData, flipped(sig, len(sig)-1)},
 				{"truncated", signTestData, sig[:len(sig)-1]},
 				{"extended", signTestData, append(bytes.Clone(sig), 0)},
 				{"ML-DSA half only", signTestData, mldsaSig},
@@ -778,44 +772,6 @@ func TestCompositeMessage_ContextLength(t *testing.T) {
 	}
 	if err := kp.Verify(signTestData, make([]byte, 4000)); !errors.Is(err, ErrInvalidFormat) {
 		t.Fatalf("Verify with a 256-byte context: %v, want ErrInvalidFormat", err)
-	}
-}
-
-// TestCompositeKeyPair_Context checks that a signature verifies only with the
-// context it was made with, the empty one included, also through ToPublic and
-// with the longest context, so that signatures of one use of a key cannot be
-// passed off as another's.
-func TestCompositeKeyPair_Context(t *testing.T) {
-	t.Parallel()
-
-	for _, kpt := range compositeKeyPairTypes {
-		kp := mustNewKeyPair(t, kpt)
-		contexts := map[string][]byte{
-			"none":    nil,
-			"A":       []byte("context A"),
-			"B":       []byte("context B"),
-			"longest": bytes.Repeat([]byte{0xC}, 255),
-		}
-		configured := map[string]KeyPair{}
-		for name, ctx := range contexts {
-			configured[name] = mustWithOptions(t, kp, SignatureOptions{Context: ctx})
-		}
-		configured["none"] = kp // The unconfigured key pair has the empty context.
-
-		for signName, signer := range configured {
-			sig := mustSignWith(t, signer, signTestData)
-			for verifyName, verifier := range configured {
-				for _, kp := range []KeyPair{verifier, verifier.ToPublic()} {
-					err := kp.Verify(signTestData, sig)
-					switch {
-					case signName == verifyName && err != nil:
-						t.Errorf("%s: signed with %s, does not verify: %v", kpt, signName, err)
-					case signName != verifyName && !errors.Is(err, ErrSignatureInvalid):
-						t.Errorf("%s: signed with %s, verified with %s: %v, want ErrSignatureInvalid", kpt, signName, verifyName, err)
-					}
-				}
-			}
-		}
 	}
 }
 

@@ -8,8 +8,12 @@ import (
 	"crypto/sha3"
 	"crypto/sha512"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"hash"
+	"io"
+	"os"
+	"strconv"
 	"testing"
 
 	"github.com/zeebo/blake3"
@@ -85,6 +89,118 @@ func TestHash_New_IsValid_AndDigestAgainstReference(t *testing.T) {
 				if hasher.Size() != len(want) {
 					t.Fatalf("%s hasher.Size()=%d does not match digest len=%d", a.name, hasher.Size(), len(want))
 				}
+			}
+		})
+	}
+}
+
+// blake3Vectors holds the official BLAKE3 test vectors: a key, a context
+// string, and per input length the 131-byte extended outputs of the hash,
+// keyed hash and key derivation modes, in hex. Byte i of each input is
+// i mod 251.
+type blake3Vectors struct {
+	Key           string `json:"key"`
+	ContextString string `json:"context_string"`
+	Cases         []struct {
+		InputLen  int    `json:"input_len"`
+		Hash      string `json:"hash"`
+		KeyedHash string `json:"keyed_hash"`
+		DeriveKey string `json:"derive_key"`
+	} `json:"cases"`
+}
+
+// loadBLAKE3Vectors reads testdata/blake3_testvectors.json, which is
+// test_vectors/test_vectors.json of github.com/BLAKE3-team/BLAKE3 at commit
+// 3d2992d47ca48a023da9f20dd458d1dadc3ab895, unchanged and released under CC0
+// 1.0. It checks that all 35 cases are present, up to an input of 102400
+// bytes, so that a truncated file cannot leave the long inputs untested.
+func loadBLAKE3Vectors(t *testing.T) blake3Vectors {
+	t.Helper()
+
+	data, err := os.ReadFile("testdata/blake3_testvectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors blake3Vectors
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(vectors.Cases); n != 35 || vectors.Cases[n-1].InputLen != 102400 {
+		t.Fatalf("%d vectors, want 35 up to an input of 102400 bytes", n)
+	}
+	return vectors
+}
+
+// writeBLAKE3InPieces writes data to h in pieces of uneven sizes, below and
+// above BLAKE3's 1 KiB chunk and the 8 KiB that the blake3 package buffers.
+func writeBLAKE3InPieces(h *blake3.Hasher, data []byte) {
+	sizes := []int{1, 1023, 8193, 64}
+	for i := 0; len(data) > 0; i++ {
+		n := min(sizes[i%len(sizes)], len(data))
+		_, _ = h.Write(data[:n]) // Never returns an error.
+		data = data[n:]
+	}
+}
+
+// TestHash_BLAKE3_OfficialVectors checks BLAKE3 against the official test
+// vectors, with inputs of up to 100 KiB: the hash mode through crop's Hash,
+// and the keyed hash and key derivation modes, on which crop's MACs and key
+// makers build, through the blake3 package. Inputs of several 1 KiB chunks
+// run the package's SIMD backends, so that a backend that computes wrong
+// values on the CPU running the tests fails here instead of breaking MACs and
+// keys unnoticed. Each input is written at once and in uneven pieces, as the
+// package handles large and buffered writes differently, and the second pass
+// reuses the hasher through Reset, as crop's MACs reuse theirs.
+func TestHash_BLAKE3_OfficialVectors(t *testing.T) {
+	t.Parallel()
+
+	vectors := loadBLAKE3Vectors(t)
+	for _, tc := range vectors.Cases {
+		t.Run(strconv.Itoa(tc.InputLen), func(t *testing.T) {
+			t.Parallel()
+
+			input := make([]byte, tc.InputLen)
+			for i := range input {
+				input[i] = byte(i % 251)
+			}
+
+			if got, want := BLAKE3.Digest(input), mustHex(t, tc.Hash)[:32]; !bytes.Equal(got, want) {
+				t.Fatalf("BLAKE3.Digest\n got:  %x\n want: %x", got, want)
+			}
+
+			modes := []struct {
+				name      string
+				newHasher func() (*blake3.Hasher, error)
+				want      string
+			}{
+				{"hash", func() (*blake3.Hasher, error) { return blake3.New(), nil }, tc.Hash},
+				{"keyed hash", func() (*blake3.Hasher, error) { return blake3.NewKeyed([]byte(vectors.Key)) }, tc.KeyedHash},
+				{"derive key", func() (*blake3.Hasher, error) { return blake3.NewDeriveKey(vectors.ContextString), nil }, tc.DeriveKey},
+			}
+			for _, m := range modes {
+				want := mustHex(t, m.want)
+				h, err := m.newHasher()
+				if err != nil {
+					t.Fatal(err)
+				}
+				check := func(pass string) {
+					got := make([]byte, len(want))
+					if _, err := io.ReadFull(h.Digest(), got); err != nil {
+						t.Fatalf("%s, %s: %v", m.name, pass, err)
+					}
+					if !bytes.Equal(got, want) {
+						t.Fatalf("%s, %s: extended output\n got:  %x\n want: %x", m.name, pass, got, want)
+					}
+					if sum := h.Sum(nil); !bytes.Equal(sum, want[:32]) {
+						t.Fatalf("%s, %s: Sum\n got:  %x\n want: %x", m.name, pass, sum, want[:32])
+					}
+				}
+
+				_, _ = h.Write(input) // Never returns an error.
+				check("written at once")
+				h.Reset()
+				writeBLAKE3InPieces(h, input)
+				check("written in pieces after Reset")
 			}
 		})
 	}

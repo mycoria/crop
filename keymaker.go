@@ -92,7 +92,14 @@ func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 	if err := kmt.check(); err != nil {
 		return nil, err
 	}
+	return newKeyMaker(kmt, keyMaterial)
+}
 
+// newKeyMaker is New without the allow list check, for the key makers that a
+// SessionCipher makes for its later key periods: the session was allowed when
+// it was made, and keeps working after the allow list changes, as every other
+// object does.
+func newKeyMaker(kmt KeyMakerType, keyMaterial []byte) (KeyMaker, error) {
 	minKeySize := keyMakerMinKeySize
 	if kmt == KeyMakerTypeHKDFSHA512 {
 		minKeySize = hkdfSHA512MinKeySize
@@ -150,6 +157,9 @@ type Blake3Keymaker = BLAKE3KeyMaker
 
 // BLAKE3KeyMaker implements KeyMaker using BLAKE3 key derivation.
 type BLAKE3KeyMaker struct {
+	// sessionChains refuses to hand out a session's keys twice.
+	sessionChains
+
 	// lock keeps Burn from changing the material while deriving keys.
 	lock     sync.RWMutex
 	material []byte
@@ -211,6 +221,9 @@ func (b3km *BLAKE3KeyMaker) Burn() {
 // HKDFSHA512KeyMaker implements KeyMaker using HKDF with SHA-512 (RFC 5869).
 // All methods are safe for concurrent use.
 type HKDFSHA512KeyMaker struct {
+	// sessionChains refuses to hand out a session's keys twice.
+	sessionChains
+
 	// lock keeps Burn from changing the material while deriving keys.
 	lock     sync.RWMutex
 	material []byte

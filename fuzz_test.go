@@ -10,6 +10,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 )
 
 // FuzzMACVerify checks that Verify never panics on malformed MACs. The
@@ -255,6 +256,188 @@ func FuzzMakeKeys(f *testing.F) {
 			if _, err := kx.MakeKeys(exchMsg, KeyMakerTypeBLAKE3); !errors.Is(err, ErrCannotReuse) {
 				t.Fatalf("%s: key exchange was not used up after a successful MakeKeys: %v", kxt, err)
 			}
+		}
+	})
+}
+
+// FuzzSessionOpen checks that a session cipher's Open never panics and never
+// accepts a message that its peer did not seal, whatever the message and
+// additional data, in place or not. The ciphers are shared across iterations:
+// they are mutex-guarded, and every error is acceptable. Their keys are fixed,
+// so that the seeded genuine messages open in every fuzzing process.
+func FuzzSessionOpen(f *testing.F) {
+	// Both ends open: one opens AES-256-GCM with the nonce of the message, as
+	// outside FIPS 140 mode, and the other through Go's GCM with random
+	// nonces, as in it.
+	openers := make([]SessionCipher, 0, 2*len(allCipherTypes))
+	for _, ct := range allCipherTypes {
+		x, y := newSessionPairFrom(f, ct, false, testKeyMaterial32)
+		openers = append(openers, x, y)
+		// Seed the one message per end that may open, so that every
+		// opener's success path is in the corpus.
+		for _, sealer := range []SessionCipher{x, y} {
+			sealed, _, err := sealer.Seal(nil, []byte("message"), []byte("header"))
+			if err != nil {
+				f.Fatal(err)
+			}
+			f.Add(sealed, []byte("header"))
+		}
+	}
+	f.Add([]byte(nil), []byte(nil))
+	f.Add(bytes.Repeat([]byte{0xFF}, 64), []byte("header"))
+
+	f.Fuzz(func(t *testing.T, sealed, ad []byte) {
+		for _, opener := range openers {
+			// In place, as Mycoria opens, on a copy that Open may overwrite.
+			inPlace := slices.Clone(sealed)
+			var dst []byte
+			if len(inPlace) >= SessionSeqSize {
+				dst = inPlace[SessionSeqSize:SessionSeqSize]
+			}
+			opened, seq, err := opener.Open(dst, inPlace, ad)
+			if err == nil && (string(opened) != "message" || string(ad) != "header" || seq != 1) {
+				t.Fatalf("%s opened a message its peer did not seal: %x", opener.Type(), sealed)
+			}
+			// Then not in place, which fails either way: as a replay if the
+			// first try worked, and like it otherwise.
+			if _, _, err := opener.Open(nil, sealed, ad); err == nil {
+				t.Fatalf("%s opened a message twice: %x", opener.Type(), sealed)
+			}
+		}
+	})
+}
+
+// FuzzSessionRoundTrip checks that every message a session cipher seals, in
+// place or not, opens at its peer with the same plaintext and the sequence
+// number that Seal returned, in both directions: AES-256-GCM's ends seal with
+// counter and with random nonces, and each opens the other's.
+func FuzzSessionRoundTrip(f *testing.F) {
+	type pair struct{ sealer, opener SessionCipher }
+	pairs := make([]pair, 0, 2*len(allCipherTypes))
+	for _, ct := range allCipherTypes {
+		x, y := newSessionPair(f, ct, false)
+		pairs = append(pairs, pair{x, y}, pair{y, x})
+	}
+	f.Add([]byte("message"), []byte("header"))
+	f.Add([]byte(nil), []byte(nil))
+
+	f.Fuzz(func(t *testing.T, plaintext, ad []byte) {
+		if len(plaintext)+len(ad) > sessionMaxMessageSize {
+			return
+		}
+		for _, p := range pairs {
+			buf := make([]byte, len(plaintext)+p.sealer.Overhead())
+			copy(buf[SessionSeqSize:], plaintext)
+			sealed, sealSeq, err := p.sealer.Seal(buf[:0], buf[SessionSeqSize:SessionSeqSize+len(plaintext)], ad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opened, seq, err := p.opener.Open(sealed[SessionSeqSize:SessionSeqSize], sealed, ad)
+			if err != nil || !bytes.Equal(opened, plaintext) || seq != sealSeq {
+				t.Fatalf("%s: round trip in place of message %d opened %q as message %d, %v", p.sealer.Type(), sealSeq, opened, seq, err)
+			}
+			if sealed, sealSeq, err = p.sealer.Seal(nil, plaintext, ad); err != nil {
+				t.Fatal(err)
+			}
+			if opened, seq, err = p.opener.Open(nil, sealed, ad); err != nil || !bytes.Equal(opened, plaintext) || seq != sealSeq {
+				t.Fatalf("%s: round trip of message %d opened %q as message %d, %v", p.sealer.Type(), sealSeq, opened, seq, err)
+			}
+		}
+	})
+}
+
+// FuzzStorageOpen checks that Open, the reader and the ReaderAt of a storage
+// cipher never panic on any stream and additional data, and agree on what
+// they open and reject; and that the stream sealed with the input as its data
+// opens again.
+func FuzzStorageOpen(f *testing.F) {
+	ciphers := make([]StorageCipher, 0, len(allCipherTypes))
+	for _, ct := range allCipherTypes {
+		sc := newStorageCipher(f, ct)
+		ciphers = append(ciphers, sc)
+		for _, info := range []*StorageInfo{nil, {Name: "key.txt", Hash: BLAKE3, Digest: BLAKE3.Digest(nil), Custom: map[string]string{"k": "v"}}} {
+			sealed, err := sc.Seal([]byte("secret"), []byte("key-1"), info)
+			if err != nil {
+				f.Fatal(err)
+			}
+			f.Add(sealed, []byte("key-1"))
+		}
+	}
+	f.Add([]byte(nil), []byte(nil))
+	f.Add(bytes.Repeat([]byte{0xFF}, 64), []byte("key-1"))
+
+	f.Fuzz(func(t *testing.T, sealed, ad []byte) {
+		for _, sc := range ciphers {
+			_, _, _ = openStorageEvery(t, sc, sealed, ad)
+			again, err := sc.Seal(sealed, ad, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opened, _, err := sc.Open(again, ad); err != nil || !bytes.Equal(opened, sealed) {
+				t.Fatalf("%s: round trip opened %q, %v", sc.Type(), opened, err)
+			}
+		}
+	})
+}
+
+// FuzzStorageFirstChunk checks that Open, the reader and the ReaderAt never
+// panic on any plaintext of a stream's first chunk, which holds the metadata
+// and which whoever has the key chooses, alone or followed by another chunk,
+// and agree on what they open and reject.
+func FuzzStorageFirstChunk(f *testing.F) {
+	ciphers := make([]StorageCipher, 0, len(allCipherTypes))
+	for _, ct := range allCipherTypes {
+		ciphers = append(ciphers, newStorageCipher(f, ct))
+	}
+	for _, info := range []*StorageInfo{nil, {Name: "key.txt"}} {
+		encoded, err := encodeStorageInfo(info, time.Unix(0, 1))
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(storageFirstChunk(encoded, []byte("data")), false)
+		f.Add(storageFirstChunk(encoded, storagePlaintext(storageFirstChunkSize-storageInfoLengthSize-len(encoded))), true)
+	}
+	f.Add([]byte{0xff, 0xff}, false)
+
+	f.Fuzz(func(t *testing.T, first []byte, more bool) {
+		if len(first) > storageFirstChunkSize {
+			return
+		}
+		chunks := [][]byte{first}
+		if more {
+			chunks = append(chunks, []byte("more"))
+		}
+		for _, sc := range ciphers {
+			_, _, _ = openStorageEvery(t, sc, sealStorageChunks(t, sc, nil, chunks...), nil)
+		}
+	})
+}
+
+// FuzzStorageInfo checks that decoding a stream's metadata never panics on
+// any input, and that what it accepts is the one encoding of the metadata, so
+// that no metadata has two.
+func FuzzStorageInfo(f *testing.F) {
+	for _, info := range []*StorageInfo{
+		nil,
+		{Modified: time.Unix(0, 1), Name: "key.txt", Path: "/keys/key.txt", Hash: SHA256, Digest: SHA256.Digest(nil), Custom: map[string]string{"a": "b", "": ""}},
+	} {
+		encoded, err := encodeStorageInfo(info, time.Unix(0, -1))
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(encoded)
+	}
+	f.Add([]byte{0xa0})
+
+	f.Fuzz(func(t *testing.T, encoded []byte) {
+		info, err := decodeStorageInfo(encoded)
+		if err != nil {
+			return
+		}
+		// No metadata, and only it, encodes as nothing.
+		again, err := encodeStorageInfo(info, time.Time{})
+		if err != nil || !bytes.Equal(again, encoded) {
+			t.Fatalf("decoded %x, which encodes as %x, %v", encoded, again, err)
 		}
 	})
 }

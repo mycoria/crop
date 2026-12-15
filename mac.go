@@ -88,10 +88,14 @@ func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqCheck
 // parties must differ, so that the keys differ. Reserve the key context and
 // parties for these MAC keys, so that no other derived key equals them.
 // The derived keys are cleared before returning. It returns [ErrNotAllowed] for
-// a type that the allow list does not allow (see [SetAllowedSuites]).
+// a type that the allow list does not allow (see [SetAllowedSuites]), and an
+// error for a nil key maker.
 func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext, localParty, remoteParty string, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	if err := act.check(); err != nil {
 		return nil, err
+	}
+	if km == nil {
+		return nil, errMissingKeyMaker
 	}
 	if localParty == remoteParty {
 		return nil, errPartiesMustDiffer

@@ -2,7 +2,8 @@ package crop
 
 // Known-answer vectors pinning the wire formats of the value hasher, the key
 // derivation, the key material of the key exchange, the MAC and the keys
-// derived for it, the challenge response and the stored key encodings.
+// derived for it, the challenge response, the stored key encodings, and the
+// session and storage ciphers with their key schedules.
 // They double as cross-implementation vectors: other implementations must
 // produce exactly these bytes. A mismatch means the format changed: fix the
 // code, never the vector. Changing an existing vector, and retracting the
@@ -10,20 +11,24 @@ package crop
 // approval (AGENTS.md, Compatibility and wire formats).
 //
 // The composite signatures are pinned by RFC 10073's own vectors, which the
-// tests read from testdata.
+// tests read from testdata, and Ed25519 signatures with a context by RFC
+// 8032's.
 
 import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hpke"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // mustHex decodes a hex vector.
@@ -835,6 +840,365 @@ func TestVectors_CompositeSignatures(t *testing.T) {
 			if err := strict.Verify(vectors.M, tc.S); err == nil {
 				t.Fatalf("%s: high-s vector signature verifies with RequireLowS", kpt)
 			}
+		}
+	}
+}
+
+// sessionCipherVectors are the session cipher vectors: per key maker type and
+// cipher type, the first message that Alice seals with the parties "alice"
+// and "bob" under the key context "vector", and the first one of key period
+// 1, both of plaintext "crop session vector" with additional data "header".
+// AES-256-GCM has vectors of both its kinds of nonces: counter nonces, as
+// Alice seals outside Go's FIPS 140 mode, and random nonces, as she seals in
+// it, which are not deterministic and can only be opened.
+var sessionCipherVectors = []struct {
+	kmt              KeyMakerType
+	ct               CipherType
+	random           bool
+	first, nextFirst string
+}{
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeAES256GCM,
+		random:    true,
+		first:     "000000016507bc059bccde46edc6ba73e363240dbc9341b238897f9c54b946c8a3373b05f90533416df064e34d048d6174844b",
+		nextFirst: "001000010ae32612cc980e2f712f110dd3017d3d7f6d08fa117f5d1bc9f575c33ba41a008fc1996dbd595abb3ac856e4603bcc",
+	},
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeAES256GCM,
+		first:     "00000001d7ef808e168c511eed8cf5a3cfecfac39ecf3da161fd7b651d0e594566955d955a59e65961f3300000000000000001",
+		nextFirst: "00100001aebfdd7615336d2e351861d7876e0937728e7b373dd2a81ec427b37b85ccd3cd5d99aabc70fe6f0000000000100001",
+	},
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeChaCha20Poly1305,
+		first:     "00000001157840e3ed6d15788256a9f7ca965dd6902a9eea1206056ae45c535e6fa7f962997843",
+		nextFirst: "010000011511a3901c43bb9c7043b79795f230bcd7d7eb8ca2cb9081c9e80d486d3496c4d55cdb",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeAES256GCM,
+		random:    true,
+		first:     "00000001e819c0314fc4ab53a72e07094afb8b5ff17846383390ea95daff33578abccd8c344d520dd74fd5a9579a233fe841fb",
+		nextFirst: "00100001862bc24a9af8985692190027435b9fb295de5e4f2e646abe9be3f88413e0aced42c7105afe1c6a3b7001030ed2ba8d",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeAES256GCM,
+		first:     "000000018da5242a8bc2654660be86dd0cc8a80b1c767fe289f17486ca13d4a6c69bc4cdf3f4a44095a6cd0000000000000001",
+		nextFirst: "0010000118f2ec4dca06962a24efdada284f8403f3f58368a6740eadbddf8d49a8bb0d08f3d52bdb52aa220000000000100001",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeChaCha20Poly1305,
+		first:     "000000012f12d5213c91af436a9d9f4b106da205e4d1a657827a9626af74c42876c041ce57642f",
+		nextFirst: "0100000179111ad136efb79117ddabb566d3ffcb5b2907982113b87da33e8f63cdf225e1937558",
+	},
+}
+
+// newVectorKeyMaker returns the key maker of the type that the session and
+// storage cipher vectors derive their keys with.
+func newVectorKeyMaker(t *testing.T, kmt KeyMakerType) KeyMaker {
+	t.Helper()
+
+	km, err := NewKeyMaker(kmt, []byte("crop key maker vector material!!"))
+	if err != nil {
+		t.Fatalf("%s: NewKeyMaker: %v", kmt, err)
+	}
+	return km
+}
+
+// newVectorSessionCipher returns the session cipher of the vectors of the key
+// maker type and cipher type for one party. With gcmCounter, it seals
+// AES-256-GCM with counter nonces and opens with the nonce of the message, as
+// outside Go's FIPS 140 mode; else it seals and opens through Go's GCM with
+// random nonces, as in it. FIPS 140-only mode refuses gcmCounter.
+func newVectorSessionCipher(t *testing.T, kmt KeyMakerType, ct CipherType, local, remote string, gcmCounter bool) SessionCipher {
+	t.Helper()
+
+	c, err := ct.newSession(newVectorKeyMaker(t, kmt), "vector", local, remote, false, gcmCounter)
+	if err != nil {
+		t.Fatalf("%s %s: NewSessionCipher: %v", kmt, ct, err)
+	}
+	return c
+}
+
+// openSessionCipherVector checks that Bob opens a vector message as the
+// plaintext of the vectors, with the given sequence number.
+func openSessionCipherVector(t *testing.T, bob SessionCipher, vector string, wantSeq uint64) {
+	t.Helper()
+
+	opened, seq, err := bob.Open(nil, mustHex(t, vector), []byte("header"))
+	if err != nil || string(opened) != "crop session vector" {
+		t.Fatalf("%s: vector of message %d opened %q, %v", bob.Type(), wantSeq, opened, err)
+	}
+	if seq != wantSeq {
+		t.Fatalf("%s: vector has sequence number %d, want %d", bob.Type(), seq, wantSeq)
+	}
+}
+
+// TestVectors_SessionCipher pins the session cipher of every cipher type over
+// both key maker types: the chain keys derived for the parties, the key
+// schedule across a key period, the nonces and additional data, and the
+// message format seq ‖ ciphertext ‖ tag ‖ nonce. Alice's deterministic
+// messages must equal the vectors. Bob, the peer with the parties swapped,
+// opens every vector, AES-256-GCM's both with the nonce of the message and
+// through Go's GCM with random nonces, the first one at sequence number 1 and
+// the second one at the first sequence number of key period 1. A change in
+// any of these makes peers of different versions fail.
+func TestVectors_SessionCipher(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range sessionCipherVectors {
+		alice := newVectorSessionCipher(t, v.kmt, v.ct, "alice", "bob", !v.random)
+		bobs := []SessionCipher{
+			newVectorSessionCipher(t, v.kmt, v.ct, "bob", "alice", false),
+			newVectorSessionCipher(t, v.kmt, v.ct, "bob", "alice", true),
+		}
+		for _, step := range []struct {
+			seq  uint64
+			want string
+		}{
+			{1, v.first},
+			{alice.(*sessionCipher).periodStart(1), v.nextFirst},
+		} {
+			setNextSealSeq(t, alice, step.seq)
+			sealed, _, err := alice.Seal(nil, []byte("crop session vector"), []byte("header"))
+			if err != nil {
+				t.Fatalf("%s %s: Seal: %v", v.kmt, v.ct, err)
+			}
+			if !v.random && !bytes.Equal(sealed, mustHex(t, step.want)) {
+				t.Fatalf("%s %s: vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, step.want)
+			}
+			for _, bob := range bobs {
+				openSessionCipherVector(t, bob, step.want, step.seq)
+			}
+		}
+	}
+}
+
+// storageVectorInfo is the metadata of the storage cipher's metadata vector,
+// with every field set.
+var storageVectorInfo = StorageInfo{
+	Created:  time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC),
+	Modified: time.Date(2026, 6, 7, 8, 9, 10, 11, time.UTC),
+	Name:     "vector.txt",
+	Path:     "/crop/vector.txt",
+	Hash:     BLAKE3,
+	Digest:   BLAKE3.Digest([]byte("crop storage vector")),
+	Custom:   map[string]string{"crop": "vector"},
+}
+
+// storageCipherVectors are the storage cipher's vectors of every cipher type
+// over both key maker types, all sealed by a cipher with the key context
+// "vector" and the key ID 7, with the additional data "key-1" and the salt
+// 00 01 … 1f. short
+// seals "crop storage vector" without metadata, with counter nonces, whose
+// prefix continues the salt's count, 20 21 … 27; random seals it with Go's GCM
+// with random nonces, as in Go's FIPS 140 mode, for AES-256-GCM; twoChunks is
+// the SHA-256 digest of the stream that seals 65 537 bytes of storagePlaintext
+// without metadata with counter nonces, in two chunks. info seals "crop
+// storage vector" with storageVectorInfo, for one key maker type and cipher
+// type, as the metadata's encoding does not depend on them. period1 is the
+// chunk that seals "crop storage vector" as chunk 2²⁰, not the last, the first
+// of key period 1, in the stream that short starts.
+var storageCipherVectors = []struct {
+	kmt                                     KeyMakerType
+	ct                                      CipherType
+	short, random, twoChunks, info, period1 string
+}{
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeAES256GCM,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000000000dfcb3d412f164a041492076de8bf9ae175ef8ee2fdc21048f52fcb882499166b3642b9fe4",
+		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f573cf40d5717f7475ca970d806ceec047b033895d9abdd587b62fdc04986313d964b69d21820c98727b8a53abffbbe6b50",
+		twoChunks: "737675fe03e58ebf2585e30c07d7d299b68d44bea1a04175c591a64e40f48e00",
+		period1:   "20212223242526270010000028aed50273bd3522edd742b7461e541acfe1727d1627b5f8089400ae2707e3c4971956",
+	},
+	{
+		kmt:       KeyMakerTypeBLAKE3,
+		ct:        CipherTypeChaCha20Poly1305,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000c8558fd98590a98f26fd3e87e2b792255de62c9638502e029efdf396eabc65e6828e2786b7",
+		twoChunks: "6fc220a78d15dfe58fbfc4bafa130c6d8f2ecccfdb2eefc25d3c5bc90b8793af",
+		period1:   "202122232425262700100000735852d23650f25c652a69c8a370e3955f38209f5bbc7c9c47c440825d59dd37aef328",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeAES256GCM,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000000008877b2435a5ef335ef8b8a13f3c4b88d7be711e107f02e756a2d4c2a0427785015e8f968c5",
+		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2a08b2d449bb4e7cda37b293a8d1d671c971eaf444eafd04ef82d440e7bcf1506f00411dcd99bdb13f8a443b64fccd8134",
+		twoChunks: "63bf99cbc5f65b420665c0ea40a381263e0efb3cd839db25904c28357ef40069",
+		info:      "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526270000000088e476555d4fa02efda6b433dfe4ab9f70e508eb1fc747fc9ff973b9df599b72f403e4270a4f4dd8b3020a9d4728fcf4c0db0bf723805eaa715d0521145ad9fc12fc09148ed09b8a29a054bc57fb3bf8c511cb10f2fb98e6260e73ec7cadf82a6c89f80b69f6b2df0f7b6b263ebddd84984826480163ce9d0038bf89f07c1542f87fabfa77071f9c61c0cb6a8e7131f079dc16faa5ac4404d972db97dc92d398a94f6abcab66553245338fb75765fc15b63eeab84b39b27b",
+		period1:   "20212223242526270010000041fcce8a722d60e8f8e1d5b6e896416413c7f07cd69bc3828172814f1b9506fa232603",
+	},
+	{
+		kmt:       KeyMakerTypeHKDFSHA512,
+		ct:        CipherTypeChaCha20Poly1305,
+		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000b5ec369831205a649781c8a8395abffdefb8bc54f3e398e1fdc69c1960dad16398d7a7f33e",
+		twoChunks: "f2dd9192eb3c3c275998d4f42edfc49c367eb668ece584d7078e9987654cb6cc",
+		period1:   "2021222324252627001000007eadd5e4b32cb337eb6db7136d699599f5c13d0650db833a3fe26bd94746adcd3d9d8f",
+	},
+}
+
+// openStorageVectors checks that a storage cipher of the key maker type and
+// cipher type, made as a program makes it, opens the type's vectors as their
+// data and metadata.
+func openStorageVectors(t *testing.T, kmt KeyMakerType, ct CipherType) {
+	t.Helper()
+
+	sc, err := NewStorageCipher(ct, newVectorKeyMaker(t, kmt), "vector", 7)
+	if err != nil {
+		t.Fatalf("%s %s: NewStorageCipher: %v", kmt, ct, err)
+	}
+	for _, v := range storageCipherVectors {
+		if v.kmt != kmt || v.ct != ct {
+			continue
+		}
+		for _, vector := range []struct {
+			sealed string
+			info   *StorageInfo
+		}{
+			{v.short, nil},
+			{v.random, nil},
+			{v.info, &storageVectorInfo},
+		} {
+			if vector.sealed == "" {
+				continue
+			}
+			opened, info, err := sc.Open(mustHex(t, vector.sealed), []byte("key-1"))
+			if err != nil || string(opened) != "crop storage vector" || !reflect.DeepEqual(info, vector.info) {
+				t.Fatalf("%s %s: vector opened %q, %+v, %v", kmt, ct, opened, info, err)
+			}
+		}
+		stream, err := sc.(*storageCipher).newStream(mustHex(t, v.short)[:storageHeaderSize], []byte("key-1"), false)
+		if err != nil {
+			t.Fatalf("%s %s: newStream: %v", kmt, ct, err)
+		}
+		opened, err := stream.open(nil, mustHex(t, v.period1), storageVectorPeriodIndex, false)
+		if err != nil || string(opened) != "crop storage vector" {
+			t.Fatalf("%s %s: period 1 vector opened %q, %v", kmt, ct, opened, err)
+		}
+	}
+}
+
+// TestVectors_StorageCipher pins the storage cipher of every cipher type over
+// both key maker types: the key derived for the cipher type, each stream's
+// keys, also that of key period 1, the format version ‖ key ID ‖ salt, then
+// chunks of nonce ‖ ciphertext ‖ tag, the counter nonces, the chunks'
+// additional data and size, and the metadata's encoding. A cipher with fixed
+// random bytes and time must seal the vectors exactly, and a cipher made as a
+// program makes it must open them. A change makes data stored by an earlier
+// version unreadable.
+func TestVectors_StorageCipher(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range storageCipherVectors {
+		seal := func(data []byte, info *StorageInfo) []byte {
+			t.Helper()
+
+			sc, err := NewStorageCipher(v.ct, newVectorKeyMaker(t, v.kmt), "vector", 7)
+			if err != nil {
+				t.Fatalf("%s %s: NewStorageCipher: %v", v.kmt, v.ct, err)
+			}
+			sealed, err := fixStorageCipher(sc).Seal(data, []byte("key-1"), info)
+			if err != nil {
+				t.Fatalf("%s %s: Seal: %v", v.kmt, v.ct, err)
+			}
+			return sealed
+		}
+		if sealed := seal([]byte("crop storage vector"), nil); !bytes.Equal(sealed, mustHex(t, v.short)) {
+			t.Fatalf("%s %s: vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, v.short)
+		}
+		if digest := sha256.Sum256(seal(storagePlaintext(65_537), nil)); !bytes.Equal(digest[:], mustHex(t, v.twoChunks)) {
+			t.Fatalf("%s %s: two-chunk vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, digest, v.twoChunks)
+		}
+		if v.info != "" {
+			if sealed := seal([]byte("crop storage vector"), &storageVectorInfo); !bytes.Equal(sealed, mustHex(t, v.info)) {
+				t.Fatalf("%s %s: metadata vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, v.info)
+			}
+		}
+		if chunk := sealStoragePeriodVector(t, v.kmt, v.ct); !bytes.Equal(chunk, mustHex(t, v.period1)) {
+			t.Fatalf("%s %s: period 1 vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, chunk, v.period1)
+		}
+		openStorageVectors(t, v.kmt, v.ct)
+	}
+}
+
+// storageVectorPeriodIndex is the index of the period1 vector's chunk.
+const storageVectorPeriodIndex = 1 << storagePeriodBits
+
+// sealStoragePeriodVector seals the period1 vector of the key maker type and
+// cipher type, with a cipher with fixed random bytes, which no writer can
+// reach in a test: it would have to write 64 GiB first.
+func sealStoragePeriodVector(t *testing.T, kmt KeyMakerType, ct CipherType) []byte {
+	t.Helper()
+
+	sc, err := NewStorageCipher(ct, newVectorKeyMaker(t, kmt), "vector", 7)
+	if err != nil {
+		t.Fatalf("%s %s: NewStorageCipher: %v", kmt, ct, err)
+	}
+	impl := fixStorageCipher(sc)
+	header := []byte{storageVersion, 7, 30: 0, 31: 0, 32: 0, 33: 0}
+	impl.random(header[2:])
+	stream, err := impl.newStream(header, []byte("key-1"), true)
+	if err != nil {
+		t.Fatalf("%s %s: newStream: %v", kmt, ct, err)
+	}
+	chunk, err := stream.seal(nil, []byte("crop storage vector"), storageVectorPeriodIndex, false)
+	if err != nil {
+		t.Fatalf("%s %s: seal: %v", kmt, ct, err)
+	}
+	return chunk
+}
+
+// TestVectors_Ed25519ctx checks Ed25519 key pairs with a context against the
+// Ed25519ctx test vectors of RFC 8032, section 7.2: the signatures, which are
+// deterministic, and that each verifies with its context and not as pure
+// Ed25519, so that a key pair with a context interoperates with other
+// Ed25519ctx implementations.
+func TestVectors_Ed25519ctx(t *testing.T) {
+	t.Parallel()
+
+	const (
+		seed1   = "0305334e381af78f141cb666f6199f57bc3495335a256a95bd2a55bf546663f6"
+		public1 = "dfc9425e4f968f7f0c29f0259cf5f9aed6851c2bb4ad8bfb860cfee0ab248292"
+		msg1    = "f726936d19c800494e3fdaff20b276a8"
+	)
+	for _, v := range []struct{ name, seed, public, msg, ctx, sig string }{
+		{"foo", seed1, public1, msg1, "666f6f",
+			"55a4cc2f70a54e04288c5f4cd1e45a7bb520b36292911876cada7323198dd87a" +
+				"8b36950b95130022907a7fb7c4e9b2d5f6cca685a587b4b21f4b888e4e7edb0d"},
+		{"bar", seed1, public1, msg1, "626172",
+			"fc60d5872fc46b3aa69f8b5b4351d5808f92bcc044606db097abab6dbcb1aee3" +
+				"216c48e8b3b66431b5b186d1d28f8ee15a5ca2df6668346291c2043d4eb3e90d"},
+		{"foo2", seed1, public1, "508e9e6882b979fea900f62adceaca35", "666f6f",
+			"8b70c1cc8310e1de20ac53ce28ae6e7207f33c3295e03bb5c0732a1d20dc6490" +
+				"8922a8b052cf99b7c4fe107a5abb5b2c4085ae75890d02df26269d8945f84b0b"},
+		{"foo3", "ab9c2853ce297ddab85c993b3ae14bcad39b2c682beabc27d6d4eb20711d6560",
+			"0f1d1274943b91415889152e893d80e93275a1fc0b65fd71b4b0dda10ad7d772", msg1, "666f6f",
+			"21655b5f1aa965996b3f97b3c849eafba922a0a62992f73b3d1b73106a84ad85" +
+				"e9b86a7b6005ea868337ff2d20a7f5fbd4cd10b0be49a68da2b2e0dc0ad8960f"},
+	} {
+		opts := SignatureOptions{Context: mustHex(t, v.ctx)}
+		kp, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), IsPrivate: true, Key: mustHex(t, v.seed+v.public)})
+		if err != nil {
+			t.Fatalf("%s: load private key: %v", v.name, err)
+		}
+		msg := mustHex(t, v.msg)
+		if sig := mustSignWith(t, mustWithOptions(t, kp, opts), msg); !bytes.Equal(sig, mustHex(t, v.sig)) {
+			t.Errorf("%s: signature %x, want %s", v.name, sig, v.sig)
+		}
+
+		pub, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), Key: mustHex(t, v.public)})
+		if err != nil {
+			t.Fatalf("%s: load public key: %v", v.name, err)
+		}
+		if err := mustWithOptions(t, pub, opts).Verify(msg, mustHex(t, v.sig)); err != nil {
+			t.Errorf("%s: vector does not verify: %v", v.name, err)
+		}
+		if err := pub.Verify(msg, mustHex(t, v.sig)); !errors.Is(err, ErrSignatureInvalid) {
+			t.Errorf("%s: verified as pure Ed25519: %v, want ErrSignatureInvalid", v.name, err)
 		}
 	}
 }

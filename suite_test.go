@@ -18,12 +18,13 @@ func TestSuites(t *testing.T) {
 		kp    KeyPairType
 		ch    ChallengeType
 		mac   MsgAuthCodeType
+		ct    CipherType
 	}{
-		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3},
+		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3, CipherTypeChaCha20Poly1305},
 		// Default stays ClassicV1, for the callers that still use it.
-		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3},
-		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
-		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512},
+		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3, CipherTypeChaCha20Poly1305},
+		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512, CipherTypeChaCha20Poly1305},
+		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512, CipherTypeAES256GCM},
 	} {
 		s := tc.suite
 		if got := s.KeyExchangeType(); got != tc.kx || !got.IsValid() {
@@ -41,13 +42,16 @@ func TestSuites(t *testing.T) {
 		if got := s.MsgAuthCodeType(); got != tc.mac || !got.IsValid() {
 			t.Fatalf("%s: MsgAuthCodeType() = %q", tc.name, got)
 		}
+		if got := s.CipherType(); got != tc.ct || !got.IsValid() {
+			t.Fatalf("%s: CipherType() = %q", tc.name, got)
+		}
 	}
 }
 
 // TestSuites_WorkTogether checks that the algorithms of each suite work
 // together in a protocol: a key exchange in both roles whose key maker feeds
-// the MAC handlers, a signature over the exchange messages, and a
-// challenge-response.
+// the MAC handlers and the session ciphers, a signature over the exchange
+// messages, and a challenge-response.
 func TestSuites_WorkTogether(t *testing.T) {
 	t.Parallel()
 
@@ -76,8 +80,8 @@ func TestSuites_WorkUnderDefaultAllowList(t *testing.T) { //nolint:paralleltest 
 }
 
 // checkSuiteWorks runs the algorithms of the suite together, as a protocol
-// does: a key exchange, MACs from its keys, a signature over the exchange
-// messages, and a challenge-response.
+// does: a key exchange, MACs and session ciphers from its keys, a signature
+// over the exchange messages, and a challenge-response.
 func checkSuiteWorks(t *testing.T, suite Suite) {
 	t.Helper()
 
@@ -104,6 +108,22 @@ func checkSuiteWorks(t *testing.T, suite Suite) {
 	}
 	if err := bobMAC.Verify("hello", []byte("hi bob"), mustSign(t, aliceMAC, "hello", []byte("hi bob"))); err != nil {
 		t.Fatalf("MAC from the shared keys does not verify: %v", err)
+	}
+
+	aliceCipher, err := NewSessionCipher(suite.CipherType(), aliceKeys, "suite test", "alice", "bob", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobCipher, err := NewSessionCipher(suite.CipherType(), bobKeys, "suite test", "bob", "alice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, _, err := aliceCipher.Seal(nil, []byte("hi bob"), []byte("header"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened, _, err := bobCipher.Open(nil, sealed, []byte("header")); err != nil || string(opened) != "hi bob" {
+		t.Fatalf("session cipher from the shared keys: opened %q, %v", opened, err)
 	}
 
 	signer := mustNewKeyPair(t, suite.KeyPairType())
@@ -167,6 +187,8 @@ func TestTypeStrings(t *testing.T) {
 		{MsgAuthCodeTypeHMACBLAKE3.String(), "HMAC-BLAKE3"},
 		{MsgAuthCodeTypeBLAKE3.String(), "BLAKE3"},
 		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},
+		{CipherTypeAES256GCM.String(), "AES-256-GCM"},
+		{CipherTypeChaCha20Poly1305.String(), "ChaCha20-Poly1305"},
 
 		// Deprecated names.
 		{SHA2_224.String(), "SHA-224"},

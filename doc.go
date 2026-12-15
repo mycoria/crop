@@ -7,6 +7,8 @@
 //   - message authentication with replay protection: [MsgAuthCodeHandler] and
 //     [SequenceChecker];
 //   - challenge-response: [Challenge];
+//   - authenticated encryption: [SessionCipher] for sessions and
+//     [StorageCipher] for data at rest ([CipherType]);
 //   - key storage: [StoredKey].
 //
 // A [Suite] names the algorithms that a protocol uses together, and they never
@@ -19,7 +21,7 @@
 // By default, crop accepts only post-quantum hybrid key exchanges and
 // signatures: its allow list starts with the algorithms of LiteV1 and SolidV1
 // ([DefaultAllowedSuites]), and every constructor and loader of a key
-// exchange, key maker, key pair, MAC handler or challenge returns
+// exchange, key maker, key pair, MAC handler, challenge or cipher returns
 // [ErrNotAllowed] for any other algorithm. Hashes ([Hash], [ValueHasher]) are
 // not on the list: a protocol that takes a hash name from a peer or from
 // storage checks it against the one it expects. A package that still needs the
@@ -30,7 +32,7 @@
 // objects made before a change keep working.
 //
 // Crop validates what it receives and fails closed: an invalid key, MAC,
-// signature, challenge response or encoding returns an error.
+// signature, challenge response, sealed message or encoding returns an error.
 //
 // # Using crop safely
 //
@@ -50,9 +52,8 @@
 //     [ValueHasher], together with a context unique to the protocol, and sign
 //     the hash. That keeps other uses of the key pair from being made to sign
 //     the same bytes only if they too sign nothing but such hashes with their
-//     own context, never bytes that a peer chooses. A composite key pair can
-//     also bind every signature to a context of its use, with
-//     [WithSignatureOptions].
+//     own context, never bytes that a peer chooses. A key pair can also bind
+//     every signature to a context of its use, with [WithSignatureOptions].
 //   - Verify signatures through crop. [LoadKeyPair] rejects malformed keys and
 //     public keys for which anyone can forge signatures: Ed25519 keys of small
 //     order, and composite keys whose ML-DSA half is degenerate (a t1 close
@@ -87,10 +88,31 @@
 //     is authenticated, as a [MsgAuthCodeHandler] does. The checker records
 //     every number it accepts, so a forged high number would make it reject
 //     the genuine messages that follow.
+//   - Make each peer's [SessionCipher] of a session from a key maker that
+//     belongs to that session alone, such as the one an authenticated key
+//     exchange returns, with the roles that the key exchange fixes, such as
+//     initiator and responder, as the parties, swapped on the other side, and
+//     burn the key maker once the cipher is made. A receiver that misses a
+//     whole key period in a row, 2²⁰ or 2²⁴ messages, cannot catch up and
+//     needs a new session; so does a sender whose Seal fails with an error
+//     that matches [ErrNewKeyNeeded].
+//   - Derive a [StorageCipher]'s key from key material kept for storage, and
+//     put what identifies the item, such as its name, into the additional
+//     data, so that sealed items cannot be swapped. Treat what a
+//     [StorageReader] read as unauthenticated until it returned io.EOF, and
+//     check the name or path of a stream's [StorageInfo] before you write to
+//     it: whoever has the key chooses them.
 //
 // Single-use objects enforce their limits: a [KeyExchange] makes keys once, a
-// [Challenge] accepts one response, and a [MsgAuthCodeHandler] accepts each
-// sequence number once, after it has checked the MAC.
+// [Challenge] accepts one response, a [MsgAuthCodeHandler] accepts each
+// sequence number once, after it has checked the MAC, and a [SessionCipher]
+// does the same after it has authenticated the message. crop's key makers key
+// one end of a session only, so that its keys seal and open in one cipher
+// each; a SessionCipher takes no other [KeyMaker], also none that wraps or
+// embeds crop's, as it could not refuse a second cipher on the same keys. A
+// SessionCipher changes keys before one reaches its limit, and a
+// [StorageCipher] keys each stream on its own, changes its key every 64 GiB and
+// seals at most 256 TiB in one.
 //
 // Burn makes an object unusable, and the calls that can fail return [ErrBurned]
 // afterwards. What it wipes differs:
@@ -103,6 +125,9 @@
 //   - A [KeyExchange] and a [MsgAuthCodeHandler] only drop their references to
 //     the keys, as neither crypto/ecdh, crypto/hpke nor the hash packages can
 //     clear a private key or a hash state.
+//   - A [SessionCipher] clears its chain keys and nonce IVs, and drops its
+//     AEADs; a [StorageCipher] clears its key material, and its writers and
+//     readers fail too. crypto/cipher cannot clear an AEAD's key schedule.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop
