@@ -60,6 +60,8 @@ type compositeParams struct {
 
 // compositeParamsOf returns the constants of a composite key pair type.
 func compositeParamsOf(kpType KeyPairType) compositeParams {
+	// RFC 10073 pairs ML-DSA-87 with ECDSA P-521 and ML-DSA-65 with Ed25519;
+	// MLDSA87 and MLDSA65 return FIPS 204's fixed parameter sets.
 	if kpType == KeyPairTypeMLDSA87ECDSAP521 {
 		return compositeParams{
 			label:                   "COMPSIG-MLDSA87-ECDSA-P521-SHA512",
@@ -177,7 +179,9 @@ func newCompositeKeyPair(kpType KeyPairType) (KeyPair, error) {
 	// never returns an error.
 	_, _ = rand.Read(seed)
 	if kpType == KeyPairTypeMLDSA87ECDSAP521 {
-		// GenerateKey picks a uniform scalar below the order.
+		// GenerateKey picks a uniform non-zero scalar below the order, from
+		// crypto/rand's source whatever reader it is given; Bytes returns a
+		// copy of it, 66 bytes big-endian, which is cleared below.
 		ecKey, err := ecdh.P521().GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, err
@@ -227,7 +231,9 @@ func loadCompositePrivateKey(kpType KeyPairType, privKey []byte) (KeyPair, error
 		case allZero(scalar):
 			return nil, ErrZeroKey
 		}
-		// ParseRawPrivateKey rejects a scalar that is not below the order.
+		// ParseRawPrivateKey rejects a scalar that is zero or not below the
+		// order, and computes the public key from it. It copies the scalar
+		// into a key that crypto/ecdsa cannot clear.
 		keys.ecPriv, err = ecdsa.ParseRawPrivateKey(elliptic.P521(), scalar)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
@@ -241,13 +247,16 @@ func loadCompositePrivateKey(kpType KeyPairType, privKey []byte) (KeyPair, error
 		if allZero(classical) {
 			return nil, ErrZeroKey
 		}
+		// The size check above makes classical a 32-byte seed, for which
+		// NewKeyFromSeed does not panic; Public copies the derived public key.
 		keys.edPriv = ed25519.NewKeyFromSeed(classical)
 		keys.edPub = keys.edPriv.Public().(ed25519.PublicKey)
 	}
 
 	// The seed has the right size, which is all NewPrivateKey checks, so it
 	// fails only where ML-DSA is unavailable, as in Go's FIPS 140-3 module
-	// v1.0.0.
+	// v1.0.0. It expands the seed into a key that crypto/mldsa cannot clear;
+	// PublicKey derives the public key from it.
 	keys.mldsaPriv, err = mldsa.NewPrivateKey(params.mldsa, seed)
 	if err != nil {
 		clear(keys.edPriv)
@@ -279,7 +288,9 @@ func loadCompositePublicKey(kpType KeyPairType, pubKey []byte) (KeyPair, error) 
 	if mldsaWeakPublicKey(mldsaPart, params.mldsaPolys) {
 		return nil, fmt.Errorf("%w: ML-DSA public key is weak: anyone can forge signatures for it", ErrInvalidFormat)
 	}
-	// The key has the right size, which is all NewPublicKey checks.
+	// The key has the right size, which is all NewPublicKey checks: every
+	// 10-bit t1 coefficient is valid in FIPS 204, so it accepts the weak keys
+	// that mldsaWeakPublicKey rejects.
 	mldsaPub, err := mldsa.NewPublicKey(params.mldsa, mldsaPart)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
@@ -292,6 +303,9 @@ func loadCompositePublicKey(kpType KeyPairType, pubKey []byte) (KeyPair, error) 
 
 	switch kpType {
 	case KeyPairTypeMLDSA87ECDSAP521:
+		// ParseUncompressedPublicKey rejects a point that is not uncompressed,
+		// not on the curve, or the point at infinity. P-521 has cofactor 1, so
+		// no other point has small order.
 		keys.ecPub, err = ecdsa.ParseUncompressedPublicKey(elliptic.P521(), classical)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
@@ -312,9 +326,11 @@ func loadCompositePublicKey(kpType KeyPairType, pubKey []byte) (KeyPair, error) 
 func (keys *compositeKeys) encodePublicKey() []byte {
 	classical := []byte(keys.edPub)
 	if keys.ecPub != nil {
-		// Bytes fails only for invalid keys, and the key was parsed.
+		// Bytes fails only for invalid keys, and the key was parsed. It
+		// encodes the point uncompressed, as RFC 10073 requires.
 		classical, _ = keys.ecPub.Bytes()
 	}
+	// mldsa's Bytes is FIPS 204's pkEncode; Concat copies both halves.
 	return slices.Concat(keys.mldsaPub.Bytes(), classical)
 }
 
@@ -389,6 +405,8 @@ func compositeMessage(label string, context, data []byte) ([]byte, error) {
 	if contextLen > maxSignatureContextSize {
 		return nil, fmt.Errorf("%w: signature context longer than %d bytes", ErrInvalidFormat, maxSignatureContextSize)
 	}
+	// Both composite types pre-hash the data with SHA-512, which takes data
+	// of any size.
 	digest := sha512.Sum512(data)
 	return slices.Concat([]byte(compositePrefix), []byte(label), []byte{byte(contextLen)}, context, digest[:]), nil
 }
@@ -486,7 +504,9 @@ func (ckp *CompositeKeyPair) Sign(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	// Signing is hedged: randomized, and still safe with a broken source of
-	// randomness. It fails only for a context longer than 255 bytes.
+	// randomness. Sign ignores its reader and draws from crypto/rand's
+	// source. It fails only for a context longer than 255 bytes; the label is
+	// the ML-DSA context, so that the half verifies only for this type.
 	mldsaSig, err := keys.mldsaPriv.Sign(nil, msg, &mldsa.Options{Context: params.label})
 	if err != nil {
 		return nil, err
@@ -500,6 +520,8 @@ func (ckp *CompositeKeyPair) Sign(data []byte) ([]byte, error) {
 			return nil, err
 		}
 	default:
+		// edPriv is NewKeyFromSeed's 64-byte key, consistent by construction,
+		// for which Sign does not panic.
 		classicalSig = ed25519.Sign(keys.edPriv, msg)
 	}
 	return slices.Concat(mldsaSig, classicalSig), nil
@@ -515,6 +537,8 @@ type ecdsaSignature struct {
 // both valid, so requiring low s keeps a signature from being changed into
 // another valid one.
 func ecdsaLowS(pub *ecdsa.PublicKey, der []byte) bool {
+	// asn1.Unmarshal parses the SEQUENCE of two INTEGERs that VerifyASN1
+	// accepted; rest catches trailing data all the same.
 	var sig ecdsaSignature
 	if rest, err := asn1.Unmarshal(der, &sig); err != nil || len(rest) != 0 {
 		return false
@@ -528,6 +552,10 @@ func ecdsaLowS(pub *ecdsa.PublicKey, der []byte) bool {
 // the signature in DER, with s in low-s form: (r, s) and (r, n−s) both verify,
 // and normalizing s lets verifiers that require low s accept the signature.
 func signECDSALowS(priv *ecdsa.PrivateKey, msg []byte) ([]byte, error) {
+	// The 64-byte digest is shorter than P-521's order, so Sign uses all of
+	// it. Sign ignores its reader and draws from crypto/rand's source; it is
+	// hedged, mixing the key and the digest into the nonce, so that a broken
+	// source of randomness does not leak the key.
 	digest := sha512.Sum512(msg)
 	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
 	if err != nil {
@@ -538,6 +566,8 @@ func signECDSALowS(priv *ecdsa.PrivateKey, msg []byte) ([]byte, error) {
 	if s.Cmp(new(big.Int).Rsh(n, 1)) > 0 {
 		s.Sub(n, s)
 	}
+	// asn1.Marshal encodes the positive r and s as minimal DER INTEGERs, the
+	// form that VerifyASN1 requires.
 	return asn1.Marshal(ecdsaSignature{R: r, S: s})
 }
 
@@ -571,12 +601,15 @@ func (ckp *CompositeKeyPair) Verify(data, sig []byte) error {
 	if err != nil {
 		return err
 	}
+	// mldsa.Verify fails for a signature of the wrong size or a malformed
+	// hint, too; the label is the ML-DSA context, as in Sign.
 	if mldsa.Verify(keys.mldsaPub, msg, mldsaSig, &mldsa.Options{Context: params.label}) != nil {
 		return ErrSignatureInvalid
 	}
 	switch keys.kpType {
 	case KeyPairTypeMLDSA87ECDSAP521:
-		// VerifyASN1 rejects trailing data and non-minimal DER.
+		// VerifyASN1 rejects trailing data and non-minimal DER, and accepts
+		// both s and n−s.
 		digest := sha512.Sum512(msg)
 		if !ecdsa.VerifyASN1(keys.ecPub, digest[:], classicalSig) {
 			return ErrSignatureInvalid
@@ -586,7 +619,8 @@ func (ckp *CompositeKeyPair) Verify(data, sig []byte) error {
 		}
 	default:
 		// Verify rejects signatures that are not 64 bytes, and a
-		// non-canonical s.
+		// non-canonical s. It panics for a public key that is not 32 bytes,
+		// which both loaders rule out.
 		if !ed25519.Verify(keys.edPub, msg, classicalSig) {
 			return ErrSignatureInvalid
 		}

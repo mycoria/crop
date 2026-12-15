@@ -17,7 +17,9 @@ func NewSecret(length int) []byte {
 
 	// Read random data into secret.
 	secret := make([]byte, length)
-	// crypto/rand.Read never returns an error.
+	// crypto/rand.Read always fills secret and never returns an error: if the
+	// operating system fails to deliver randomness, it crashes the program
+	// rather than return predictable bytes.
 	rand.Read(secret)
 	return secret
 }

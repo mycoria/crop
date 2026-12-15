@@ -94,6 +94,9 @@ func (kpType KeyPairType) New() (KeyPair, error) {
 
 	switch kpType {
 	case KeyPairTypeEd25519:
+		// GenerateKey reads the 32-byte seed from the reader it is given,
+		// crypto/rand.Reader, which never fails; the public key is the
+		// private key's last 32 bytes, derived from the seed.
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, err
@@ -206,6 +209,8 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 		if len(opts.Context) == 0 {
 			return kp, nil
 		}
+		// Enforced is set in FIPS 140-only mode, outside
+		// fips140.WithoutEnforcement.
 		if fips140.Enforced() {
 			return nil, errEd25519ctxFIPS140Only
 		}
@@ -281,6 +286,8 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Public copies the derived public key, which a seed always makes a valid
+	// point of prime order.
 	return &Ed25519KeyPair{
 		pubKey:      privKey.Public().(ed25519.PublicKey),
 		privKey:     privKey,
@@ -294,6 +301,9 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 // wrong one leaks the private key. Callers use the returned key, which is
 // consistent by construction.
 func ed25519ConsistentKey(privKey ed25519.PrivateKey) (ed25519.PrivateKey, error) {
+	// NewKeyFromSeed panics for a seed that is not 32 bytes: every caller
+	// checks for a 64-byte private key first. The keys hold the secret seed,
+	// so compare them in constant time.
 	derived := ed25519.NewKeyFromSeed(privKey[:ed25519.SeedSize])
 	if subtle.ConstantTimeCompare(derived, privKey) != 1 {
 		clear(derived)
@@ -345,6 +355,9 @@ var ed25519SmallOrderKeys = func() (keys [7][ed25519.PublicKeySize]byte) {
 // a point on the curve. Verifying signatures also accepts non-canonical
 // encodings, which would give a key more than one encoding.
 func isCanonicalPoint(pubKey ed25519.PublicKey) bool {
+	// SetBytes rejects bytes that encode no point, and accepts every encoding
+	// of one, also with a y of p or more; Bytes returns the canonical one. The
+	// key is public, so bytes.Equal's timing is fine.
 	point, err := new(edwards25519.Point).SetBytes(pubKey)
 	return err == nil && bytes.Equal(point.Bytes(), pubKey)
 }
@@ -397,6 +410,8 @@ func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) (*
 		return nil, err
 	}
 
+	// Public copies the private key's last 32 bytes as they are, without
+	// checking them against the seed: Sign and Verify check them.
 	if len(pubKey) == 0 && len(privKey) == ed25519.PrivateKeySize {
 		pubKey = privKey.Public().(ed25519.PublicKey)
 	}
@@ -510,6 +525,12 @@ func (edkp *Ed25519KeyPair) Sign(data []byte) (signature []byte, err error) {
 			return nil, err
 		}
 		defer clear(derived)
+		// Sign is deterministic and ignores rand. It uses the public key in
+		// the private key as is, hence derived. With the options' zero Hash,
+		// it signs pure Ed25519, or Ed25519ctx for a context, which it would
+		// refuse above 255 bytes and in FIPS 140-only mode, as crop does
+		// first. crypto/ed25519 caches the expanded key until derived is
+		// garbage collected, a copy that crop cannot clear.
 		return derived.Sign(rand.Reader, data, edkp.options())
 	default:
 		// Signing would panic.
@@ -540,7 +561,10 @@ func (edkp *Ed25519KeyPair) Verify(data, sig []byte) error {
 	}
 	// The public key is valid, and so are the options: the context is at most
 	// 255 bytes, and allowed in the FIPS 140 mode, so every error is about the
-	// signature.
+	// signature. VerifyWithOptions panics for a public key that is not 32
+	// bytes, which the validation rules out; it rejects a signature that is
+	// not 64 bytes or whose s is not reduced, and verifies without the
+	// cofactor, as RFC 8032 allows.
 	if err := ed25519.VerifyWithOptions(keys.pubKey, data, sig, edkp.options()); err != nil {
 		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	}

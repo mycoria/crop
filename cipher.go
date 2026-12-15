@@ -190,12 +190,20 @@ var (
 func (ct CipherType) newAEAD(key []byte) (cipher.AEAD, error) {
 	switch ct {
 	case CipherTypeAES256GCM:
+		// NewCipher copies the key and picks AES by its size: the callers
+		// pass 32 bytes, AES-256. NewGCMWithRandomNonce draws a 12-byte
+		// nonce from crypto/rand's source for every Seal. Its documentation
+		// allows a key 2³² messages at most, without enforcing it; the
+		// callers' key periods stay far below.
 		block, err := aes.NewCipher(key)
 		if err != nil {
 			return nil, err
 		}
 		return cipher.NewGCMWithRandomNonce(block)
 	case CipherTypeChaCha20Poly1305:
+		// New copies the key, and fails for one that is not 32 bytes and in
+		// FIPS 140-only mode, which check refuses first. Its 12-byte nonces
+		// come from the caller and must never repeat under a key.
 		return chacha20poly1305.New(key)
 	default:
 		return nil, fmt.Errorf("cipher type %s not yet implemented", ct)
@@ -206,6 +214,9 @@ func (ct CipherType) newAEAD(key []byte) (cipher.AEAD, error) {
 // caller, for sealing with counter nonces and for opening with the nonces of
 // the messages; it copies the key. Go's FIPS 140-only mode refuses it.
 func newCounterGCM(key []byte) (cipher.AEAD, error) {
+	// NewGCM's nonces come from the caller and must never repeat under a
+	// key; the callers seal with counter nonces only. Its Seal and Open panic
+	// for a nonce that is not 12 bytes.
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -372,6 +383,8 @@ func NewSessionCipher(ct CipherType, km KeyMaker, keyContext, localParty, remote
 
 // NewSession is NewSessionCipher.
 func (ct CipherType) NewSession(km KeyMaker, keyContext, localParty, remoteParty string, strict bool) (SessionCipher, error) {
+	// fips140.Enabled is set by GODEBUG=fips140=on or only, and cannot change
+	// while the program runs.
 	return ct.newSession(km, keyContext, localParty, remoteParty, strict, !fips140.Enabled())
 }
 
@@ -528,6 +541,8 @@ type sessionKey struct {
 // (NIST SP 800-38D, 8.2.1). buf belongs to the cipher, as a nonce on the stack
 // would escape to the heap through the cipher.AEAD interface.
 func (k *sessionKey) nonce(buf *[cipherNonceSize]byte, seq uint64) []byte {
+	// The XOR of the IV's last 8 bytes, big-endian, with seq gives each
+	// sequence number its own nonce under the key.
 	*buf = k.iv
 	binary.BigEndian.PutUint64(buf[cipherNonceSize-8:], binary.BigEndian.Uint64(k.iv[cipherNonceSize-8:])^seq)
 	return buf[:]
@@ -679,6 +694,8 @@ func (s *sessionCipher) periodStart(period uint64) uint64 {
 // and which may be random, do not bind the sequence number, so its additional
 // data does.
 func gcmAdditionalData(buf []byte, seq uint64, additionalData []byte) []byte {
+	// The sequence number has a fixed 8 bytes, so that it and the additional
+	// data split one way only.
 	buf = binary.BigEndian.AppendUint64(buf[:0], seq)
 	return append(buf, additionalData...)
 }
@@ -725,6 +742,10 @@ func (s *sessionCipher) Seal(dst, plaintext, additionalData []byte) ([]byte, uin
 	// else it allocates the whole message once.
 	start := len(dst)
 	sealed := slices.Grow(dst, s.Overhead()+len(plaintext))[:start+SessionSeqSize]
+	// cipher.AEAD.Seal panics if its output overlaps the plaintext other than
+	// exactly, or the additional data at all. Each key seals each sequence
+	// number once, and the number is the counter nonce, or bound in the
+	// additional data next to a random nonce.
 	switch {
 	case !s.cipherType.nonceInMessage():
 		sealed = s.sealKey.aead.Seal(sealed, s.sealKey.nonce(&s.sealNonce, seq), plaintext, additionalData)
@@ -781,6 +802,8 @@ func (s *sessionCipher) Open(dst, sealed, additionalData []byte) ([]byte, uint64
 		return nil, 0, errOpenTooLong
 	}
 
+	// The check above leaves at least Overhead bytes, more than the 4 that
+	// Uint32 reads.
 	seq := restoreSeq(s.openHighest, binary.BigEndian.Uint32(sealed))
 	if seq == 0 {
 		return nil, 0, errOpenSeqZero
@@ -790,6 +813,10 @@ func (s *sessionCipher) Open(dst, sealed, additionalData []byte) ([]byte, uint64
 		return nil, 0, err
 	}
 
+	// cipher.AEAD.Open clears its output if the message does not
+	// authenticate, both in Go's GCM and in x/crypto's ChaCha20-Poly1305, and
+	// panics for a nonce of the wrong size: a counter nonce has 12 bytes, and
+	// so has the nonce that ends a GCM message of at least Overhead bytes.
 	var plaintext []byte
 	body := sealed[SessionSeqSize:]
 	switch {
@@ -1196,7 +1223,7 @@ func (info *StorageInfo) check() error {
 		// Only the current names, so that each hash has one name in the
 		// format, and its streams still open once crop drops the old names.
 		return fmt.Errorf("%w: hash name from before v0.4.0, use %s", errInvalidStorageInfo, oldHashNames[info.Hash])
-	case info.Hash != "" && len(info.Digest) != info.Hash.New().Size():
+	case info.Hash != "" && len(info.Digest) != info.Hash.New().Size(): // New is not nil: the cases above refuse unknown names.
 		return fmt.Errorf("%w: %s digest of %d bytes", errInvalidStorageInfo, info.Hash, len(info.Digest))
 	}
 	for key, value := range info.Custom {
@@ -1260,6 +1287,8 @@ func encodeStorageInfo(info *StorageInfo, now time.Time) ([]byte, error) {
 	if !info.Modified.IsZero() {
 		wire.Modified = unixNano(info.Modified)
 	}
+	// Marshal writes the core deterministic encoding: the shortest lengths,
+	// and map keys in sorted order, so that each metadata has one encoding.
 	encoded, err := storageInfoEncMode.Marshal(&wire)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errInvalidStorageInfo, err)
@@ -1284,6 +1313,11 @@ func decodeStorageInfo(encoded []byte) (*StorageInfo, error) {
 	if len(encoded) == 0 {
 		return nil, nil //nolint:nilnil // nil is no metadata, which is valid.
 	}
+	// The encoding comes from a chunk that authenticated, so only a holder of
+	// the key chose it, and it is at most a chunk long. Unmarshal with the
+	// strict options refuses what storageInfoDecMode lists, and bounds
+	// nesting and the number of elements; it accepts encodings that are not
+	// the shortest or not sorted, which the check below refuses.
 	var wire storageInfoWire
 	if err := storageInfoDecMode.Unmarshal(encoded, &wire); err != nil || wire.Created == nil {
 		return nil, errStorageInfo
@@ -1338,6 +1372,7 @@ func NewStorageCipher(ct CipherType, km KeyMaker, keyContext string, keyID uint8
 
 // NewStorage is NewStorageCipher.
 func (ct CipherType) NewStorage(km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
+	// fips140.Enabled cannot change while the program runs; see NewSession.
 	return ct.newStorage(km, keyContext, keyID, !fips140.Enabled())
 }
 
@@ -1588,6 +1623,9 @@ func (st *storageStream) seal(dst, plaintext []byte, index uint64, last bool) ([
 		// Go's GCM with random nonces draws the nonce and prepends it.
 		return aead.Seal(dst, nil, plaintext, ad[:]), nil //nolint:gosec // GCM with random nonces draws the nonce itself.
 	}
+	// The counter nonce is the stream's random prefix and the chunk's index:
+	// a stream seals each index once, and no other stream has its keys, so no
+	// nonce repeats under a key.
 	var nonce [cipherNonceSize]byte
 	copy(nonce[:], st.noncePrefix[:])
 	binary.BigEndian.PutUint32(nonce[storageNoncePrefixSize:], uint32(index)) //nolint:gosec // Indexes are below storageMaxChunks.
@@ -1608,6 +1646,8 @@ func (st *storageStream) open(dst, chunk []byte, index uint64, last bool) ([]byt
 		return nil, err
 	}
 	ad := storageChunkAD(index, last)
+	// Open clears its output if the chunk does not authenticate. The chunk
+	// is longer than its overhead, so its 12-byte nonce is whole.
 	var plaintext []byte
 	if st.randomNonces {
 		plaintext, err = aead.Open(dst, nil, chunk, ad[:])
@@ -1649,6 +1689,8 @@ func splitStorageInfo(first []byte) (*StorageInfo, []byte, error) {
 	if len(first) < storageInfoLengthSize {
 		return nil, nil, errStorageInfo
 	}
+	// The 2-byte length comes from an authenticated chunk, and is checked
+	// against it before use.
 	end := storageInfoLengthSize + int(binary.BigEndian.Uint16(first))
 	if end > len(first) {
 		return nil, nil, errStorageInfo

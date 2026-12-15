@@ -104,6 +104,10 @@ func (h Hash) New() hash.Hash {
 		h = current
 	}
 
+	// crypto.Hash.New panics for a hash that is not linked into the binary:
+	// the blank imports above link every one named here, and the hash tests
+	// check each against its package's own function. blake3.New is unkeyed
+	// BLAKE3 with a 32-byte digest.
 	switch h {
 	// SHA2
 	case SHA224:
@@ -179,6 +183,8 @@ func (h Hash) Digest(data []byte) []byte {
 // storage with IsValid first.
 func (h Hash) Verify(data, checksum []byte) error {
 	newChecksum := h.Digest(data)
+	// ConstantTimeCompare returns 0 at once for a checksum of another length,
+	// which reveals only that length; equal lengths take constant time.
 	if subtle.ConstantTimeCompare(checksum, newChecksum) != 1 {
 		return ErrChecksumMismatch
 	}
@@ -236,6 +242,7 @@ func (vh *ValueHasher) AddString(data string) {
 func (vh *ValueHasher) AddUint(n uint64) {
 	var buf [8]byte
 	b := buf[:]
+	// Always 8 bytes, so that each number has one encoding.
 	binary.BigEndian.PutUint64(b, n)
 	vh.addField(valueHasherTypeUint, b)
 }
@@ -244,10 +251,12 @@ func (vh *ValueHasher) AddUint(n uint64) {
 func (vh *ValueHasher) addField(fieldType byte, data []byte) {
 	vh.fieldCnt++
 
-	// Note: All writes here cannot fail.
-	// If things are so bad that they do, it is okay to panic.
+	// Note: All writes here cannot fail: hash.Hash promises that Write never
+	// returns an error. If things are so bad that they do, it is okay to panic.
 
-	// Write the field header: position, type and length.
+	// Write the field header: position, type and length. It has a fixed size,
+	// with big-endian numbers of 8 bytes, so that the stream splits into its
+	// fields one way only.
 	var header [17]byte
 	binary.BigEndian.PutUint64(header[:8], vh.fieldCnt)
 	header[8] = fieldType
@@ -271,6 +280,7 @@ func (vh *ValueHasher) addField(fieldType byte, data []byte) {
 // Sum writes the end of the field list to the hash, so call it only once.
 func (vh *ValueHasher) Sum(dst []byte) []byte {
 	vh.finish()
+	// hash.Hash.Sum appends the digest without changing the hash's state.
 	return vh.hasher.Sum(dst)
 }
 
@@ -289,7 +299,7 @@ func (vh *ValueHasher) finish() {
 	}
 	binary.BigEndian.PutUint64(finisher[:8], vh.fieldCnt)
 
-	// Write finisher.
+	// Write finisher. Write never fails; see addField.
 	_, err := vh.hasher.Write(finisher[:])
 	if err != nil {
 		panic(err)
