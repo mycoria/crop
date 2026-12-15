@@ -13,7 +13,7 @@ import (
 	"github.com/zeebo/blake3"
 	_ "golang.org/x/crypto/blake2b" // Register algorithms.
 	_ "golang.org/x/crypto/blake2s" // Register algorithms.
-	_ "golang.org/x/crypto/sha3"    // Register algorithms.
+	_ "golang.org/x/crypto/sha3"    // Imports crypto/sha3, which registers SHA-3.
 )
 
 // Hash is a hash algorithm. Its name is the one that Go's crypto.Hash gives it,

@@ -159,11 +159,12 @@ All randomness comes from `crypto/rand`. Since Go 1.26, what a program does to
 
 | Call | Source |
 |---|---|
-| `rand.Read`: `NewSecret`, MAC nonces, storage headers, composite key seeds | `crypto/rand.Reader` as the program sets it; Go's own source if it is unchanged. Never returns an error: it crashes the program if the OS fails |
-| `ed25519.GenerateKey(rand.Reader)` in `KeyPairType.New` | the reader it is given: the same as `rand.Read` |
-| `ecdh` `GenerateKey`, `ecdsa.Sign`, `mldsa` `Sign`, `hpke` key generation and encapsulation, GCM with random nonces | Go's own source, ignoring the reader, unless `GODEBUG=cryptocustomrand=1` |
+| `rand.Read`: `NewSecret`, MAC nonces, storage headers, composite key seeds | `crypto/rand.Reader` as the program sets it; Go's own source if it is unchanged. Never returns an error: it crashes the program if the OS, or a reader the program set, fails. A reader the program set fills a heap copy first, which cannot be cleared |
+| `ed25519.GenerateKey(rand.Reader)` in `KeyPairType.New` | the reader it is given: the same as `rand.Read`. It returns a replaced reader's error, and FIPS 140-only mode refuses a replaced reader |
+| `ecdh` key generation (X25519, P-521) and `ecdsa.Sign` | Go's own source; under `GODEBUG=cryptocustomrand=1`, the reader they are given: `crypto/rand.Reader` as the program sets it |
+| `mldsa` Sign, `hpke` key generation and encapsulation, GCM with random nonces | Go's own source, always: they take no reader, or ignore it |
 
-A test cannot make the last row deterministic by replacing the reader.
+A test cannot make the last two rows deterministic by replacing the reader alone.
 `testing/cryptotest.SetGlobalRandom` can, but only outside parallel tests, and Go may change
 how an algorithm uses its randomness. So no known-answer vector depends on it: the vectors pin
 what follows from fixed keys, and the storage cipher takes its random source as a field, which
@@ -214,10 +215,12 @@ another type.
   - the expanded Ed25519 key, which `crypto/ed25519` caches per private key slice until that
     slice is collected;
   - every string and every new slice that an encoding returns: `StoredKey.Text`, `Bytes` and
-    `JSON`.
+    `JSON`;
+  - the heap copy through which `rand.Read` passes the bytes of a `crypto/rand.Reader` that
+    the program set.
 
-  `doc.go` covers these with "Even a cleared key may leave copies in memory that Go cannot
-  reach".
+  `doc.go`'s _Burn_ section names all of these but the Ed25519 cache and the encodings, which
+  its closing "Even a cleared key may leave copies in memory that Go cannot reach" covers.
 
 ### The allow list
 
@@ -291,6 +294,9 @@ The **Input** column says where the data the call works on comes from:
 - **local**: from the program, or computed by CROP;
 - **none**: the call takes no data, as a random source or a mode check does.
 
+A row may name several sources, such as "peer, storage or local" for a hash that hashes
+whatever its caller has.
+
 **Checked** names what the call site relies on and how it holds.
 
 | Package | Import path | Version |
@@ -298,6 +304,8 @@ The **Input** column says where the data the call works on comes from:
 | `aes`, `cipher`, `ecdh`, `ecdsa`, `ed25519`, `elliptic`, `fips140`, `hkdf`, `hmac`, `hpke`, `mldsa`, `rand`, `sha512`, `subtle` | `crypto/…` | Go 1.27 |
 | `crypto`, `hash`, `asn1`, `binary`, `json`, `big` | `crypto`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/json`, `math/big` | Go 1.27 |
 | `chacha20poly1305` | `golang.org/x/crypto/chacha20poly1305` | v0.60.0 |
+| `blake2b`, `blake2s`, `sha3`: blank imports in `hash.go`, reached through `crypto.Hash.New` | `golang.org/x/crypto/…` | v0.60.0 |
+| `sha256`: blank import in `hash.go` | `crypto/sha256` | Go 1.27 |
 | `blake3` | `github.com/zeebo/blake3` | v0.3.0 |
 | `edwards25519` | `filippo.io/edwards25519` | v1.2.0 |
 | `cbor` | `github.com/fxamacker/cbor/v2` | v2.10.0 |
@@ -319,11 +327,11 @@ The **Input** column says where the data the call works on comes from:
 |---|---|---|---|---|
 | `CipherType.check` | `fips140.Enforced` | refuses ChaCha20-Poly1305 in FIPS 140-only mode | none | before any key is derived; x/crypto refuses only when the AEAD is made |
 | `CipherType.newAEAD` | `aes.NewCipher`, `cipher.NewGCMWithRandomNonce`, `chacha20poly1305.New` | the AEAD of a cipher type | local: a derived 32-byte key | all copy the key; random-nonce GCM has NonceSize 0, prepends its nonce and allows 2³² messages per key, far above a key period; ChaCha20-Poly1305's nonces come from CROP's counters |
-| `newCounterGCM` | `aes.NewCipher`, `cipher.NewGCM` | AES-256-GCM with counter nonces | local: a derived key | Seal and Open panic on a nonce other than 12 bytes; FIPS 140 mode refuses it, so only callers outside that mode use it |
+| `newCounterGCM` | `aes.NewCipher`, `cipher.NewGCM` | AES-256-GCM with counter nonces | local: a derived key | Seal and Open panic on a nonce other than 12 bytes; FIPS 140-only mode refuses it, and CROP uses it only outside FIPS 140 mode, where Go approves only random nonces |
 | `CipherType.NewSession` | `fips140.Enabled` | picks counter or random GCM nonces | none | fixed by GODEBUG at start-up |
 | `(*sessionKey).nonce` | `binary.BigEndian.PutUint64`, `binary.BigEndian.Uint64` | counter nonce: the IV XOR the sequence number | local | each sequence number gets its own nonce under a key |
 | `gcmAdditionalData` | `binary.BigEndian.AppendUint64` | binds the sequence number into GCM's additional data | local | fixed 8 bytes, so it and the additional data split one way |
-| `(*sessionCipher).Seal` | `cipher.AEAD.Seal`, `binary.BigEndian.PutUint32` | seals a numbered message | local | Seal panics on inexact overlap, which the reserved sequence number prevents; each key seals each number once |
+| `(*sessionCipher).Seal` | `cipher.AEAD.Seal`, `binary.BigEndian.PutUint32` | seals a numbered message | local | Seal panics on any overlap but the documented in-place layout, the plaintext 4 bytes into dst's buffer: a caller's error, as the doc comment says; each key seals each number once |
 | `(*sessionCipher).Open` | `binary.BigEndian.Uint32`, `cipher.AEAD.Open` | opens a numbered message | peer | length checked before both; Open clears its output on failure; the sequence window changes only after Open succeeds |
 | `var storageInfoEncMode` | `cbor.CoreDetEncOptions` | deterministic metadata encoding | none | one encoding per metadata |
 | `mustEncMode` | `cbor.EncOptions.EncMode` | builds the encoding mode | none | fixed options, so an error is a programmer error |
@@ -357,11 +365,11 @@ The **Input** column says where the data the call works on comes from:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `Hash.New` | `crypto.Hash.New`, `blake3.New` | a hash by name | local or storage: the name | `crypto.Hash.New` panics for a hash not linked in, and the blank imports link each one named; unknown names give nil |
-| `Hash.Digest` | `hash.Hash.Write`, `hash.Hash.Sum`, `hash.Hash.Reset` | one-shot digest | any | Write never fails; panics for an invalid hash, as documented |
+| `Hash.New` | `crypto.Hash.New`, `blake3.New` | a hash by name | local or storage: the name | `crypto.Hash.New` panics for a hash not linked in; the blank imports link each one named: SHA-256 and SHA-512 from `crypto/…`, BLAKE2b and BLAKE2s from x/crypto, which register them, and SHA-3 through x/crypto's `sha3`, which imports `crypto/sha3`, the package that registers it; unknown names give nil |
+| `Hash.Digest` | `hash.Hash.Write`, `hash.Hash.Sum`, `hash.Hash.Reset` | one-shot digest | peer, storage or local | Write never fails; panics for an invalid hash, as documented |
 | `Hash.Verify` | `subtle.ConstantTimeCompare` | compares a checksum | peer or storage | constant time for equal lengths |
-| `(*ValueHasher).AddUint` | `binary.BigEndian.PutUint64` | a number field | any | always 8 bytes, so each number has one encoding |
-| `(*ValueHasher).addField` | `binary.BigEndian.PutUint64`, `hash.Hash.Write` | a field's fixed-size header and data | any | the stream splits into fields one way; Write never fails |
+| `(*ValueHasher).AddUint` | `binary.BigEndian.PutUint64` | a number field | peer, storage or local | always 8 bytes, so each number has one encoding |
+| `(*ValueHasher).addField` | `binary.BigEndian.PutUint64`, `hash.Hash.Write` | a field's fixed-size header and data | peer, storage or local | the stream splits into fields one way; Write never fails |
 | `(*ValueHasher).finish` | `binary.BigEndian.PutUint64`, `hash.Hash.Write` | the end of the field list | local | type 0xFF, which no field has |
 | `(*ValueHasher).Sum` | `hash.Hash.Sum` | appends the digest | local | Sum leaves the state unchanged |
 
@@ -369,17 +377,17 @@ The **Input** column says where the data the call works on comes from:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `KeyExchangeType.New` | `ecdh.X25519`, `ecdh.Curve.GenerateKey`, `rand.Reader`, `ecdh.PrivateKey.PublicKey`, `ecdh.PublicKey.Bytes`, `hpke.KEM.GenerateKey`, `hpke.PrivateKey.PublicKey`, `hpke.PublicKey.Bytes` | ephemeral key pairs | none | key generation ignores the reader; X25519 fails in FIPS 140-only mode; Bytes copies |
+| `KeyExchangeType.New` | `ecdh.X25519`, `ecdh.Curve.GenerateKey`, `rand.Reader`, `ecdh.PrivateKey.PublicKey`, `ecdh.PublicKey.Bytes`, `hpke.KEM.GenerateKey`, `hpke.PrivateKey.PublicKey`, `hpke.PublicKey.Bytes` | ephemeral key pairs | none | key generation draws from Go's own source (X25519 reads the reader under `GODEBUG=cryptocustomrand=1`); X25519 fails in FIPS 140-only mode; Bytes copies |
 | `(*X25519KeyExchange).MakeKeys` | `ecdh.X25519`, `ecdh.Curve.NewPublicKey`, `ecdh.PrivateKey.ECDH`, `ecdh.PublicKey.Bytes` | the shared secret | peer | NewPublicKey accepts any 32 bytes and copies; ECDH rejects a low-order point, whose secret is all zeros, in constant time; the material binds both public keys |
 | `newHybridKEMKeyExchange` | `hpke.MLKEM768X25519`, `hpke.MLKEM1024P384` | the KEM of a type | none | draft-ietf-hpke-pq: the combiner hashes both secrets with the curve half's ciphertext and public key |
-| `(*HybridKEMKeyExchange).encapsulate` | `hpke.KEM.NewPublicKey`, `hpke.NewSender`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Sender.Export` | the responder's reply and secret | peer | NewPublicKey checks the size, ML-KEM's modulus and P-384 points; CROP rejects an all-zero ML-KEM key; NewSender rejects a low-order X25519 part; export only, so no AEAD nonces; Export allows at most 65535 bytes |
+| `(*HybridKEMKeyExchange).encapsulate` | `hpke.KEM.NewPublicKey`, `hpke.NewSender`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Sender.Export` | the responder's reply and secret | peer | NewPublicKey checks the size, ML-KEM's modulus and P-384 points; CROP rejects an all-zero ML-KEM key; NewSender rejects a low-order X25519 part; export only, so no AEAD nonces; Export fails above 16320 bytes, HKDF-SHA512's limit, and CROP asks for 64 |
 | `(*HybridKEMKeyExchange).decapsulate` | `hpke.NewRecipient`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Recipient.Export` | the initiator's secret | peer | the size and the curve point are checked; ML-KEM rejects implicitly, so a changed ciphertext gives another secret without an error, which only an authenticated exchange catches |
 
 ### `keymaker.go`
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `(*BLAKE3KeyMaker).DeriveKeyInto` | `blake3.NewDeriveKey`, `blake3.Hasher.Digest`, `blake3.Digest.Read` | derives a key | local: context and party | the derive_key context is a constant; the fields go through a ValueHasher; the length is bounded; the XOF fills any length without an error |
+| `(*BLAKE3KeyMaker).DeriveKeyInto` | `blake3.NewDeriveKey`, `blake3.Hasher.Digest`, `blake3.Digest.Read` | derives a key | local: the key material, context and party | the derive_key context is a constant; the fields go through a ValueHasher; the length is bounded; the XOF fills any length without an error |
 | `(*HKDFSHA512KeyMaker).DeriveKeyInto` | `sha512.New` | hashes the fields into HKDF's info | local | the info is 64 bytes whatever the fields' size |
 | `hkdfSHA512Into` | `hkdf.Key`, `sha512.New` | HKDF-SHA512 | local | fails above 255 × 64 bytes, which the callers bound; in FIPS 140-only mode it needs a secret of 14 bytes, below the 32 that key makers require; the result is cleared once copied |
 
@@ -387,12 +395,12 @@ The **Input** column says where the data the call works on comes from:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `KeyPairType.New` | `ed25519.GenerateKey`, `rand.Reader` | a new Ed25519 key pair | none | reads the seed from `crypto/rand.Reader` as the program sets it |
+| `KeyPairType.New` | `ed25519.GenerateKey`, `rand.Reader` | a new Ed25519 key pair | none | reads the seed from `crypto/rand.Reader` as the program sets it: the default one never fails, and a replaced one's error is returned |
 | `WithSignatureOptions` | `fips140.Enforced` | refuses Ed25519ctx in FIPS 140-only mode | none | an error instead of a failed verification |
 | `loadEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key of a loaded private key | storage | the key was derived from its seed and checked by `ed25519ConsistentKey` |
 | `ed25519ConsistentKey` | `ed25519.NewKeyFromSeed`, `subtle.ConstantTimeCompare` | checks a private key against its seed | storage or local | NewKeyFromSeed panics on a seed other than 32 bytes, so callers check for 64-byte keys; the compare covers the seed, so it is constant time |
 | `isCanonicalPoint` | `edwards25519.Point.SetBytes`, `edwards25519.Point.Bytes` | is the public key the canonical encoding of a point? | peer or storage | SetBytes accepts non-canonical encodings, so the key must equal its re-encoding |
-| `MakeEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key part of a private key | local | copies the last 32 bytes unchecked; Sign and Verify check them |
+| `MakeEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key part of a private key | local | copies the last 32 bytes unchecked: Sign checks them against the seed, and Verify only validates them as a public key |
 | `(*Ed25519KeyPair).checkFIPS140` | `fips140.Enforced` | refuses Ed25519ctx in FIPS 140-only mode | none | on every use, as `fips140.WithoutEnforcement` lifts the mode within a function |
 | `(*Ed25519KeyPair).Sign` | `ed25519.PrivateKey.Sign`, `rand.Reader` | signs | local | deterministic, so the reader is unused; signs with the seed-derived key, as Sign trusts the embedded public key; the expanded key stays cached until that key is collected |
 | `(*Ed25519KeyPair).Verify` | `ed25519.VerifyWithOptions` | verifies | peer | panics on a public key other than 32 bytes, which validation rules out; rejects signatures other than 64 bytes and a non-canonical s; cofactorless |
@@ -402,14 +410,14 @@ The **Input** column says where the data the call works on comes from:
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
 | `compositeParamsOf` | `mldsa.MLDSA65`, `mldsa.MLDSA87` | the ML-DSA parameter sets | none | RFC 10073's pairing of each with its classical half |
-| `newCompositeKeyPair` | `rand.Read`, `rand.Reader`, `ecdh.P521`, `ecdh.Curve.GenerateKey`, `ecdh.PrivateKey.Bytes` | the ML-DSA and Ed25519 seeds and the P-521 scalar | none | P-521 GenerateKey ignores the reader and picks a non-zero scalar below the order; the scalar's copy is cleared; the encoding then goes through the loader |
+| `newCompositeKeyPair` | `rand.Read`, `rand.Reader`, `ecdh.P521`, `ecdh.Curve.GenerateKey`, `ecdh.PrivateKey.Bytes` | the ML-DSA and Ed25519 seeds and the P-521 scalar | none | P-521 GenerateKey draws from Go's own source, or the reader under `GODEBUG=cryptocustomrand=1`, and picks a non-zero scalar below the order; the scalar's copy is cleared; the encoding then goes through the loader |
 | `loadCompositePrivateKey` | `ecdsa.ParseRawPrivateKey`, `elliptic.P521`, `ed25519.NewKeyFromSeed`, `ed25519.PrivateKey.Public`, `mldsa.NewPrivateKey`, `mldsa.PrivateKey.PublicKey` | loads a private key | storage | all-zero keys rejected first; ParseRawPrivateKey rejects zero and scalars of at least the order; sizes checked before NewKeyFromSeed and NewPrivateKey; the ML-DSA and ECDSA keys cannot be cleared |
 | `loadCompositePublicKey` | `mldsa.Parameters.PublicKeySize`, `mldsa.NewPublicKey`, `ecdsa.ParseUncompressedPublicKey`, `elliptic.P521` | loads a public key | peer or storage | NewPublicKey checks only the size, so weak t1 values are rejected first; ParseUncompressedPublicKey rejects compressed, off-curve and infinity points; the Ed25519 half is validated as for Ed25519 key pairs |
 | `(*compositeKeys).encodePublicKey` | `ecdsa.PublicKey.Bytes`, `mldsa.PublicKey.Bytes` | the RFC 10073 encoding | local | Bytes fails only for invalid keys, and the key was parsed; uncompressed, as the RFC requires |
 | `compositeMessage` | `sha512.Sum512` | the pre-hash in M' | local | the RFC's fixed layout; the context is at most 255 bytes |
 | `(*CompositeKeyPair).Sign` | `mldsa.PrivateKey.Sign`, `ed25519.Sign` | signs both halves | local | ML-DSA is hedged and ignores the reader, with the label as its context; the Ed25519 key is consistent by construction |
 | `ecdsaLowS` | `asn1.Unmarshal`, `elliptic.Curve.Params`, `big.Int.Rsh`, `big.Int.Cmp` | is s at most half the order? | peer, after VerifyASN1 | trailing data refused; s is public, so variable time is fine |
-| `signECDSALowS` | `sha512.Sum512`, `ecdsa.Sign`, `rand.Reader`, `elliptic.Curve.Params`, `big.Int.Cmp`, `big.Int.Rsh`, `big.Int.Sub`, `asn1.Marshal` | signs, with low s | local | hedged, ignoring the reader; the 64-byte digest is shorter than the order; s is public; Marshal writes minimal DER |
+| `signECDSALowS` | `sha512.Sum512`, `ecdsa.Sign`, `rand.Reader`, `elliptic.Curve.Params`, `big.Int.Cmp`, `big.Int.Rsh`, `big.Int.Sub`, `asn1.Marshal` | signs, with low s | local | hedged; Go's own source, or the reader under `GODEBUG=cryptocustomrand=1`; the 64-byte digest is shorter than the order; s is public; Marshal writes minimal DER |
 | `(*CompositeKeyPair).Verify` | `mldsa.Parameters.SignatureSize`, `mldsa.Verify`, `sha512.Sum512`, `ecdsa.VerifyASN1`, `ed25519.Verify` | verifies both halves | peer | ML-DSA checks the size and hints; VerifyASN1 needs strict DER; ed25519.Verify panics on a public key other than 32 bytes, which the loaders rule out |
 
 ### `mac.go`
@@ -452,17 +460,17 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   base64 in `encoding/json` (`(*StoredKey).JSON`, `LoadKeyFromJSON`) branch and index on the
   key's bytes. An attacker who can time many encodings of one key might learn its bits. That
   is unlikely, as keys are encoded rarely, but nothing tells users to keep the timing of key
-  storage private. Fix: document it on `StoredKey`. A constant-time encoding would change the
-  wire format.
+  storage private. Fix: document it on `StoredKey`, or encode with a constant-time
+  implementation, which writes the same strings and so keeps the format.
 - **💎 > rare > medium impact: a stored key has many CBOR and JSON encodings.**
   `LoadKeyFromBytes` and `LoadKeyFromJSON` accept duplicate and unknown keys, and indefinite
   lengths. JSON also matches keys without regard to case. A program that hashes, signs or
   compares the encoding of a public key, instead of the key, can be given another encoding of
   the same key. Fix: say on both loaders that callers compare keys, never encodings.
-- **💎 > exotic > low impact: `doc.go`'s Burn section names no specific external copy.**
-  `crypto/ed25519` caches the expanded private key of every key that signs. HMAC and BLAKE3
-  keep keyed states, and the AEADs their key schedules. The final sentence of the _Burn_
-  section covers all of these in general. Fix: name them, as section 3 does.
+- **💎 > exotic > low impact: `doc.go`'s Burn section does not name the Ed25519 key cache.**
+  `crypto/ed25519` caches the expanded private key of every key that signs, until the key's
+  slice is collected. The section's closing sentence covers it only in general. Fix: name it
+  next to the other copies that Burn cannot clear.
 - **The inventory sees a call only by its static type.** It misses a call on an external
   value through an interface of another package, such as a hash written to as an `io.Writer`.
   CROP's library code holds every external value by its own type, so that the test sees it.
@@ -473,6 +481,7 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
 |---|---|---|---|---|
 | Inventory test (`TestCryptoInventory`) | an external crypto call nobody reviewed, and stale rows | low | high | done |
 | forbidigo rule for `bytes.Equal`, `bytes.Compare`, `slices.Equal`, `slices.Compare` and `reflect.DeepEqual` outside tests | a secret compared in variable time; each use on public data gets a `nolint` with its reason | low | medium | done |
+| The forbidigo rule for examples too: exempt only the tests that are not examples, and set `exclude-godoc-examples: false` | a variable-time compare in code that users copy | low, once `ExampleNewStorageCipher` compares its private key with `subtle.ConstantTimeCompare`, not `bytes.Equal` | medium | proposed: changes an example |
 | A ruleguard or semgrep rule for `==` and `!=` on byte arrays, and on `string()` of byte slices | the variable-time compares that forbidigo cannot see by name | medium: a rules file, plus gocritic's ruleguard or a semgrep job in CI | medium | proposed |
 | Extend the inventory test: every call needs a comment in the lines above it, or a trailing one | a call added without its contract note | medium: a comment above a block of calls is hard to tell from an unrelated one | low | proposed |
 | Wycheproof suites run through CROP's API: X25519, Ed25519, ECDSA P-521 with SHA-512 in DER, AES-GCM, ChaCha20-Poly1305, HMAC-SHA512 | wrapper checks that reject valid input or accept invalid input, such as DER edge cases | medium: vendor the JSON into `testdata/` and map each case to the API | high | proposed |
@@ -481,4 +490,4 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
 | Mutation testing of the security checks | checks without a test that fails when they break | medium per run | high | `/audit` Step 4 does it by hand; a tool such as gremlins could run it in CI |
 | Contract check on upgrades: when Go or a crypto module changes, `/update-deps` re-reads the inventory rows of that package against the release notes | a contract that changed under a pinned call, as Go 1.26's ignored readers did | low: a step in the skill | medium | done for modules; a new Go release needs the same check when the maintainer raises the `go` line |
 | A `/crypto-review` Claude skill that applies section 2 to every inventory row that a diff touches | a review that skips the checklist | low | medium | proposed; `/check` and `/audit` read this guide instead |
-| CI runs of the tests under `GODEBUG=cryptocustomrand=1`, and of the FIPS-approved algorithms' tests under `GODEBUG=fips140=only` | a panic, or a changed source of randomness, in a mode that only a few tests run today, in subprocesses | medium: the tests of refused algorithms must skip in FIPS mode | medium | proposed |
+| CI runs of the tests under `GODEBUG=cryptocustomrand=1`, and of the FIPS-approved algorithms' tests under `GODEBUG=fips140=only` | a panic, or a changed source of randomness, in a mode that only a few tests run, in subprocesses | medium: the tests of refused algorithms must skip in FIPS mode | medium | proposed |

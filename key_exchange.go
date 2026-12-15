@@ -394,8 +394,9 @@ func (hke *HybridKEMKeyExchange) encapsulate(pubKeyMsg []byte) (secret, reply []
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	// Export fails only for lengths above 65535. Its context is empty, as the
-	// secret has one use only: the key maker's material.
+	// Export fails only for lengths above 16320, the 255 × 64 bytes that
+	// HKDF-SHA512 can expand to. Its context is empty, as the secret has
+	// one use only: the key maker's material.
 	secret, err = sender.Export("", hybridKEMSecretSize)
 	return secret, reply, err
 }
@@ -410,7 +411,7 @@ func (hke *HybridKEMKeyExchange) decapsulate(reply []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	// Export fails only for lengths above 65535.
+	// Export fails only for lengths above 16320; see encapsulate.
 	return recipient.Export("", hybridKEMSecretSize)
 }
 

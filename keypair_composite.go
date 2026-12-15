@@ -180,8 +180,9 @@ func newCompositeKeyPair(kpType KeyPairType) (KeyPair, error) {
 	_, _ = rand.Read(seed)
 	if kpType == KeyPairTypeMLDSA87ECDSAP521 {
 		// GenerateKey picks a uniform non-zero scalar below the order, from
-		// crypto/rand's source whatever reader it is given; Bytes returns a
-		// copy of it, 66 bytes big-endian, which is cleared below.
+		// crypto/rand's source; it reads the reader it is given only under
+		// GODEBUG=cryptocustomrand=1. Bytes returns a copy of the scalar, 66
+		// bytes big-endian, which is cleared below.
 		ecKey, err := ecdh.P521().GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, err
@@ -553,9 +554,10 @@ func ecdsaLowS(pub *ecdsa.PublicKey, der []byte) bool {
 // and normalizing s lets verifiers that require low s accept the signature.
 func signECDSALowS(priv *ecdsa.PrivateKey, msg []byte) ([]byte, error) {
 	// The 64-byte digest is shorter than P-521's order, so Sign uses all of
-	// it. Sign ignores its reader and draws from crypto/rand's source; it is
-	// hedged, mixing the key and the digest into the nonce, so that a broken
-	// source of randomness does not leak the key.
+	// it. Sign draws from crypto/rand's source, and reads its reader only
+	// under GODEBUG=cryptocustomrand=1; it is hedged, mixing the key and the
+	// digest into the nonce, so that a broken source of randomness does not
+	// leak the key.
 	digest := sha512.Sum512(msg)
 	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
 	if err != nil {

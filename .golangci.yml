@@ -110,7 +110,8 @@ linters:
           - gosec
         text: G404
       # Tests compare their results with what they expect, which is no secret
-      # an attacker could time.
+      # an attacker could time. The rule exempts examples too, which users
+      # copy: review their comparisons by hand.
       - path: _test\.go
         linters:
           - forbidigo

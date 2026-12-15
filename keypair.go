@@ -95,8 +95,9 @@ func (kpType KeyPairType) New() (KeyPair, error) {
 	switch kpType {
 	case KeyPairTypeEd25519:
 		// GenerateKey reads the 32-byte seed from the reader it is given,
-		// crypto/rand.Reader, which never fails; the public key is the
-		// private key's last 32 bytes, derived from the seed.
+		// crypto/rand.Reader as the program set it: the default one never
+		// fails, and the error of a replaced one is returned. The public key
+		// is the private key's last 32 bytes, derived from the seed.
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, err
@@ -411,7 +412,8 @@ func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) (*
 	}
 
 	// Public copies the private key's last 32 bytes as they are, without
-	// checking them against the seed: Sign and Verify check them.
+	// checking them against the seed: Sign checks them against the seed, and
+	// Verify only validates them as a public key.
 	if len(pubKey) == 0 && len(privKey) == ed25519.PrivateKeySize {
 		pubKey = privKey.Public().(ed25519.PublicKey)
 	}

@@ -383,8 +383,8 @@ func NewSessionCipher(ct CipherType, km KeyMaker, keyContext, localParty, remote
 
 // NewSession is NewSessionCipher.
 func (ct CipherType) NewSession(km KeyMaker, keyContext, localParty, remoteParty string, strict bool) (SessionCipher, error) {
-	// fips140.Enabled is set by GODEBUG=fips140=on or only, and cannot change
-	// while the program runs.
+	// fips140.Enabled is set by GODEBUG=fips140=on, only or debug, and cannot
+	// change while the program runs.
 	return ct.newSession(km, keyContext, localParty, remoteParty, strict, !fips140.Enabled())
 }
 
