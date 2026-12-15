@@ -337,11 +337,14 @@ type SessionCipher interface {
 // one that opened with them would accept the same messages again. A crop key
 // maker makes one end of a session: once it keyed a cipher, it refuses to key
 // another one with either of its keys, as sealer or as opener, with
-// ErrCannotReuse. Each peer makes its end from its own key maker, such as the
-// one its key exchange returns; never make a key maker twice from the same key
-// material for sessions. A key maker remembers the session keys it handed out
-// for as long as it lives, so sessions that share one need their own key
-// contexts.
+// ErrCannotReuse. As no other KeyMaker can refuse, NewSessionCipher takes
+// only crop's, such as those that NewKeyMaker and key exchanges return, and
+// fails with ErrUnsupported for any other, also one that wraps or embeds
+// crop's. Each
+// peer makes its end from its own key maker, such as the one its key exchange
+// returns; never make a key maker twice from the same key material for
+// sessions. A key maker remembers the session keys it handed out for as long
+// as it lives, so sessions that share one need their own key contexts.
 //
 // If strict is false, Open accepts messages up to 64 sequence numbers out of
 // order, as a loose sequence checker does; if strict is true, it accepts only
@@ -379,6 +382,18 @@ func (ct CipherType) newSession(km KeyMaker, keyContext, localParty, remoteParty
 	if err := kmt.check(); err != nil {
 		return nil, err
 	}
+	// Only crop's key makers record the session keys that they handed out:
+	// through any other, a second cipher on the same keys would seal under
+	// the same nonces and accept the same messages again, unnoticed. Check the
+	// type, not the methods: a type of another package that embeds one of
+	// crop's key makers has its registry, but may derive other keys with a
+	// DeriveKey of its own, of which the registry knows nothing.
+	switch km.(type) {
+	case *BLAKE3KeyMaker, *HKDFSHA512KeyMaker, testKeyMaker:
+	default:
+		return nil, fmt.Errorf("%w: session ciphers need one of crop's key makers, which refuse to key a second cipher with the same keys", ErrUnsupported)
+	}
+	registry := km.(sessionRegistry) // Each type above is one.
 	if localParty == remoteParty {
 		return nil, errPartiesMustDiffer
 	}
@@ -417,15 +432,13 @@ func (ct CipherType) newSession(km KeyMaker, keyContext, localParty, remoteParty
 
 	// Take the keys only once the cipher is complete, so that a call that
 	// fails takes none, and fails with its own error again when retried.
-	if r, ok := km.(sessionRegistry); ok {
-		err := r.takeSessionChains(
-			sessionChain{cipherType: ct, keyContext: keyContext, party: localParty},
-			sessionChain{cipherType: ct, keyContext: keyContext, party: remoteParty},
-		)
-		if err != nil {
-			s.Burn()
-			return nil, err
-		}
+	err = registry.takeSessionChains(
+		sessionChain{cipherType: ct, keyContext: keyContext, party: localParty},
+		sessionChain{cipherType: ct, keyContext: keyContext, party: remoteParty},
+	)
+	if err != nil {
+		s.Burn()
+		return nil, err
 	}
 	return s, nil
 }
@@ -456,6 +469,16 @@ type sessionChains struct {
 // sessionChains.
 type sessionRegistry interface {
 	takeSessionChains(chains ...sessionChain) error
+}
+
+// testKeyMaker is implemented only by the key makers of crop's tests, which
+// wrap one of crop's, so that its derivations fail, and take its session keys
+// through it. No other package can implement it: its methods are unexported,
+// and no exported type of crop has isTestKeyMaker, so that no type gets it by
+// embedding either.
+type testKeyMaker interface {
+	sessionRegistry
+	isTestKeyMaker()
 }
 
 // takeSessionChains records the chains, or returns ErrCannotReuse and records

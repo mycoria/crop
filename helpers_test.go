@@ -342,6 +342,14 @@ func (km partyFailingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength 
 	return km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
 }
 
+// takeSessionChains takes the chains from the embedded key maker, which must
+// be crop's, so that session ciphers accept the wrapper.
+func (km partyFailingKeyMaker) takeSessionChains(chains ...sessionChain) error {
+	return km.KeyMaker.(sessionRegistry).takeSessionChains(chains...)
+}
+
+func (partyFailingKeyMaker) isTestKeyMaker() {}
+
 // flipped returns a copy of b with the lowest bit of b[i] flipped.
 func flipped(b []byte, i int) []byte {
 	b = slices.Clone(b)

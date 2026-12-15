@@ -40,7 +40,8 @@ var (
 	// valid for the data under the key pair's public key.
 	ErrSignatureInvalid = errors.New("invalid signature")
 	// ErrUnsupported is returned for an option that a key pair does not
-	// support. It wraps errors.ErrUnsupported, so errors.Is matches both.
+	// support, and by NewSessionCipher for a KeyMaker that is not crop's. It
+	// wraps errors.ErrUnsupported, so errors.Is matches both.
 	ErrUnsupported = fmt.Errorf("%w", errors.ErrUnsupported)
 	ErrZeroKey     = errors.New("key is all zeros")
 )

@@ -108,7 +108,8 @@
 // sequence number once, after it has checked the MAC, and a [SessionCipher]
 // does the same after it has authenticated the message. crop's key makers key
 // one end of a session only, so that its keys seal and open in one cipher
-// each; a [KeyMaker] of your own, or one that wraps crop's, does not. A
+// each; a SessionCipher takes no other [KeyMaker], also none that wraps or
+// embeds crop's, as it could not refuse a second cipher on the same keys. A
 // SessionCipher changes keys before one reaches its limit, and a
 // [StorageCipher] keys each stream on its own and seals at most 256 TiB in one.
 //

@@ -705,6 +705,33 @@ func TestSessionCipher_Arguments(t *testing.T) {
 	}
 }
 
+// TestSessionCipher_ForeignKeyMaker checks that NewSessionCipher refuses a
+// key maker that is not crop's, also one that wraps crop's or embeds it, and
+// so has its registry, with ErrUnsupported: it cannot refuse a second cipher
+// on the same keys through it, which would seal under the same nonces. The
+// refusal takes no keys.
+func TestSessionCipher_ForeignKeyMaker(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		km := newTestKeyMaker(t, KeyMakerTypeBLAKE3)
+		for name, foreign := range map[string]KeyMaker{
+			"wrapped":  struct{ KeyMaker }{km},
+			"embedded": struct{ *BLAKE3KeyMaker }{km.(*BLAKE3KeyMaker)},
+		} {
+			for range 2 {
+				_, err := NewSessionCipher(ct, foreign, "ctx", "a", "b", false)
+				if !errors.Is(err, ErrUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
+					t.Fatalf("%s: %s key maker: got %v, want ErrUnsupported", ct, name, err)
+				}
+			}
+		}
+		if _, err := NewSessionCipher(ct, km, "ctx", "a", "b", false); err != nil {
+			t.Errorf("%s: the wrapped key maker itself: %v", ct, err)
+		}
+	}
+}
+
 // TestCipher_DerivationFailures checks that the ciphers fail closed when a key
 // cannot be derived. No session starts from a key maker that fails, or that
 // derives an all-zero chain key, which a cleared buffer holds; no storage
@@ -2191,6 +2218,14 @@ func (rkm recordingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength in
 	rkm.parties[keyParty]++
 	return rkm.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
 }
+
+// takeSessionChains takes the chains from the embedded key maker, which must
+// be crop's, so that session ciphers accept the wrapper.
+func (rkm recordingKeyMaker) takeSessionChains(chains ...sessionChain) error {
+	return rkm.KeyMaker.(sessionRegistry).takeSessionChains(chains...)
+}
+
+func (recordingKeyMaker) isTestKeyMaker() {}
 
 // TestCipher_TypeBinding checks that the cipher type and the use are bound
 // into every key: the sessions and storage of every cipher type over the same
