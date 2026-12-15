@@ -41,7 +41,8 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 
 Tests beyond the per-file ones: `helpers_test.go` (shared helpers), `vectors_test.go`
 (known-answer vectors that pin the wire formats), `fuzz_test.go` (fuzz targets for untrusted
-input) and `example_test.go` (runnable examples, shown on pkg.go.dev). `testdata/` holds
+input), `example_test.go` (runnable examples, shown on pkg.go.dev) and `inventory_test.go`
+(checks that `REVIEW_CRYPTO.md` lists every external cryptographic call). `testdata/` holds
 published vectors that the tests read, such as RFC 10073's.
 
 `tools/` and `tools/govulncheck/` are separate Go modules that pin the development tools;
@@ -95,6 +96,11 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   or an established library already in `go.mod`. No home-made ciphers, curves, constant-time
   helpers or padding schemes; the one exception is `allZero` in `secret.go`, which only ORs
   bytes together.
+- **Document every external cryptographic call.** A call into the standard library's
+  cryptography or into a module carries a short comment where it is made: the callee's
+  contract, the gotchas that matter there, and why CROP's use is correct. It also gets a row
+  in the inventory of [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md); `TestCryptoInventory` fails
+  until it has one, and when a row names a call that is gone.
 - **Compare secret data in constant time.** MACs, checksums, keys and challenge responses are
   compared with `crypto/subtle` — never `==`, `bytes.Equal` or an early-exit loop. Don't branch
   or index on secret data in new code. The one exception is the data of a storage stream that

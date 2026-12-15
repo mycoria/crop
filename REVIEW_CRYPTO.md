@@ -23,6 +23,10 @@ Read it when a change:
 
 Read it before a security audit (`/audit`) too.
 
+`TestCryptoInventory` (`inventory_test.go`) keeps section 4 complete. It fails when library
+code makes an external cryptographic call that the inventory does not list, and when the
+inventory lists a call that the code no longer makes.
+
 ## 2. How to review cryptographic code: a checklist
 
 Run through this list for every external cryptographic call that a change adds or touches. Grade
@@ -258,12 +262,20 @@ storage streams, first chunks and metadata.
 ## 4. Inventory of external calls
 
 Each row names a top-level declaration of CROP's library code, then every external
-cryptographic function, method or variable it uses: from the packages `crypto`, `crypto/…`,
-`hash`, `encoding/asn1`, `encoding/binary`, `encoding/json` and `math/big`, and from every
-module. A method is named by the type it is called on, such as `cipher.AEAD.Seal` or
-`hash.Hash.Write`, and a method of a package variable by the variable, such as
-`binary.BigEndian.PutUint64`. A new call gets a comment at its call site and an entry in its
-row.
+cryptographic function, method or variable it uses. `TestCryptoInventory` type-checks the
+package and compares its findings with these rows, so the list cannot drift:
+
+- **What it lists:** references to the packages `crypto`, `crypto/…`, `hash`, `encoding/asn1`,
+  `encoding/binary`, `encoding/json` and `math/big`, and to every module.
+- **How it names them:** a method by the type it is called on, such as `cipher.AEAD.Seal` or
+  `hash.Hash.Write`, and a method of a package variable by the variable, such as
+  `binary.BigEndian.PutUint64`.
+- **What it misses:** a call through an interface of another package, such as `io.Writer`, made
+  on an external value. Keep such calls on the external type, so that the test sees them.
+
+To add a call, comment it at the call site, then add it to its row. Running
+`GOWORK=off go test -run '^TestCryptoInventory$' .` prints every call that is missing, with
+its position.
 
 The **Input** column says where the data the call works on comes from:
 
@@ -444,14 +456,18 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   `crypto/ed25519` caches the expanded private key of every key that signs. HMAC and BLAKE3
   keep keyed states, and the AEADs their key schedules. The final sentence of the _Burn_
   section covers all of these in general. Fix: name them, as section 3 does.
+- **The inventory sees a call only by its static type.** It misses a call on an external
+  value through an interface of another package, such as a hash written to as an `io.Writer`.
+  CROP's library code holds every external value by its own type, so that the test sees it.
 
 ### Ideas for checking more by machine
 
 | Idea | What it catches | Effort | Value | Status |
 |---|---|---|---|---|
-| A test that type-checks the package and fails when section 4 misses a call or lists one that is gone | an external crypto call nobody reviewed, and stale rows | low | high | proposed |
+| Inventory test (`TestCryptoInventory`) | an external crypto call nobody reviewed, and stale rows | low | high | done |
 | forbidigo rule for `bytes.Equal`, `bytes.Compare`, `slices.Equal`, `slices.Compare` and `reflect.DeepEqual` outside tests | a secret compared in variable time; each use on public data gets a `nolint` with its reason | low | medium | proposed |
 | A ruleguard or semgrep rule for `==` and `!=` on byte arrays, and on `string()` of byte slices | the variable-time compares that forbidigo cannot see by name | medium: a rules file, plus gocritic's ruleguard or a semgrep job in CI | medium | proposed |
+| Extend the inventory test: every call needs a comment in the lines above it, or a trailing one | a call added without its contract note | medium: a comment above a block of calls is hard to tell from an unrelated one | low | proposed |
 | Wycheproof suites run through CROP's API: X25519, Ed25519, ECDSA P-521 with SHA-512 in DER, AES-GCM, ChaCha20-Poly1305, HMAC-SHA512 | wrapper checks that reject valid input or accept invalid input, such as DER edge cases | medium: vendor the JSON into `testdata/` and map each case to the API | high | proposed |
 | A test that every algorithm in the shared test lists has a known-answer vector | a new algorithm without vectors | low: a table in `vectors_test.go` with a case per type | medium | proposed; needs no change to existing vectors |
 | Property tests: flipping any bit of a MAC, signature or sealed message fails; a type's output never verifies under another type; decode, encode, decode of stored keys gives the same key | forgeries and type confusion across the whole input, not only the fuzzers' paths | medium | medium | proposed |
