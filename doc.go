@@ -111,7 +111,8 @@
 // each; a SessionCipher takes no other [KeyMaker], also none that wraps or
 // embeds crop's, as it could not refuse a second cipher on the same keys. A
 // SessionCipher changes keys before one reaches its limit, and a
-// [StorageCipher] keys each stream on its own and seals at most 256 TiB in one.
+// [StorageCipher] keys each stream on its own, changes its key every 64 GiB and
+// seals at most 256 TiB in one.
 //
 // Burn makes an object unusable, and the calls that can fail return [ErrBurned]
 // afterwards. What it wipes differs:

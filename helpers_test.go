@@ -406,7 +406,7 @@ func openStorageEvery(tb testing.TB, sc StorageCipher, sealed, additionalData []
 }
 
 // sealStorageChunks seals a stream of the chunks' plaintexts with the stream's
-// own key, as a writer does, but takes the plaintexts as they are, so that the
+// own keys, as a writer does, but takes the plaintexts as they are, so that the
 // tests make streams that no writer makes.
 func sealStorageChunks(tb testing.TB, sc StorageCipher, additionalData []byte, chunks ...[]byte) []byte {
 	tb.Helper()
@@ -422,7 +422,10 @@ func sealStorageChunks(tb testing.TB, sc StorageCipher, additionalData []byte, c
 	}
 	sealed := header
 	for i, chunk := range chunks {
-		sealed = stream.seal(sealed, chunk, uint64(i), i == len(chunks)-1)
+		sealed, err = stream.seal(sealed, chunk, uint64(i), i == len(chunks)-1)
+		if err != nil {
+			tb.Fatal(err)
+		}
 	}
 	return sealed
 }

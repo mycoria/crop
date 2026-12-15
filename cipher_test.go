@@ -2148,6 +2148,101 @@ func (f *failingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// TestStorageCipher_KeyPeriods checks that a stream changes keys at every key
+// period, so that no key seals more than a period's chunks: a stream sealed
+// with periods of two chunks opens with Open, a reader and a ReaderAt under
+// periods of that size, also with ReadAt called concurrently in different
+// periods, and fails to open under periods of another size, which key its
+// chunks differently.
+func TestStorageCipher_KeyPeriods(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		for _, gcmCounter := range []bool{true, false} {
+			if !gcmCounter && !ct.nonceInMessage() {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/counter=%t", ct, gcmCounter), func(t *testing.T) {
+				t.Parallel()
+
+				km := newTestKeyMaker(t, KeyMakerTypeBLAKE3)
+				cipherWith := func(periodBits uint) *storageCipher {
+					t.Helper()
+
+					sc, err := ct.newStorage(km, "periods", 0, gcmCounter)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sc.periodBits = periodBits
+					return sc
+				}
+				// Five chunks, in periods 0, 0, 1, 1 and 2.
+				data, ad := storagePlaintext(4*storageChunkSize+10), []byte("item-1")
+				sealed, err := cipherWith(1).Seal(data, ad, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if chunks, _, _ := storageLayout(int64(len(sealed))); chunks != 5 {
+					t.Fatalf("sealed %d chunks, want 5", chunks)
+				}
+				opened, _, err := openStorageEvery(t, cipherWith(1), sealed, ad)
+				if err != nil || !bytes.Equal(opened, data) {
+					t.Fatalf("opened %d bytes, %v", len(opened), err)
+				}
+				for _, periodBits := range []uint{0, 2, storagePeriodBits} {
+					if _, _, err := openStorageEvery(t, cipherWith(periodBits), sealed, ad); !errors.Is(err, errStorageChunk) {
+						t.Errorf("opened under periods of 2^%d chunks: %v, want errStorageChunk", periodBits, err)
+					}
+				}
+
+				ra, err := cipherWith(1).NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), ad)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var wg sync.WaitGroup
+				for i := range 20 {
+					off := int64(i%4)*storageChunkSize + 5
+					wg.Go(func() {
+						got := make([]byte, 10)
+						if _, err := ra.ReadAt(got, off); err != nil || !bytes.Equal(got, data[off:off+10]) {
+							t.Errorf("ReadAt(%d): %x, %v", off, got, err)
+						}
+					})
+				}
+				wg.Wait()
+			})
+		}
+	}
+}
+
+// TestStorageCipher_BurnPeriods checks that Burn ends a stream's keys: a
+// stream fails with ErrBurned to seal or open a chunk of a key period that it
+// has yet to key, so that no key is derived after Burn.
+func TestStorageCipher_BurnPeriods(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		sc := newStorageCipher(t, ct).(*storageCipher)
+		header := make([]byte, storageHeaderSize)
+		header[0] = storageVersion
+		sealer, err := sc.newStream(header, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opener, err := sc.newStream(header, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.Burn()
+		if _, err := sealer.seal(nil, []byte("chunk"), 1<<storagePeriodBits, true); !errors.Is(err, ErrBurned) {
+			t.Errorf("%s: seal in the next period after Burn: %v, want ErrBurned", ct, err)
+		}
+		if _, err := opener.open(nil, make([]byte, storageChunkOverhead+1), 1<<storagePeriodBits, true); !errors.Is(err, ErrBurned) {
+			t.Errorf("%s: open in the next period after Burn: %v, want ErrBurned", ct, err)
+		}
+	}
+}
+
 // TestStorageCipher_Concurrent checks, under the race detector, that Seal,
 // Open, NewWriter, ReadAt of one ReaderAt and Burn on one storage cipher never
 // race.

@@ -1000,11 +1000,13 @@ var storageVectorInfo = StorageInfo{
 // the SHA-256 digest of the stream that seals 65 537 bytes of storagePlaintext
 // without metadata with counter nonces, in two chunks. info seals "crop
 // storage vector" with storageVectorInfo, for one key maker type and cipher
-// type, as the metadata's encoding does not depend on them.
+// type, as the metadata's encoding does not depend on them. period1 is the
+// chunk that seals "crop storage vector" as chunk 2²⁰, not the last, the first
+// of key period 1, in the stream that short starts.
 var storageCipherVectors = []struct {
-	kmt                            KeyMakerType
-	ct                             CipherType
-	short, random, twoChunks, info string
+	kmt                                     KeyMakerType
+	ct                                      CipherType
+	short, random, twoChunks, info, period1 string
 }{
 	{
 		kmt:       KeyMakerTypeBLAKE3,
@@ -1012,12 +1014,14 @@ var storageCipherVectors = []struct {
 		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000000000dfcb3d412f164a041492076de8bf9ae175ef8ee2fdc21048f52fcb882499166b3642b9fe4",
 		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f573cf40d5717f7475ca970d806ceec047b033895d9abdd587b62fdc04986313d964b69d21820c98727b8a53abffbbe6b50",
 		twoChunks: "737675fe03e58ebf2585e30c07d7d299b68d44bea1a04175c591a64e40f48e00",
+		period1:   "20212223242526270010000028aed50273bd3522edd742b7461e541acfe1727d1627b5f8089400ae2707e3c4971956",
 	},
 	{
 		kmt:       KeyMakerTypeBLAKE3,
 		ct:        CipherTypeChaCha20Poly1305,
 		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000c8558fd98590a98f26fd3e87e2b792255de62c9638502e029efdf396eabc65e6828e2786b7",
 		twoChunks: "6fc220a78d15dfe58fbfc4bafa130c6d8f2ecccfdb2eefc25d3c5bc90b8793af",
+		period1:   "202122232425262700100000735852d23650f25c652a69c8a370e3955f38209f5bbc7c9c47c440825d59dd37aef328",
 	},
 	{
 		kmt:       KeyMakerTypeHKDFSHA512,
@@ -1026,12 +1030,14 @@ var storageCipherVectors = []struct {
 		random:    "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2a08b2d449bb4e7cda37b293a8d1d671c971eaf444eafd04ef82d440e7bcf1506f00411dcd99bdb13f8a443b64fccd8134",
 		twoChunks: "63bf99cbc5f65b420665c0ea40a381263e0efb3cd839db25904c28357ef40069",
 		info:      "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526270000000088e476555d4fa02efda6b433dfe4ab9f70e508eb1fc747fc9ff973b9df599b72f403e4270a4f4dd8b3020a9d4728fcf4c0db0bf723805eaa715d0521145ad9fc12fc09148ed09b8a29a054bc57fb3bf8c511cb10f2fb98e6260e73ec7cadf82a6c89f80b69f6b2df0f7b6b263ebddd84984826480163ce9d0038bf89f07c1542f87fabfa77071f9c61c0cb6a8e7131f079dc16faa5ac4404d972db97dc92d398a94f6abcab66553245338fb75765fc15b63eeab84b39b27b",
+		period1:   "20212223242526270010000041fcce8a722d60e8f8e1d5b6e896416413c7f07cd69bc3828172814f1b9506fa232603",
 	},
 	{
 		kmt:       KeyMakerTypeHKDFSHA512,
 		ct:        CipherTypeChaCha20Poly1305,
 		short:     "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262700000000b5ec369831205a649781c8a8395abffdefb8bc54f3e398e1fdc69c1960dad16398d7a7f33e",
 		twoChunks: "f2dd9192eb3c3c275998d4f42edfc49c367eb668ece584d7078e9987654cb6cc",
+		period1:   "2021222324252627001000007eadd5e4b32cb337eb6db7136d699599f5c13d0650db833a3fe26bd94746adcd3d9d8f",
 	},
 }
 
@@ -1065,16 +1071,25 @@ func openStorageVectors(t *testing.T, kmt KeyMakerType, ct CipherType) {
 				t.Fatalf("%s %s: vector opened %q, %+v, %v", kmt, ct, opened, info, err)
 			}
 		}
+		stream, err := sc.(*storageCipher).newStream(mustHex(t, v.short)[:storageHeaderSize], []byte("key-1"), false)
+		if err != nil {
+			t.Fatalf("%s %s: newStream: %v", kmt, ct, err)
+		}
+		opened, err := stream.open(nil, mustHex(t, v.period1), storageVectorPeriodIndex, false)
+		if err != nil || string(opened) != "crop storage vector" {
+			t.Fatalf("%s %s: period 1 vector opened %q, %v", kmt, ct, opened, err)
+		}
 	}
 }
 
 // TestVectors_StorageCipher pins the storage cipher of every cipher type over
 // both key maker types: the key derived for the cipher type, each stream's
-// key, the format version ‖ key ID ‖ salt, then chunks of nonce ‖
-// ciphertext ‖ tag, the counter nonces, the chunks' additional data and size,
-// and the metadata's encoding. A cipher with fixed random bytes and time must seal
-// the vectors exactly, and a cipher made as a program makes it must open
-// them. A change makes data stored by an earlier version unreadable.
+// keys, also that of key period 1, the format version ‖ key ID ‖ salt, then
+// chunks of nonce ‖ ciphertext ‖ tag, the counter nonces, the chunks'
+// additional data and size, and the metadata's encoding. A cipher with fixed
+// random bytes and time must seal the vectors exactly, and a cipher made as a
+// program makes it must open them. A change makes data stored by an earlier
+// version unreadable.
 func TestVectors_StorageCipher(t *testing.T) {
 	t.Parallel()
 
@@ -1103,8 +1118,38 @@ func TestVectors_StorageCipher(t *testing.T) {
 				t.Fatalf("%s %s: metadata vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, sealed, v.info)
 			}
 		}
+		if chunk := sealStoragePeriodVector(t, v.kmt, v.ct); !bytes.Equal(chunk, mustHex(t, v.period1)) {
+			t.Fatalf("%s %s: period 1 vector mismatch\n got: %x\nwant: %s", v.kmt, v.ct, chunk, v.period1)
+		}
 		openStorageVectors(t, v.kmt, v.ct)
 	}
+}
+
+// storageVectorPeriodIndex is the index of the period1 vector's chunk.
+const storageVectorPeriodIndex = 1 << storagePeriodBits
+
+// sealStoragePeriodVector seals the period1 vector of the key maker type and
+// cipher type, with a cipher with fixed random bytes, which no writer can
+// reach in a test: it would have to write 64 GiB first.
+func sealStoragePeriodVector(t *testing.T, kmt KeyMakerType, ct CipherType) []byte {
+	t.Helper()
+
+	sc, err := NewStorageCipher(ct, newVectorKeyMaker(t, kmt), "vector", 7)
+	if err != nil {
+		t.Fatalf("%s %s: NewStorageCipher: %v", kmt, ct, err)
+	}
+	impl := fixStorageCipher(sc)
+	header := []byte{storageVersion, 7, 30: 0, 31: 0, 32: 0, 33: 0}
+	impl.random(header[2:])
+	stream, err := impl.newStream(header, []byte("key-1"), true)
+	if err != nil {
+		t.Fatalf("%s %s: newStream: %v", kmt, ct, err)
+	}
+	chunk, err := stream.seal(nil, []byte("crop storage vector"), storageVectorPeriodIndex, false)
+	if err != nil {
+		t.Fatalf("%s %s: seal: %v", kmt, ct, err)
+	}
+	return chunk
 }
 
 // TestVectors_Ed25519ctx checks Ed25519 key pairs with a context against the

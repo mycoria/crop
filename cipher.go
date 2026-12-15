@@ -89,10 +89,18 @@ const (
 	storageChunkSize      = storageBlockSize - storageChunkOverhead
 	storageFirstChunkSize = storageChunkSize - storageHeaderSize
 	// storageMaxChunks bounds the chunks of a stream to 2³² blocks, 256 TiB,
-	// as the additional data holds a chunk's index in 32 bits. With random
-	// nonces, as in FIPS 140 mode, it is also the 2³² messages that NIST SP
-	// 800-38D (8.3) allows a key with random 96-bit nonces.
+	// as the additional data holds a chunk's index in 32 bits.
 	storageMaxChunks = 1 << 32
+	// storagePeriodBits is how many chunks, as a power of two, each key of a
+	// stream seals: a stream moves to its next key every 2²⁰ chunks (64 GiB),
+	// so that AES-256-GCM keeps an attacker's advantage from what a key seals
+	// below 2⁻⁵⁷, the margin of the session cipher (see sessionPeriodBits).
+	// With random nonces, as in FIPS 140 mode, 2²⁰ chunks collide with a
+	// chance of about 2⁻⁵⁷; with counter nonces, which never collide, their
+	// 2³² blocks add 2⁻⁶⁵. One key for all 2³² chunks would reach 2⁻³³ and
+	// 2⁻⁴¹. ChaCha20-Poly1305 streams change keys alike, so that all streams
+	// follow one rule.
+	storagePeriodBits = 20
 	// storageADSize is the size of a chunk's additional data: its index and
 	// whether it is the last.
 	storageADSize = 4 + 1
@@ -894,17 +902,19 @@ func (s *sessionCipher) Burn() {
 //
 // The key ID is the cipher's, which the program chose, so that a program
 // that keeps several keys, such as during a key rotation, finds the one that
-// opens a stream with StorageVersion. It is not secret, and each stream's key
-// binds it with the rest of the header.
+// opens a stream with StorageVersion. It is not secret, and each stream's keys
+// bind it with the rest of the header.
 //
 // The chunks seal the stream's plaintext, which starts with its metadata,
 // StorageInfo: its length (2 bytes, big-endian), then the metadata as a CBOR
 // map, or nothing in a stream without metadata, then the data. Every chunk but
 // the last fills its block: chunk 0 holds 65 474 bytes of that plaintext,
 // which its block leaves after the header, and every other chunk 65 508 bytes.
-// The last chunk holds 1 byte up to that. Each stream has its own key, derived
-// from the cipher's key with the header and the additional data, so that no
-// key seals the chunks of two streams. Each chunk authenticates its index and
+// The last chunk holds 1 byte up to that. Each stream has its own keys, one
+// for each key period of 2²⁰ chunks (64 GiB), derived from the cipher's key
+// with the header, from period 1 on followed by the period's number (4 bytes,
+// big-endian), and the additional data, so that no key seals the chunks of
+// two streams or more than 2²⁰ chunks. Each chunk authenticates its index and
 // whether it is the last as additional data (4 bytes, big-endian, then 1 or
 // 0), so that a stream whose chunks were changed, reordered, removed or added,
 // or that was cut or extended, fails to open. The writer makes each nonce of 8
@@ -1276,6 +1286,7 @@ func (ct CipherType) newStorage(km KeyMaker, keyContext string, keyID uint8, gcm
 		gcmCounter: gcmCounter && ct.nonceInMessage(),
 		random:     func(b []byte) { _, _ = rand.Read(b) }, // crypto/rand.Read never returns an error.
 		now:        time.Now,
+		periodBits: storagePeriodBits,
 		streamKeys: streamKeys,
 	}, nil
 }
@@ -1291,6 +1302,9 @@ type storageCipher struct {
 	// the time of sealing; the tests fix both.
 	random func([]byte)
 	now    func() time.Time
+	// periodBits is storagePeriodBits; the tests lower it, so that a stream
+	// of a few chunks changes keys.
+	periodBits uint
 
 	// lock keeps Burn from clearing the key maker while it derives a key.
 	lock       sync.RWMutex
@@ -1319,64 +1333,114 @@ func (s *storageCipher) Burn() {
 	}
 }
 
-// storageStream seals or opens the chunks of one stream.
+// storageStream seals or opens the chunks of one stream, each with the key
+// of its key period.
 type storageStream struct {
 	// cipher is the cipher that made the stream, whose Burn ends it.
 	cipher *storageCipher
-	// aead holds no state between calls, as Go's AEADs do not, so that
-	// ReadAt may call it concurrently.
-	aead cipher.AEAD
-	// randomNonces is whether aead is Go's GCM with random nonces, which
-	// draws the nonce of a chunk it seals, and takes the nonce of a chunk it
-	// opens from the chunk.
-	randomNonces bool
+	// header and additionalData key the stream's periods; see periodAEAD.
+	header, additionalData []byte
+	// counterGCM is whether the stream seals with AES-256-GCM with counter
+	// nonces, and randomNonces whether its AEADs are Go's GCM with random
+	// nonces, which draws the nonce of a chunk it seals, and takes the nonce
+	// of a chunk it opens from the chunk.
+	counterGCM, randomNonces bool
 	// noncePrefix starts the counter nonces of the chunks that the stream
 	// seals.
 	noncePrefix [storageNoncePrefixSize]byte
+
+	// lock guards aead, the AEAD of the key period that the stream used last,
+	// and period, its number. An AEAD holds no state between calls, as Go's
+	// AEADs do not, so that ReadAt may use one concurrently, also after
+	// another call moved the stream to another period.
+	lock   sync.Mutex
+	aead   cipher.AEAD
+	period uint64
 }
 
 // newStream returns the stream with the header, keyed for sealing or for
-// opening.
+// opening. It copies the header and the additional data.
 func (s *storageCipher) newStream(header, additionalData []byte, seal bool) (*storageStream, error) {
+	counterGCM := seal && s.gcmCounter
+	stream := &storageStream{
+		cipher:         s,
+		header:         bytes.Clone(header),
+		additionalData: bytes.Clone(additionalData),
+		counterGCM:     counterGCM,
+		// Go's GCM with random nonces seals in FIPS 140 mode, and opens in
+		// every mode, as FIPS 140-only mode refuses GCM with nonces from the
+		// caller.
+		randomNonces: s.cipherType.nonceInMessage() && !counterGCM,
+	}
+	// Key the first period now, so that a stream that cannot be keyed fails
+	// before it is written or read.
+	_, err := stream.periodAEAD(0)
+	if err != nil {
+		return nil, err
+	}
+	if seal && !stream.randomNonces {
+		// The chunks' indexes make the nonces unique under the stream's keys;
+		// the random prefix keeps them apart even if a stream's key ever
+		// repeated.
+		s.random(stream.noncePrefix[:])
+	}
+	return stream, nil
+}
+
+// periodAEAD returns the AEAD of the key period of the chunk with the index.
+//
+// Each stream has its own keys, from its header's random salt, so that no key
+// seals two streams' chunks, whose nonces would repeat; the keys also bind the
+// additional data, once for all chunks. Another header or other additional
+// data give other keys, with which no chunk opens. Period 0 is keyed with the
+// header as the key context, and every later period with the header followed
+// by the period's number (4 bytes, big-endian): headers have one size, so no
+// two periods, of one stream or of two, share a context.
+func (st *storageStream) periodAEAD(index uint64) (cipher.AEAD, error) {
+	period := index >> st.cipher.periodBits
+	st.lock.Lock()
+	defer st.lock.Unlock()
+
+	if st.aead != nil && st.period == period {
+		return st.aead, nil
+	}
+	keyContext := st.header
+	if period > 0 {
+		keyContext = binary.BigEndian.AppendUint32(slices.Clip(st.header), uint32(period)) //nolint:gosec // Periods are below storageMaxChunks.
+	}
+	key, err := st.cipher.deriveStreamKey(keyContext, st.additionalData)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key)
+
+	var aead cipher.AEAD
+	if st.counterGCM {
+		aead, err = newCounterGCM(key)
+	} else {
+		aead, err = st.cipher.cipherType.newAEAD(key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	st.aead, st.period = aead, period
+	return aead, nil
+}
+
+// deriveStreamKey derives a key of a stream from the key context and the
+// additional data; it fails with ErrBurned after Burn.
+func (s *storageCipher) deriveStreamKey(keyContext, additionalData []byte) ([]byte, error) {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 
 	if s.streamKeys == nil {
 		return nil, ErrBurned
 	}
-	// Each stream has its own key, from its header's random salt, so that no
-	// key seals two streams' chunks, whose nonces would repeat; the key also
-	// binds the additional data, once for all chunks. Another header or other
-	// additional data give another key, with which no chunk opens.
-	key, err := s.streamKeys.DeriveKey(string(header), string(additionalData), cipherKeySize)
+	key, err := s.streamKeys.DeriveKey(string(keyContext), string(additionalData), cipherKeySize)
 	if err != nil {
 		return nil, fmt.Errorf("derive stream key: %w", err)
 	}
-	defer clear(key)
-
-	stream := &storageStream{cipher: s}
-	switch {
-	case !s.cipherType.nonceInMessage():
-		stream.aead, err = s.cipherType.newAEAD(key)
-	case seal && s.gcmCounter:
-		stream.aead, err = newCounterGCM(key)
-	default:
-		// Go's GCM with random nonces seals in FIPS 140 mode, and opens in
-		// every mode, as FIPS 140-only mode refuses GCM with nonces from the
-		// caller.
-		stream.aead, err = s.cipherType.newAEAD(key)
-		stream.randomNonces = true
-	}
-	if err != nil {
-		return nil, err
-	}
-	if seal && !stream.randomNonces {
-		// The chunks' indexes make the nonces unique under the stream's key;
-		// the random prefix keeps them apart even if a stream's key ever
-		// repeated.
-		s.random(stream.noncePrefix[:])
-	}
-	return stream, nil
+	return key, nil
 }
 
 // checkHeader refuses the header of a stream in another format, or sealed
@@ -1404,17 +1468,21 @@ func storageChunkAD(index uint64, last bool) [storageADSize]byte {
 }
 
 // seal appends the chunk with the index, sealed, to dst.
-func (st *storageStream) seal(dst, plaintext []byte, index uint64, last bool) []byte {
+func (st *storageStream) seal(dst, plaintext []byte, index uint64, last bool) ([]byte, error) {
+	aead, err := st.periodAEAD(index)
+	if err != nil {
+		return nil, err
+	}
 	ad := storageChunkAD(index, last)
 	if st.randomNonces {
 		// Go's GCM with random nonces draws the nonce and prepends it.
-		return st.aead.Seal(dst, nil, plaintext, ad[:]) //nolint:gosec // GCM with random nonces draws the nonce itself.
+		return aead.Seal(dst, nil, plaintext, ad[:]), nil //nolint:gosec // GCM with random nonces draws the nonce itself.
 	}
 	var nonce [cipherNonceSize]byte
 	copy(nonce[:], st.noncePrefix[:])
 	binary.BigEndian.PutUint32(nonce[storageNoncePrefixSize:], uint32(index)) //nolint:gosec // Indexes are below storageMaxChunks.
 	dst = append(dst, nonce[:]...)
-	return st.aead.Seal(dst, nonce[:], plaintext, ad[:])
+	return aead.Seal(dst, nonce[:], plaintext, ad[:]), nil
 }
 
 // open authenticates and decrypts the sealed chunk with the index, and
@@ -1425,15 +1493,16 @@ func (st *storageStream) open(dst, chunk []byte, index uint64, last bool) ([]byt
 	if len(chunk) <= storageChunkOverhead {
 		return nil, errStorageFormat
 	}
+	aead, err := st.periodAEAD(index)
+	if err != nil {
+		return nil, err
+	}
 	ad := storageChunkAD(index, last)
-	var (
-		plaintext []byte
-		err       error
-	)
+	var plaintext []byte
 	if st.randomNonces {
-		plaintext, err = st.aead.Open(dst, nil, chunk, ad[:])
+		plaintext, err = aead.Open(dst, nil, chunk, ad[:])
 	} else {
-		plaintext, err = st.aead.Open(dst, chunk[:cipherNonceSize], chunk[cipherNonceSize:], ad[:])
+		plaintext, err = aead.Open(dst, chunk[:cipherNonceSize], chunk[cipherNonceSize:], ad[:])
 	}
 	if err != nil {
 		return nil, errStorageChunk
@@ -1597,7 +1666,12 @@ func (sw *storageWriter) flush(last bool) {
 		// Another chunk follows, past the last index.
 		sw.err = fmt.Errorf("%w: a stream holds at most 256 TiB", errMessageTooLarge)
 	default:
-		sw.sealed = sw.stream.seal(sw.sealed[:0], sw.chunk, sw.index, last)
+		sealed, err := sw.stream.seal(sw.sealed[:0], sw.chunk, sw.index, last)
+		if err != nil {
+			sw.err = err
+			break
+		}
+		sw.sealed = sealed
 		clear(sw.chunk)
 		sw.chunk = sw.chunk[:0]
 		sw.index++
