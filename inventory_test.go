@@ -29,14 +29,17 @@ const (
 
 // cryptoCall is a reference that a function of crop makes to a function,
 // method or variable of an external cryptographic package (see
-// isCryptoPackage), named as cryptoCallee names it.
+// isCryptoPackage), named as cryptoCallee names it, or a composite literal of
+// one of its types, such as the options of a signature, named as cryptoType
+// names it.
 type cryptoCall struct {
 	function, callee string
 }
 
 // TestCryptoInventory checks that the inventory in REVIEW_CRYPTO.md lists
-// every external cryptographic call that crop's library code makes, by the
-// function that makes it, and no call that it does not make: a new call fails
+// every external cryptographic call that crop's library code makes, and every
+// literal of an external type such as a signature's options, by the function
+// that makes it, and no call that it does not make: a new call fails
 // until a reviewer has written down its contract and why crop's use is
 // correct, and an entry whose call is gone fails too. It type-checks the
 // package, so that it also finds method calls on values, such as an AEAD's
@@ -138,6 +141,7 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 		files = append(files, file)
 	}
 	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
 		Uses:       make(map[*ast.Ident]types.Object),
 		Selections: make(map[*ast.SelectorExpr]*types.Selection),
 	}
@@ -157,15 +161,7 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 	var errs []error
 	for _, file := range files {
 		for name, node := range namedDecls(file) {
-			ast.Inspect(node, func(n ast.Node) bool {
-				sel, ok := n.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				pkg, callee := cryptoCallee(info, sel)
-				if pkg == nil {
-					return true
-				}
+			record := func(pkg *types.Package, callee string, pos token.Pos) {
 				// Callees are named by package name, which must therefore
 				// stand for one package only.
 				if path, ok := packageNames[pkg.Name()]; ok && path != pkg.Path() {
@@ -173,10 +169,24 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 				}
 				packageNames[pkg.Name()] = pkg.Path()
 				call := cryptoCall{function: name, callee: callee}
-				calls[call] = append(calls[call], fset.Position(sel.Sel.Pos()))
-				// The callee of a method called on a package's variable, such
-				// as binary.BigEndian.PutUint64, names the variable already.
-				return packageVar(info, sel.X) == nil
+				calls[call] = append(calls[call], fset.Position(pos))
+			}
+			ast.Inspect(node, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CompositeLit:
+					if pkg, callee := cryptoType(info.TypeOf(n)); pkg != nil {
+						record(pkg, callee, n.Lbrace)
+					}
+				case *ast.SelectorExpr:
+					if pkg, callee := cryptoCallee(info, n); pkg != nil {
+						record(pkg, callee, n.Sel.Pos())
+						// The callee of a method called on a package's
+						// variable, such as binary.BigEndian.PutUint64, names
+						// the variable already.
+						return packageVar(info, n.X) == nil
+					}
+				}
+				return true
 			})
 		}
 	}
@@ -285,6 +295,20 @@ func cryptoCallee(info *types.Info, sel *ast.SelectorExpr) (*types.Package, stri
 		}
 	}
 	return nil, ""
+}
+
+// cryptoType returns the external cryptographic package of a named type and
+// its name, such as "cbor.DecOptions", or nil for any other type.
+func cryptoType(t types.Type) (*types.Package, string) {
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return nil, ""
+	}
+	pkg := named.Obj().Pkg()
+	if pkg == nil || !isCryptoPackage(pkg.Path()) {
+		return nil, ""
+	}
+	return pkg, pkg.Name() + "." + named.Obj().Name()
 }
 
 // inventoryCode matches the code spans of a table row of the inventory.

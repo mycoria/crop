@@ -23,9 +23,11 @@ Read it when a change:
 
 Read it before a security audit (`/audit`) too.
 
-`TestCryptoInventory` (`inventory_test.go`) keeps section 4 complete. It fails when library
-code makes an external cryptographic call that the inventory does not list, and when the
-inventory lists a call that the code no longer makes.
+`TestCryptoInventory` (`inventory_test.go`) keeps section 4 complete. It fails when a
+function of the library code uses an external cryptographic function, method or variable that
+the function's row does not name, and when a row names one that the function no longer uses.
+A further call of a callee that the row names already passes it, and still needs its comment
+and a review.
 
 ## 2. How to review cryptographic code: a checklist
 
@@ -275,13 +277,22 @@ Each row names a top-level declaration of CROP's library code, then every extern
 cryptographic function, method or variable it uses. `TestCryptoInventory` type-checks the
 package and compares its findings with these rows, so the list cannot drift:
 
-- **What it lists:** references to the packages `crypto`, `crypto/…`, `hash`, `encoding/asn1`,
-  `encoding/binary`, `encoding/json` and `math/big`, and to every module.
+- **What it lists:** references to the functions, methods and variables of the packages
+  `crypto`, `crypto/…`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/json` and
+  `math/big`, and of every module, and composite literals of their types, such as
+  `cbor.DecOptions{…}` or `ed25519.Options{…}`.
 - **How it names them:** a method by the type it is called on, such as `cipher.AEAD.Seal` or
   `hash.Hash.Write`, and a method of a package variable by the variable, such as
   `binary.BigEndian.PutUint64`.
-- **What it misses:** a call through an interface of another package, such as `io.Writer`, made
-  on an external value. Keep such calls on the external type, so that the test sees them.
+- **What it misses:**
+  - a further call of a callee that the function's row names already;
+  - a call through an interface of another package, such as `io.Writer`, made on an external
+    value: keep such calls on the external type, so that the test sees them;
+  - files that a build constraint leaves out where the test runs. CROP has none;
+  - constants, such as the fields of `cbor.DecOptions`: review the row of the literal that
+    holds them;
+  - blank imports, which run a package's code through its registration only. `hash.go`'s
+    link the hashes that `crypto.Hash.New` makes, which the `Hash.New` row names.
 
 To add a call, comment it at the call site, then add it to its row. Running
 `GOWORK=off go test -run '^TestCryptoInventory$' .` prints every call that is missing, with
@@ -333,6 +344,7 @@ whatever its caller has.
 | `gcmAdditionalData` | `binary.BigEndian.AppendUint64` | binds the sequence number into GCM's additional data | local | fixed 8 bytes, so it and the additional data split one way |
 | `(*sessionCipher).Seal` | `cipher.AEAD.Seal`, `binary.BigEndian.PutUint32` | seals a numbered message | local | Seal panics on any overlap but the documented in-place layout, the plaintext 4 bytes into dst's buffer: a caller's error, as the doc comment says; each key seals each number once |
 | `(*sessionCipher).Open` | `binary.BigEndian.Uint32`, `cipher.AEAD.Open` | opens a numbered message | peer | length checked before both; Open clears its output on failure; the sequence window changes only after Open succeeds |
+| `var storageInfoDecMode` | `cbor.DecOptions` | strict metadata decoding | none | refuses duplicate keys, unknown fields, indefinite lengths, tags and invalid UTF-8; the other options keep cbor's bounds on nesting and elements |
 | `var storageInfoEncMode` | `cbor.CoreDetEncOptions` | deterministic metadata encoding | none | one encoding per metadata |
 | `mustEncMode` | `cbor.EncOptions.EncMode` | builds the encoding mode | none | fixed options, so an error is a programmer error |
 | `mustDecMode` | `cbor.DecOptions.DecMode` | builds the strict decoding mode | none | fixed options, so an error is a programmer error |
@@ -354,11 +366,12 @@ whatever its caller has.
 |---|---|---|---|---|
 | `storageFrame.put` | `binary.BigEndian.PutUint64`, `binary.BigEndian.PutUint32` | a frame's header: the offset and length of its data | local | the writer reserves the header's 12 bytes when it starts the frame; offsets are not negative, lengths at most 1 MiB |
 | `splitStorageFrame` | `binary.BigEndian.Uint64`, `binary.BigEndian.Uint32` | reads a frame's header and the headers of its parts | storage, authenticated | each header's bytes are checked to be there before it is read; offsets, lengths and part sizes are bounded before any part is decompressed |
-| `newStorageCompressor` | `lz4.Compressor.CompressBlock`, `lz4.CompressorHC.CompressBlock`, `flate.NewWriter` | the compressor of a writer | local: the type | NewWriter fails only for a level outside -2 to 9; CompressBlock returns 0, or an error, for a block that does not fit, which `packLZ4` stores as it is |
+| `newStorageCompressor` | `lz4.Compressor.CompressBlock`, `lz4.CompressorHC`, `lz4.CompressorHC.CompressBlock`, `flate.NewWriter` | the compressor of a writer | local: the type | NewWriter fails only for a level outside -2 to 9; CompressBlock returns 0, or an error, for a block that does not fit, which `packLZ4` stores as it is; `Level9` is the HC compressor's search depth |
 | `(*storageCompressor).pack` | `binary.BigEndian.PutUint32` | the size in a compressed part's header | local | at most 64 KiB, into the 4 bytes that pack reserved |
 | `(*storageCompressor).packFlate` | `flate.Writer.Reset`, `flate.Writer.Write`, `flate.Writer.Close` | compresses a part with DEFLATE | local: data the caller asked to compress | Reset drops the last part's error, not its window's memory; Write and Close fail only through the writer that collects the part, once it is not smaller than its data |
 | `(*storageCompressor).packLZ4` | `lz4.UncompressBlock` | decompresses what LZ4 made of a part | local | fails on an invalid block, and returns 0 for an empty one; the part is stored as it is unless the block decompresses to the data exactly |
 | `(*storageCompressor).store` | `binary.BigEndian.AppendUint32` | the header of a part stored as it is | local | at most 64 KiB, with the stored bit |
+| `(*storageCompressor).clear` | `lz4.Compressor`, `lz4.CompressorHC` | clears the LZ4 compressors' tables | local | the zero value overwrites the tables, which lie inside the structs: blocks of at most 64 KiB never make the HC compressor allocate its larger ones |
 | `(*storageDecompressor).open` | `lz4.UncompressBlock`, `flate.NewReader`, `flate.Resetter.Reset` | decompresses a part | storage, authenticated | the part must decompress to its size exactly, and never further; LZ4's assembly and flate's reader see only chunks that authenticated; flate reads nothing past the part from a `bytes.Reader`; Reset returns no error |
 
 ### `hash.go`
@@ -401,6 +414,7 @@ whatever its caller has.
 | `ed25519ConsistentKey` | `ed25519.NewKeyFromSeed`, `subtle.ConstantTimeCompare` | checks a private key against its seed | storage or local | NewKeyFromSeed panics on a seed other than 32 bytes, so callers check for 64-byte keys; the compare covers the seed, so it is constant time |
 | `isCanonicalPoint` | `edwards25519.Point.SetBytes`, `edwards25519.Point.Bytes` | is the public key the canonical encoding of a point? | peer or storage | SetBytes accepts non-canonical encodings, so the key must equal its re-encoding |
 | `MakeEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key part of a private key | local | copies the last 32 bytes unchecked: Sign checks them against the seed, and Verify only validates them as a public key |
+| `(*Ed25519KeyPair).options` | `ed25519.Options` | the options that sign and verify | local: the context | a context selects Ed25519ctx, none pure Ed25519; Hash stays zero, as `crypto.SHA512` would select Ed25519ph |
 | `(*Ed25519KeyPair).checkFIPS140` | `fips140.Enforced` | refuses Ed25519ctx in FIPS 140-only mode | none | on every use, as `fips140.WithoutEnforcement` lifts the mode within a function |
 | `(*Ed25519KeyPair).Sign` | `ed25519.PrivateKey.Sign`, `rand.Reader` | signs | local | deterministic, so the reader is unused; signs with the seed-derived key, as Sign trusts the embedded public key; the expanded key stays cached until that key is collected |
 | `(*Ed25519KeyPair).Verify` | `ed25519.VerifyWithOptions` | verifies | peer | panics on a public key other than 32 bytes, which validation rules out; rejects signatures other than 64 bytes and a non-canonical s; cofactorless |
@@ -415,10 +429,10 @@ whatever its caller has.
 | `loadCompositePublicKey` | `mldsa.Parameters.PublicKeySize`, `mldsa.NewPublicKey`, `ecdsa.ParseUncompressedPublicKey`, `elliptic.P521` | loads a public key | peer or storage | NewPublicKey checks only the size, so weak t1 values are rejected first; ParseUncompressedPublicKey rejects compressed, off-curve and infinity points; the Ed25519 half is validated as for Ed25519 key pairs |
 | `(*compositeKeys).encodePublicKey` | `ecdsa.PublicKey.Bytes`, `mldsa.PublicKey.Bytes` | the RFC 10073 encoding | local | Bytes fails only for invalid keys, and the key was parsed; uncompressed, as the RFC requires |
 | `compositeMessage` | `sha512.Sum512` | the pre-hash in M' | local | the RFC's fixed layout; the context is at most 255 bytes |
-| `(*CompositeKeyPair).Sign` | `mldsa.PrivateKey.Sign`, `ed25519.Sign` | signs both halves | local | ML-DSA is hedged and ignores the reader, with the label as its context; the Ed25519 key is consistent by construction |
+| `(*CompositeKeyPair).Sign` | `mldsa.PrivateKey.Sign`, `mldsa.Options`, `ed25519.Sign` | signs both halves | local | ML-DSA is hedged and ignores the reader, with the label as its context; the Ed25519 key is consistent by construction |
 | `ecdsaLowS` | `asn1.Unmarshal`, `elliptic.Curve.Params`, `big.Int.Rsh`, `big.Int.Cmp` | is s at most half the order? | peer, after VerifyASN1 | trailing data refused; s is public, so variable time is fine |
 | `signECDSALowS` | `sha512.Sum512`, `ecdsa.Sign`, `rand.Reader`, `elliptic.Curve.Params`, `big.Int.Cmp`, `big.Int.Rsh`, `big.Int.Sub`, `asn1.Marshal` | signs, with low s | local | hedged; Go's own source, or the reader under `GODEBUG=cryptocustomrand=1`; the 64-byte digest is shorter than the order; s is public; Marshal writes minimal DER |
-| `(*CompositeKeyPair).Verify` | `mldsa.Parameters.SignatureSize`, `mldsa.Verify`, `sha512.Sum512`, `ecdsa.VerifyASN1`, `ed25519.Verify` | verifies both halves | peer | ML-DSA checks the size and hints; VerifyASN1 needs strict DER; ed25519.Verify panics on a public key other than 32 bytes, which the loaders rule out |
+| `(*CompositeKeyPair).Verify` | `mldsa.Parameters.SignatureSize`, `mldsa.Verify`, `mldsa.Options`, `sha512.Sum512`, `ecdsa.VerifyASN1`, `ed25519.Verify` | verifies both halves | peer | ML-DSA checks the size and hints; VerifyASN1 needs strict DER; ed25519.Verify panics on a public key other than 32 bytes, which the loaders rule out |
 
 ### `mac.go`
 

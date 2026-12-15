@@ -448,7 +448,9 @@ func (edkp *Ed25519KeyPair) keys() *Ed25519KeyPair {
 }
 
 // options returns the options for crypto/ed25519 that sign and verify with
-// the context of this key pair: Ed25519ctx, or pure Ed25519 without one.
+// the context of this key pair: Ed25519ctx, or pure Ed25519 without one. Hash
+// stays zero: crypto.SHA512 would select Ed25519ph, another scheme, which
+// pre-hashes the message.
 func (edkp *Ed25519KeyPair) options() *ed25519.Options {
 	return &ed25519.Options{Context: edkp.context}
 }

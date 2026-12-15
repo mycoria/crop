@@ -101,7 +101,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   cryptography or into a module carries a short comment where it is made: the callee's
   contract, the gotchas that matter there, and why CROP's use is correct. It also gets a row
   in the inventory of [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md); `TestCryptoInventory` fails
-  until it has one, and when a row names a call that is gone.
+  until the calling function's row names the callee, and when a row names a callee that the
+  function no longer uses.
 - **Compare secret data in constant time.** MACs, checksums, keys and challenge responses are
   compared with `crypto/subtle` — never `==`, `bytes.Equal` or an early-exit loop. Don't branch
   or index on secret data in new code. The one exception is the data of a storage stream that
