@@ -155,6 +155,14 @@ Then update, within the rules of `AGENTS.md`:
   - A change in what a crypto dependency computes shows up in the known-answer vectors.
   - A failing vector means the update changes a wire format. Never change the vector. Hold
     the update and report it.
+- **Contracts of crypto calls,** for every update of a module that crop's library code calls,
+  whatever its version step:
+  - Read the rows of the inventory in `REVIEW_CRYPTO.md` that name the module's packages.
+  - Check each contract that the row and the comment at the call site rely on against the
+    new version's release notes and source: the sizes it panics on, what it validates, what
+    it copies, where its randomness comes from.
+  - A contract that changed is a finding, even when the tests pass: hold the update and
+    report it, with the call sites it affects.
 - **Tools:**
   - Upgrade a tool as the comment in its `go.mod` says, then run `just lint` over the whole
     tree.
