@@ -37,7 +37,9 @@ what you find as `REVIEW.md` says.
 1. **Read the contract at the version CROP builds with.** Use the Go release in `go.mod`'s
    `go` line and the module versions in `go.sum`, not your memory. Read the source wherever the
    documentation is silent: which sizes it panics on, what it validates, what it copies.
-   `go doc <pkg>.<Name>` and `$(go env GOROOT)/src` are at hand.
+   `go doc <pkg>.<Name>` and `$(go env GOROOT)/src` are at hand. The `go` line is a minimum:
+   programs build CROP with newer Go, so a new Go minor release calls for the same check of
+   the standard library's contracts.
 2. **Trace every argument to its source**: a peer, storage, the program, or CROP itself
    (section 4 uses these labels). Input from a peer or from storage is validated before the
    call. No value an attacker chooses can reach a size, slice or key that makes the callee
@@ -485,6 +487,11 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   `crypto/ed25519` caches the expanded private key of every key that signs, until the key's
   slice is collected. The section's closing sentence covers it only in general. Fix: name it
   next to the other copies that Burn cannot clear.
+- **💎 > uncommon > medium impact: the contracts are checked against one Go release.** The
+  `go` line is a minimum, and programs build CROP with newer Go, whose contracts may differ:
+  Go 1.26 changed which calls read the reader they are given. Fix: re-read the standard
+  library's rows at each Go minor release (section 2, item 1), and run CI on the latest Go
+  too.
 - **The inventory sees a call only by its static type.** It misses a call on an external
   value through an interface of another package, such as a hash written to as an `io.Writer`.
   CROP's library code holds every external value by its own type, so that the test sees it.
@@ -502,6 +509,6 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
 | A test that every algorithm in the shared test lists has a known-answer vector | a new algorithm without vectors | low: a table in `vectors_test.go` with a case per type | medium | proposed; needs no change to existing vectors |
 | Property tests: flipping any bit of a MAC, signature or sealed message fails; a type's output never verifies under another type; decode, encode, decode of stored keys gives the same key | forgeries and type confusion across the whole input, not only the fuzzers' paths | medium | medium | proposed |
 | Mutation testing of the security checks | checks without a test that fails when they break | medium per run | high | `/audit` Step 4 does it by hand; a tool such as gremlins could run it in CI |
-| Contract check on upgrades: when Go or a crypto module changes, `/update-deps` re-reads the inventory rows of that package against the release notes | a contract that changed under a pinned call, as Go 1.26's ignored readers did | low: a step in the skill | medium | done for modules; a new Go release needs the same check when the maintainer raises the `go` line |
+| Contract check on upgrades: when Go or a crypto module changes, `/update-deps` re-reads the inventory rows of that package against the release notes | a contract that changed under a pinned call, as Go 1.26's ignored readers did | low: a step in the skill | medium | done, for modules and for Go minor releases |
 | A `/crypto-review` Claude skill that applies section 2 to every inventory row that a diff touches | a review that skips the checklist | low | medium | proposed; `/check` and `/audit` read this guide instead |
 | CI runs of the tests under `GODEBUG=cryptocustomrand=1`, and of the FIPS-approved algorithms' tests under `GODEBUG=fips140=only` | a panic, or a changed source of randomness, in a mode that only a few tests run, in subprocesses | medium: the tests of refused algorithms must skip in FIPS mode | medium | proposed |
