@@ -1339,7 +1339,9 @@ func decodeStorageInfo(encoded []byte) (*StorageInfo, error) {
 		return nil, errStorageInfo
 	}
 	// Refuse other encodings of the same metadata, so that each has one.
-	if again, err := storageInfoEncMode.Marshal(&wire); err != nil || !bytes.Equal(again, encoded) {
+	// Both are the plaintext of a chunk that authenticated, which only a
+	// holder of the key can make, so bytes.Equal's timing tells no one else.
+	if again, err := storageInfoEncMode.Marshal(&wire); err != nil || !bytes.Equal(again, encoded) { //nolint:forbidigo // Only a key holder chose these bytes.
 		return nil, errStorageInfo
 	}
 	return info, nil

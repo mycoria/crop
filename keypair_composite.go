@@ -87,7 +87,7 @@ type CompositePublicKey []byte
 // Equal reports whether x is a CompositePublicKey with the same encoding.
 func (pub CompositePublicKey) Equal(x crypto.PublicKey) bool {
 	other, ok := x.(CompositePublicKey)
-	return ok && bytes.Equal(pub, other)
+	return ok && bytes.Equal(pub, other) //nolint:forbidigo // Public keys.
 }
 
 // CompositeKeyPair implements KeyPair for the composite ML-DSA signatures of

@@ -359,7 +359,7 @@ func isCanonicalPoint(pubKey ed25519.PublicKey) bool {
 	// of one, also with a y of p or more; Bytes returns the canonical one. The
 	// key is public, so bytes.Equal's timing is fine.
 	point, err := new(edwards25519.Point).SetBytes(pubKey)
-	return err == nil && bytes.Equal(point.Bytes(), pubKey)
+	return err == nil && bytes.Equal(point.Bytes(), pubKey) //nolint:forbidigo // The key is public.
 }
 
 // hasSmallOrder returns whether the public key is a point of small order.

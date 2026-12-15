@@ -228,7 +228,7 @@ func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType
 	// the same shared secret (RFC 7748, Section 7). Sort them, so that both
 	// sides use the same order.
 	lowPubKey, highPubKey := xke.pubKey, remotePubKey.Bytes()
-	if bytes.Compare(lowPubKey, highPubKey) > 0 {
+	if bytes.Compare(lowPubKey, highPubKey) > 0 { //nolint:forbidigo // Public keys.
 		lowPubKey, highPubKey = highPubKey, lowPubKey
 	}
 	keyMaterial := slices.Concat(sharedSecret, lowPubKey, highPubKey)

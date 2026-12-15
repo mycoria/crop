@@ -129,14 +129,21 @@ session cipher a key maker of its own session.
 - Secrets are compared with `subtle.ConstantTimeCompare`. It returns at once for inputs of
   different lengths, which reveals only the length: that is acceptable for MACs, challenge
   responses and checksums, whose lengths are public.
-- CROP compares public data with ordinary functions, and says why at each site:
+- CROP compares public data with ordinary functions. Lint (forbidigo) flags `bytes.Equal`,
+  `bytes.Compare`, `slices.Equal`, `slices.Compare` and `reflect.DeepEqual` outside tests, so
+  each use carries a `nolint` that says why its timing tells an attacker nothing:
   - `bytes.Compare` on the X25519 public keys (`(*X25519KeyExchange).MakeKeys`);
   - `bytes.Equal` on an Ed25519 public key and its canonical re-encoding (`isCanonicalPoint`);
   - `bytes.Equal` on the storage metadata and its re-encoding (`decodeStorageInfo`). Both
-    sides are the same authenticated plaintext, so the compare takes time only by its length;
+    come from a chunk that authenticated, which only a holder of the key can make;
   - `bytes.Equal` on two composite public keys (`CompositePublicKey.Equal`);
-  - `bytes.CutPrefix` and `bytes.CutSuffix` on the fixed DER template around a P-521 private
-    scalar. They compare the template only, never the scalar.
+  - `bytes.Equal` on a part's data and what LZ4 decompressed it to
+    (`(*storageCompressor).packLZ4`). That data is not public, but the caller asked to
+    compress it, so the compressor branched on it already, as `AGENTS.md` allows.
+
+  Lint does not flag `bytes.CutPrefix` and `bytes.CutSuffix`, which `loadCompositePrivateKey`
+  uses on the fixed DER template around a P-521 private scalar: they compare the template
+  only, never the scalar.
 - External code that is **not** constant time touches secrets in a few places:
   - `base58.Encode` and `base58.Decode` on private keys in the text format;
   - base64 in `encoding/json`, on private keys in the JSON format;
@@ -465,7 +472,7 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
 | Idea | What it catches | Effort | Value | Status |
 |---|---|---|---|---|
 | Inventory test (`TestCryptoInventory`) | an external crypto call nobody reviewed, and stale rows | low | high | done |
-| forbidigo rule for `bytes.Equal`, `bytes.Compare`, `slices.Equal`, `slices.Compare` and `reflect.DeepEqual` outside tests | a secret compared in variable time; each use on public data gets a `nolint` with its reason | low | medium | proposed |
+| forbidigo rule for `bytes.Equal`, `bytes.Compare`, `slices.Equal`, `slices.Compare` and `reflect.DeepEqual` outside tests | a secret compared in variable time; each use on public data gets a `nolint` with its reason | low | medium | done |
 | A ruleguard or semgrep rule for `==` and `!=` on byte arrays, and on `string()` of byte slices | the variable-time compares that forbidigo cannot see by name | medium: a rules file, plus gocritic's ruleguard or a semgrep job in CI | medium | proposed |
 | Extend the inventory test: every call needs a comment in the lines above it, or a trailing one | a call added without its contract note | medium: a comment above a block of calls is hard to tell from an unrelated one | low | proposed |
 | Wycheproof suites run through CROP's API: X25519, Ed25519, ECDSA P-521 with SHA-512 in DER, AES-GCM, ChaCha20-Poly1305, HMAC-SHA512 | wrapper checks that reject valid input or accept invalid input, such as DER edge cases | medium: vendor the JSON into `testdata/` and map each case to the API | high | proposed |

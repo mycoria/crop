@@ -409,7 +409,7 @@ func (c *storageCompressor) packLZ4(data []byte) bool {
 	// more than dst holds, and returns 0 for an empty block. Comparing what it
 	// returns with the data catches every other error of the compressor.
 	n, err := lz4.UncompressBlock(c.part[storagePartHeaderSize:], c.check[:len(data)])
-	return err == nil && bytes.Equal(c.check[:n], data)
+	return err == nil && bytes.Equal(c.check[:n], data) //nolint:forbidigo // Data that the caller asked to compress, which LZ4 branched on already.
 }
 
 // store makes a part that holds the first n bytes of the data as they are.
