@@ -2,7 +2,8 @@
 
 How to change this repository, for human contributors and AI coding agents alike. Claude
 Code reads this file through `CLAUDE.md`; GitHub Copilot and most other agents read it
-directly. Reviews follow [`REVIEW.md`](REVIEW.md); vulnerabilities are reported as
+directly. Reviews follow [`REVIEW.md`](REVIEW.md), and for calls into external cryptographic
+code also [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md); vulnerabilities are reported as
 [`SECURITY.md`](SECURITY.md) describes.
 
 ## What CROP is
@@ -280,3 +281,5 @@ Each dependency is code that runs inside every program using this library.
 - [ ] No approval-only change made without approval; the exported API is still compatible.
 - [ ] Doc comments state the new contract; every comment you touched is timeless and true.
 - [ ] You reviewed your own change against [`REVIEW.md`](REVIEW.md) and fixed what it found.
+- [ ] Every external cryptographic call you added or changed passes the checklist in
+      [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md), and its comment and its inventory row are true.

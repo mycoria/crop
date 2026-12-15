@@ -67,7 +67,8 @@ fixable findings were still coming.
    > that each is correct and complete, breaks nothing, and leaves no stale comment.>`
    > Known already, don't report again: `<ledger gists>`.
    >
-   > Judge the change by `REVIEW.md` (what to check, how to grade) and `AGENTS.md` (the rules).
+   > Judge the change by `REVIEW.md` (what to check, how to grade) and `AGENTS.md` (the rules),
+   > and every call into external cryptographic code by the checklist in `REVIEW_CRYPTO.md`.
    > Read only the context you need. Verify each finding in the code, and drop what you cannot
    > back with a concrete failure scenario. Prefer simple fixes; for an edge case, "document
    > it as a known limit" is a fix.

@@ -7,6 +7,8 @@ these files say what it is:
   compatibility, style and test rules. It is written for AI coding agents and for people
   alike; the rules are the same.
 - [`REVIEW.md`](REVIEW.md) — what a review checks, and what a pull request description needs.
+- [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md) — how to review calls into external cryptographic
+  code, and the inventory of every such call with its contract.
 - [`SECURITY.md`](SECURITY.md) — how to report a vulnerability. Never in a public issue.
 
 ## Workflow

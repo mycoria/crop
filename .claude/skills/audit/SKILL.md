@@ -45,7 +45,9 @@ For each primitive in scope, list with `file:line`:
 - every security check it makes: validation of input and keys, constant-time comparisons,
   size bounds, single-use flags, sequence checks, `Burn` and its lock, and domain separation;
 - the contract each doc comment states;
-- the guarantees in `doc.go` (_Using crop safely_) that the primitive takes part in.
+- the guarantees in `doc.go` (_Using crop safely_) that the primitive takes part in;
+- its rows in the inventory of `REVIEW_CRYPTO.md`: the external cryptographic calls it makes,
+  each with the contract its call site relies on.
 
 This list drives Steps 3 and 4.
 
@@ -56,7 +58,10 @@ Start one read-only `general-purpose` agent per primitive, one after another, wi
 > Audit `<file>` of crop, a Go cryptography library at `<repository path>` in which every line
 > is security-critical. Find a way to break it. Read-only: never edit files.
 >
-> Use as checklists the _Security_ rules in `AGENTS.md`, and section 1 of `REVIEW.md`. Check
+> Use as checklists the _Security_ rules in `AGENTS.md`, section 1 of `REVIEW.md`, and for
+> each call into external cryptographic code section 2 of `REVIEW_CRYPTO.md`, whose inventory
+> lists the calls of `<file>` with the contracts they rely on: check each contract against the
+> source of the Go release and module version that crop builds with. Check
 > that each doc comment's contract holds in the code, on every path. Check the algorithm
 > against its published specification where one applies (for example RFC 7748, RFC 8032,
 > RFC 2104, or the BLAKE3 paper): sizes, encodings, and the edge cases those documents

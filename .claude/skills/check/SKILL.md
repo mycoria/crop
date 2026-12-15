@@ -41,16 +41,19 @@ Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just cover`
 
 ## Step 3 — Review
 
-Read `REVIEW.md` and review the change by its _What to check_, in its order. Read the
-surrounding code and the callers wherever the diff alone does not show whether the change is
-right. A finding needs a concrete scenario; drop what you cannot back with one.
+Read `REVIEW.md` and review the change by its _What to check_, in its order. If the change
+adds or changes a call into external cryptographic code, also work through the checklist in
+`REVIEW_CRYPTO.md` for each such call, and check that its comment and inventory row are true.
+Read the surrounding code and the callers wherever the diff alone does not show whether the
+change is right. A finding needs a concrete scenario; drop what you cannot back with one.
 
 **If this session wrote the change,** your reading is anchored on the reasoning that produced
 it. Then also start one `general-purpose` agent with this brief, filled in:
 
 > Review a change to crop, a Go cryptography library in which every line is security-critical,
 > in the repository at `<path>`: `git diff <base>` plus the untracked files `<list>`. Judge it as
-> `REVIEW.md` describes, by the rules in `AGENTS.md`. Assume it is wrong somewhere and find where.
+> `REVIEW.md` describes, by the rules in `AGENTS.md`, and every call into external cryptographic
+> code by the checklist in `REVIEW_CRYPTO.md`. Assume it is wrong somewhere and find where.
 > Read-only: never edit, write or delete files. Verify each finding in the code, and report only
 > what has a concrete failure scenario. Report at most 10 findings, graded as `REVIEW.md` says,
 > each on one line as `grade | file:line | defect | scenario | fix`. Nothing else.
