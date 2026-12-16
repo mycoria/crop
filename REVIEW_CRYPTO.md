@@ -16,7 +16,8 @@ Read it when a change:
 
 - adds, removes or changes a call into `crypto/…`, `hash`, `golang.org/x/crypto`,
   `github.com/zeebo/blake3`, `filippo.io/edwards25519`, CBOR, JSON or base58 parsing of keys,
-  or `encoding/binary` that builds cryptographic input;
+  or `encoding/binary` that builds cryptographic input, or into any other package that
+  section 4 lists;
 - adds an algorithm, a suite, a wire format or a key encoding;
 - raises the Go version or a cryptographic dependency, whose contracts can change: Go 1.26,
   for example, made most key generation and signing ignore the reader they are given.
@@ -233,15 +234,18 @@ keys, signatures, key exchange messages, session messages and storage streams.
 
 ## 4. Inventory of external calls
 
-Each row names a top-level declaration of CROP's library code, then every external
-cryptographic function, method or variable it uses. `TestCryptoInventory` type-checks the
+Each row names a top-level declaration of CROP's library code, then every function, method
+or variable of a listed package that it uses. `TestCryptoInventory` type-checks the
 package and compares its findings with these rows, so the list cannot drift:
 
 - **What it lists:** references to the functions, methods and variables of every package
   other than CROP, and composite literals of their types, such as `cbor.DecOptions{…}` or
   `ed25519.Options{…}`. It leaves out only the standard library packages that
-  `notCryptoPackages` in `inventory_test.go` names as not cryptographic, such as `bytes`,
-  `fmt` and `strings`, so that a call into a package nobody has classified fails the test.
+  `notCryptoPackages` in `inventory_test.go` names: general-purpose ones, such as `bytes`,
+  `fmt` and `strings`, whose functions have no cryptographic contract of their own. CROP also
+  uses them on keys and encodings, such as `strings.Split` on the text format; review those
+  uses with the code that makes them. A call into a package that nobody has classified fails
+  the test.
 - **How it names them:** a method by the type it is called on, such as `cipher.AEAD.Seal` or
   `hash.Hash.Write`, and a method of a package variable by the variable, such as
   `binary.BigEndian.PutUint64`.
@@ -253,11 +257,17 @@ package and compares its findings with these rows, so the list cannot drift:
   - constants, such as the fields of `cbor.DecOptions`: review the row of the literal that
     holds them;
   - blank imports, which run a package's code through its registration only. `hash.go`'s
-    link the hashes that `crypto.Hash.New` makes, which the `Hash.New` row names.
+    link the hashes that `crypto.Hash.New` makes, which the `Hash.New` row names;
+  - fields and types of a listed package, such as a read of `pub.Curve` or a conversion to
+    `ed25519.PublicKey`: review them with the code that uses the value;
+  - the builtins of `unsafe`, such as `unsafe.String`, names that a dot import brings in, and
+    `//go:linkname` declarations. CROP uses none of them.
 
 To add a call, comment it at the call site, then add it to its row. Running
 `GOWORK=off go test -run '^TestCryptoInventory$' .` prints every call that is missing, with
-its position.
+its position. A call into a newly imported general-purpose package, which has no
+cryptographic contract of its own, goes into `notCryptoPackages` instead; the review of the
+change checks that choice.
 
 The **Input** column says where the data the call works on comes from:
 
@@ -376,7 +386,7 @@ against the versions in `go.sum`, which `/update-deps` checks again on each upda
 | `WithSignatureOptions` | `fips140.Enforced` | refuses Ed25519ctx in FIPS 140-only mode | none | an error instead of a failed verification |
 | `loadEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key of a loaded private key | storage | the key was derived from its seed and checked by `ed25519ConsistentKey` |
 | `ed25519ConsistentKey` | `ed25519.NewKeyFromSeed`, `subtle.ConstantTimeCompare` | checks a private key against its seed | storage or local | NewKeyFromSeed panics on a seed other than 32 bytes, so callers check for 64-byte keys; the compare covers the seed, so it is constant time |
-| `var ed25519SmallOrderKeys` | `hex.Decode` | decodes the encodings of the small-order Ed25519 points | local: constants in the source | each constant has 64 digits, which fill the 32 bytes exactly; a shorter one would leave bytes unset without an error, and a malformed one panics when the package loads |
+| `var ed25519SmallOrderKeys` | `hex.Decode` | decodes the encodings of the small-order Ed25519 points | local: constants in the source | each constant has 64 digits, which fill the 32 bytes exactly; a shorter one of even length would leave bytes unset without an error, and any other malformed one panics when the package loads |
 | `isCanonicalPoint` | `edwards25519.Point.SetBytes`, `edwards25519.Point.Bytes` | is the public key the canonical encoding of a point? | peer or storage | SetBytes accepts non-canonical encodings, so the key must equal its re-encoding |
 | `MakeEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key part of a private key | local | copies the last 32 bytes unchecked: Sign checks them against the seed, and Verify only validates them as a public key |
 | `(*Ed25519KeyPair).options` | `ed25519.Options` | the options that sign and verify | local: the context | a context selects Ed25519ctx, none pure Ed25519; Hash stays zero, as `crypto.SHA512` would select Ed25519ph |

@@ -19,8 +19,8 @@ import (
 	"testing"
 )
 
-// The inventory of external cryptographic calls is the table between these
-// markers in REVIEW_CRYPTO.md.
+// The inventory of the calls into the packages that it lists is the table
+// between these markers in REVIEW_CRYPTO.md.
 const (
 	cryptoInventoryFile  = "REVIEW_CRYPTO.md"
 	cryptoInventoryBegin = "<!-- inventory:begin -->"
@@ -28,7 +28,7 @@ const (
 )
 
 // cryptoCall is a reference that a function of crop makes to a function,
-// method or variable of an external cryptographic package (see
+// method or variable of a package that the inventory lists (see
 // isCryptoPackage), named as cryptoCallee names it, or a composite literal of
 // one of its types, such as the options of a signature, named as cryptoType
 // names it.
@@ -37,8 +37,8 @@ type cryptoCall struct {
 }
 
 // TestCryptoInventory checks that the inventory in REVIEW_CRYPTO.md lists
-// every external cryptographic call that crop's library code makes, and every
-// literal of an external type such as a signature's options, by the function
+// every call that crop's library code makes into a package it lists, and every
+// literal of such a package's type, such as a signature's options, by the function
 // that makes it, and no call that it does not make: a new call fails
 // until a reviewer has written down its contract and why crop's use is
 // correct, and an entry whose call is gone fails too. It type-checks the
@@ -69,7 +69,8 @@ func TestCryptoInventory(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		slices.Sort(missing)
-		t.Errorf("%s has no entry for these calls; check each callee's contract, comment the call and add it:\n%s",
+		t.Errorf("%s has no entry for these calls; check each callee's contract, comment the call and add it, "+
+			"or add a general-purpose package with no cryptographic contract to notCryptoPackages:\n%s",
 			cryptoInventoryFile, strings.Join(missing, "\n"))
 	}
 	if len(stale) > 0 {
@@ -79,8 +80,10 @@ func TestCryptoInventory(t *testing.T) {
 }
 
 // notCryptoPackages are the standard library packages whose calls the
-// inventory leaves out, as they neither compute on keys nor parse encodings
-// of them.
+// inventory leaves out: general-purpose ones, whose functions have no
+// cryptographic contract of their own. Crop also uses them on keys and their
+// encodings, such as strings.Split on the text format; such uses are reviewed
+// with the code that makes them.
 var notCryptoPackages = []string{
 	"bytes", "cmp", "errors", "fmt", "io", "maps", "math", "slices",
 	"strconv", "strings", "sync", "sync/atomic", "time", "unicode/utf8",
@@ -102,8 +105,8 @@ type goListPackage struct {
 	DepOnly    bool
 }
 
-// externalCryptoCalls type-checks crop's library code and returns its
-// external cryptographic calls, each with where it is made.
+// externalCryptoCalls type-checks crop's library code and returns its calls
+// into the packages that the inventory lists, each with where it is made.
 func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 	// go list builds the export data of every dependency, from which the
 	// type checker imports them, and names crop's files for this platform.
@@ -251,7 +254,7 @@ func funcName(decl *ast.FuncDecl) string {
 	return types.ExprString(recv) + "." + decl.Name.Name
 }
 
-// cryptoCallee returns the external cryptographic package of the function,
+// cryptoCallee returns the listed package (see isCryptoPackage) of the function,
 // method or variable that sel refers to, and its name: the package's name,
 // then for a method the type's, such as "cipher.AEAD.Seal". It returns nil for
 // any other selector, such as a field, a constant or a type.
@@ -295,8 +298,8 @@ func cryptoCallee(info *types.Info, sel *ast.SelectorExpr) (*types.Package, stri
 	return nil, ""
 }
 
-// cryptoType returns the external cryptographic package of a named type and
-// its name, such as "cbor.DecOptions", or nil for any other type.
+// cryptoType returns the listed package (see isCryptoPackage) of a named type
+// and its name, such as "cbor.DecOptions", or nil for any other type.
 func cryptoType(t types.Type) (*types.Package, string) {
 	named, ok := types.Unalias(t).(*types.Named)
 	if !ok {
