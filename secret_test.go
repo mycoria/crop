@@ -104,19 +104,28 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	add("zero StoredKey", StoredKey{}, `"", public`)
 
 	for _, kpt := range AllKeyPairTypes() {
-		kp := mustNewKeyPair(t, kpt)
-		stored, err := kp.Export()
-		if err != nil {
-			t.Fatalf("%s: Export: %v", kpt, err)
+		// keyPair returns a new key pair, its export and its secret. The
+		// configured key pair gets one of its own: it shares the keys of the
+		// key pair it configures, and each subtest burns its object, which
+		// would leave the other subtest scanning wiped keys.
+		keyPair := func() (KeyPair, *StoredKey, []byte) {
+			kp := mustNewKeyPair(t, kpt)
+			stored, err := kp.Export()
+			if err != nil {
+				t.Fatalf("%s: Export: %v", kpt, err)
+			}
+			// An Ed25519 private key ends with its public key.
+			secret := stored.Key
+			if kpt == KeyPairTypeEd25519 {
+				secret = secret[:ed25519.SeedSize]
+			}
+			return kp, stored, secret
 		}
-		// An Ed25519 private key ends with its public key.
-		secret := stored.Key
-		if kpt == KeyPairTypeEd25519 {
-			secret = secret[:ed25519.SeedSize]
-		}
+		kp, stored, secret := keyPair()
 		add("key pair "+string(kpt), kp, string(kpt), secret)
-		add("key pair "+string(kpt)+" configured", mustWithOptions(t, kp, SignatureOptions{Context: []byte("format")}), string(kpt), secret)
 		add("stored key "+string(kpt), stored, strconv.QuoteToASCII(stored.Type)+", private", secret)
+		base, _, baseSecret := keyPair()
+		add("key pair "+string(kpt)+" configured", mustWithOptions(t, base, SignatureOptions{Context: []byte("format")}), string(kpt), baseSecret)
 	}
 
 	for _, kxt := range allKeyExchangeTypes {
