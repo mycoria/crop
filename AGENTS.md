@@ -151,6 +151,12 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   has a `Format` method that writes only its type and algorithm, through
   `formatSecretHolder`, as fmt would otherwise print its fields; `TestTypesFormat` fails
   for a new type without one or a reason in `formatExempt`.
+- **Hold secrets behind pointers.** In an unexported field of another struct, fmt calls no
+  `Format` method: it prints the fields, and with a verb such as `%s` it follows one pointer,
+  but prints the next as an address. So a type that callers hold through a pointer keeps its
+  keys, key material, nonces and plaintext behind one more pointer of its own, and a type
+  that callers hold by value, such as `CompositeKeyPair` or `ValueHasher`, behind two.
+  `TestFormatHidesSecrets` prints every type in `secretHolders` in such a field.
 
 ### Compatibility and wire formats
 
