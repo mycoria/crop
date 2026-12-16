@@ -125,6 +125,29 @@ func ExampleNewKeyPair() {
 	// verifier can sign: false
 }
 
+// fmt prints an object that holds secrets only as its type and algorithm, so
+// that logging one by mistake leaks no key.
+func ExampleCompositeKeyPair_Format() {
+	keyPair, err := crop.NewKeyPair(crop.LiteV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer keyPair.Burn()
+	stored, err := keyPair.Export()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(keyPair)
+	fmt.Printf("%+v\n", stored)
+	fmt.Printf("%x\n", struct{ Key crop.KeyPair }{keyPair})
+
+	// Output:
+	// crop.CompositeKeyPair(MLDSA65-Ed25519-SHA512)
+	// crop.StoredKey("MLDSA65-Ed25519-SHA512", private)
+	// {crop.CompositeKeyPair(MLDSA65-Ed25519-SHA512)}
+}
+
 // With a KEM key exchange, such as SolidV1's, one peer initiates and the other
 // responds to the initiator's message, and both end with the same keys. A real
 // protocol must authenticate both messages (see the package documentation).

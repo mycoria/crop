@@ -401,6 +401,13 @@ func (ckp *CompositeKeyPair) Type() KeyPairType {
 	return ckp.keys.kpType
 }
 
+// Format writes the key pair as "crop.CompositeKeyPair(<type>)" for every
+// verb, so that fmt never prints its private keys. It has a value receiver,
+// so that fmt calls it for a CompositeKeyPair held by value too.
+func (ckp CompositeKeyPair) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "CompositeKeyPair", ckp.Type().String())
+}
+
 // PublicKey returns a copy of the public key as a CompositePublicKey: nil for
 // a zero CompositeKeyPair, and an empty CompositePublicKey after Burn.
 func (ckp *CompositeKeyPair) PublicKey() crypto.PublicKey {

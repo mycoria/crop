@@ -3,6 +3,7 @@ package crop
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/fxamacker/cbor/v2"
@@ -10,10 +11,32 @@ import (
 )
 
 // StoredKey is an intermediary format used for exporting and importing keys.
+// Key holds a private key if IsPrivate is set: fmt prints a StoredKey without
+// its key, but not in an unexported field of another struct (see the package
+// documentation), and Text, Bytes and JSON encode it, as do encoding/json and
+// CBOR.
 type StoredKey struct {
 	Type      string `cbor:"t,omitzero" json:"t,omitzero"`
 	IsPrivate bool   `cbor:"p,omitzero" json:"p,omitzero"`
 	Key       []byte `cbor:"k,omitzero" json:"k,omitzero"`
+}
+
+// Format writes the stored key as "crop.StoredKey("<type>", private)", or
+// public, for every verb, so that fmt never prints its key. It quotes the
+// type, which comes from storage, with Go escapes for everything but
+// printable ASCII. It has a value receiver, so that fmt calls it for a
+// StoredKey held by value too.
+func (sk StoredKey) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "StoredKey", strconv.QuoteToASCII(sk.Type)+", "+sk.kind())
+}
+
+// kind returns "private" for a private key and "public" for a public one, as
+// the text format names them.
+func (sk *StoredKey) kind() string {
+	if sk.IsPrivate {
+		return "private"
+	}
+	return "public"
 }
 
 // IsType checks whether the stored key is of the expected type, using case
@@ -36,15 +59,10 @@ func FindStoredKeyType[T ~string](sk *StoredKey, acceptable []T) (found T, ok bo
 
 // Text returns the stored key formatted in text format.
 func (sk *StoredKey) Text() string {
-	pubPriv := "public"
-	if sk.IsPrivate {
-		pubPriv = "private"
-	}
-
 	return fmt.Sprintf(
 		"%s:%s:%s",
 		sk.Type,
-		pubPriv,
+		sk.kind(),
 		base58.Encode(sk.Key),
 	)
 }

@@ -37,7 +37,7 @@ func TestStoredKey_JSONRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(sk, loaded) {
-		t.Fatalf("loaded %+v, want %+v", loaded, sk)
+		t.Fatalf("loaded %s, want %s", loaded.Text(), sk.Text())
 	}
 }
 

@@ -279,6 +279,12 @@ func (hbm *HashBasedMAC) Type() MsgAuthCodeType {
 	return hbm.handlerType
 }
 
+// Format writes the handler as "crop.HashBasedMAC(<type>)" for every verb, so
+// that fmt never prints the hash states that hold its keys.
+func (hbm *HashBasedMAC) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "HashBasedMAC", hbm.Type().String())
+}
+
 func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte, err error) {
 	hbm.signLock.Lock()
 	defer hbm.signLock.Unlock()

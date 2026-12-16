@@ -647,6 +647,12 @@ func (s *sessionCipher) Type() CipherType {
 	return s.cipherType
 }
 
+// Format writes the cipher as "crop.sessionCipher(<type>)" for every verb, so
+// that fmt never prints its chain keys.
+func (s *sessionCipher) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "sessionCipher", s.Type().String())
+}
+
 func (s *sessionCipher) Overhead() int {
 	if s.cipherType.nonceInMessage() {
 		return SessionSeqSize + cipherNonceSize + cipherTagSize
@@ -1315,6 +1321,12 @@ func (s *storageCipher) Type() CipherType {
 	return s.cipherType
 }
 
+// Format writes the cipher as "crop.storageCipher(<type>)" for every verb, so
+// that fmt never prints its key material.
+func (s *storageCipher) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "storageCipher", s.Type().String())
+}
+
 // burned returns whether Burn was called.
 func (s *storageCipher) burned() bool {
 	s.lock.RLock()
@@ -1636,6 +1648,12 @@ func (s *storageCipher) newWriter(w io.Writer, additionalData, encodedInfo []byt
 	return &storageWriter{w: w, cipher: s, stream: stream, chunk: chunk}, nil
 }
 
+// Format writes the writer as "crop.storageWriter(<type>)" for every verb, so
+// that fmt never prints the plaintext that it holds.
+func (sw *storageWriter) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "storageWriter", sw.cipher.Type().String())
+}
+
 func (sw *storageWriter) Write(p []byte) (int, error) {
 	sw.checkBurned()
 	var n int
@@ -1783,6 +1801,12 @@ func (s *storageCipher) NewReader(r io.Reader, additionalData []byte) (StorageRe
 	return sr, nil
 }
 
+// Format writes the reader as "crop.storageReader(<type>)" for every verb, so
+// that fmt never prints the plaintext that it holds.
+func (sr *storageReader) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "storageReader", sr.cipher.Type().String())
+}
+
 func (sr *storageReader) Info() *StorageInfo {
 	return sr.info.clone()
 }
@@ -1927,6 +1951,12 @@ func readFullAt(r io.ReaderAt, p []byte, off int64) error {
 	default:
 		return fmt.Errorf("read: %w", err)
 	}
+}
+
+// Format writes the reader as "crop.storageReaderAt(<type>)" for every verb,
+// so that fmt never prints what its stream holds.
+func (ra *storageReaderAt) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "storageReaderAt", ra.stream.cipher.Type().String())
 }
 
 // openChunk reads, authenticates and decrypts the chunk with the index, into

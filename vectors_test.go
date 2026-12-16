@@ -354,7 +354,7 @@ func TestVectors_StoredKey(t *testing.T) {
 					t.Fatalf("load %s vector: %v", format, err)
 				}
 				if !reflect.DeepEqual(loaded, v.key) {
-					t.Fatalf("%s vector loads as %+v, want %+v", format, loaded, v.key)
+					t.Fatalf("%s vector loads as %s, want %s", format, loaded.Text(), v.key.Text())
 				}
 			}
 		})

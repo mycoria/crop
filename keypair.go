@@ -440,6 +440,16 @@ func (edkp *Ed25519KeyPair) Type() KeyPairType {
 	return KeyPairTypeEd25519
 }
 
+// Format writes the key pair as "crop.Ed25519KeyPair(Ed25519)" for every
+// verb, so that fmt never prints its private key.
+func (edkp *Ed25519KeyPair) Format(f fmt.State, _ rune) {
+	if edkp == nil {
+		formatNil(f)
+		return
+	}
+	formatSecretHolder(f, "Ed25519KeyPair", edkp.Type().String())
+}
+
 // PublicKey returns a copy of the public key, so that no caller can change
 // the key the key pair verifies with.
 func (edkp *Ed25519KeyPair) PublicKey() crypto.PublicKey {
