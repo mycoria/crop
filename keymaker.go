@@ -169,6 +169,16 @@ func (b3km *BLAKE3KeyMaker) Type() KeyMakerType {
 	return KeyMakerTypeBLAKE3
 }
 
+// Format writes the key maker as "crop.BLAKE3KeyMaker(BLAKE3)" for every
+// verb, so that fmt never prints its key material.
+func (b3km *BLAKE3KeyMaker) Format(f fmt.State, _ rune) {
+	if b3km == nil {
+		formatNil(f)
+		return
+	}
+	formatSecretHolder(f, "BLAKE3KeyMaker", b3km.Type().String())
+}
+
 func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
 	// Clamp negative lengths, on which make panics, and allocate at most one
 	// byte more than the maximum, so that a huge length cannot crash the
@@ -231,6 +241,16 @@ type HKDFSHA512KeyMaker struct {
 
 func (hkm *HKDFSHA512KeyMaker) Type() KeyMakerType {
 	return KeyMakerTypeHKDFSHA512
+}
+
+// Format writes the key maker as "crop.HKDFSHA512KeyMaker(HKDF-SHA512)" for
+// every verb, so that fmt never prints its key material.
+func (hkm *HKDFSHA512KeyMaker) Format(f fmt.State, _ rune) {
+	if hkm == nil {
+		formatNil(f)
+		return
+	}
+	formatSecretHolder(f, "HKDFSHA512KeyMaker", hkm.Type().String())
 }
 
 func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {

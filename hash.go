@@ -8,6 +8,7 @@ import (
 	"hash"
 
 	"encoding/binary"
+	"fmt"
 
 	"github.com/zeebo/blake3"
 	_ "golang.org/x/crypto/blake2b" // Register algorithms.
@@ -200,6 +201,16 @@ func NewValueHasher(h hash.Hash) *ValueHasher {
 type ValueHasher struct {
 	hasher   hash.Hash
 	fieldCnt uint64
+}
+
+// Format writes the hasher as "crop.ValueHasher(<hash type>)", such as
+// crop.ValueHasher(*hmac.HMAC), for every verb, so that fmt never prints the
+// state of its hash, which holds the key of a keyed hash and the data not yet
+// hashed. It has a value receiver, so that fmt calls it for a ValueHasher held
+// by value too. It copies the hasher, so do not print a ValueHasher while
+// another goroutine adds fields to it.
+func (vh ValueHasher) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "ValueHasher", fmt.Sprintf("%T", vh.hasher))
 }
 
 // Field types written into the hash stream. 0xFF is reserved: the finisher

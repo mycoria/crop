@@ -113,7 +113,7 @@ func exportImport(t *testing.T, kp KeyPair) KeyPair {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(importedText, importedBytes) {
-		t.Fatalf("text import %+v does not match binary import %+v", importedText, importedBytes)
+		t.Fatalf("text import %s does not match binary import %s", importedText.Text(), importedBytes.Text())
 	}
 
 	imported, err := LoadKeyPair(importedText)

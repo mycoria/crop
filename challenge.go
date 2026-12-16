@@ -123,6 +123,13 @@ func (hcc *HashedContextChallenge) Type() ChallengeType {
 	return hcc.challengeType
 }
 
+// Format writes the challenge as "crop.HashedContextChallenge(<type>)" for
+// every verb, so that fmt never prints its purpose and contexts, which may
+// hold the secret that the peers share.
+func (hcc *HashedContextChallenge) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "HashedContextChallenge", hcc.Type().String())
+}
+
 func (hcc *HashedContextChallenge) GetChallenge() []byte {
 	// Return a copy, so that the caller cannot change the challenge that
 	// CheckResponse compares against.

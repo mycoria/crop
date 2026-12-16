@@ -169,6 +169,16 @@ func (xke *X25519KeyExchange) Type() KeyExchangeType {
 	return KeyExchangeTypeX25519
 }
 
+// Format writes the key exchange as "crop.X25519KeyExchange(X25519)" for
+// every verb, so that fmt never prints its private key.
+func (xke *X25519KeyExchange) Format(f fmt.State, _ rune) {
+	if xke == nil {
+		formatNil(f)
+		return
+	}
+	formatSecretHolder(f, "X25519KeyExchange", xke.Type().String())
+}
+
 func (xke *X25519KeyExchange) ExchangeMsg() ([]byte, error) {
 	xke.lock.Lock()
 	defer xke.lock.Unlock()
@@ -286,6 +296,12 @@ func newHybridKEMKeyExchange(kxt KeyExchangeType) *HybridKEMKeyExchange {
 
 func (hke *HybridKEMKeyExchange) Type() KeyExchangeType {
 	return hke.exchangeType
+}
+
+// Format writes the key exchange as "crop.HybridKEMKeyExchange(<type>)" for
+// every verb, so that fmt never prints its private key.
+func (hke *HybridKEMKeyExchange) Format(f fmt.State, _ rune) {
+	formatSecretHolder(f, "HybridKEMKeyExchange", hke.Type().String())
 }
 
 func (hke *HybridKEMKeyExchange) ExchangeMsg() ([]byte, error) {

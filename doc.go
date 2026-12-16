@@ -34,6 +34,37 @@
 // Crop validates what it receives and fails closed: an invalid key, MAC,
 // signature, challenge response, sealed message or encoding returns an error.
 //
+// fmt prints an object that holds secrets only as its type and algorithm, such
+// as crop.Ed25519KeyPair(Ed25519), and never its keys, key material or
+// plaintext, with every verb but %T and %p, which print its type and address:
+// key pairs, key exchanges, key makers, MAC handlers, challenges, session and
+// storage ciphers, and the writers and readers of storage ciphers. A
+// [StoredKey] prints its type and whether it is private, and a [ValueHasher],
+// whose hash may be keyed, the Go type of its hash. That holds through
+// their interfaces, in exported fields, slices and maps, and for log and
+// log/slog's text handler, which print with fmt. It holds only where fmt calls
+// methods, though:
+//
+//   - Not in an unexported field of another struct, where fmt calls no
+//     method. There it prints a StoredKey or a [CompositeKeyPair] held by
+//     value with its fields, and with a verb that a pointer does not take,
+//     such as %s or %q, also the fields of an object that a pointer or an
+//     interface points to, keys included. Give such a struct a Format or
+//     String method of its own.
+//   - Not for a copy of an [Ed25519KeyPair], a key exchange, a key maker, a
+//     [HashBasedMAC] or a [HashedContextChallenge]: keep each behind the
+//     pointer that its constructor returns. go vet reports such a copy, as it
+//     copies a lock.
+//   - Not for encoders: encoding/json, and so log/slog's JSON handler, encodes
+//     a StoredKey with its key, and a package that reads unexported fields,
+//     through reflect or unsafe, reads the keys too.
+//
+// A struct that embeds a pointer to one of these types, or a StoredKey,
+// CompositeKeyPair or ValueHasher by value, gets its Format method, and prints
+// as the embedded object only, with a nil embedded pointer as <nil> or as a
+// panic that fmt recovers: give such a struct a Format or String method of
+// its own.
+//
 // # Using crop safely
 //
 // Crop checks what it can see. The protocol built on it is responsible for the
