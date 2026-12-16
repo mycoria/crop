@@ -222,6 +222,12 @@ another type.
     window of its reader, which hold the stream's data. LZ4's tables lie inside its
     compressors' structs, which a writer overwrites when it ends
     (`(*storageCompressor).clear`).
+- **Erasure:** built with `GOEXPERIMENT=runtimesecret`, CROP makes its keys inside
+  `secretDo`, and on linux/amd64 and linux/arm64 the garbage collector erases what that
+  allocated once it is unreachable: also the external copies above that making a key
+  allocates, such as private keys, pads, keyed states and key schedules. It does not erase
+  what runs outside, such as encodings, their buffers and per-message work; `doc.go` lists
+  it.
 
 ### The allow list
 
@@ -278,7 +284,11 @@ package and compares its findings with these rows, so the list cannot drift:
   - a further call of a callee that the function's row names already;
   - a call through an interface of another package, such as `io.Writer`, made on an external
     value: keep such calls on the external type, so that the test sees them;
-  - files that a build constraint leaves out where the test runs. CROP has none;
+  - files that a build constraint leaves out where the test runs: `secret_do.go`, which only a
+    build with `GOEXPERIMENT=runtimesecret` compiles, and `secret_do_off.go`, which every
+    other build does. `just cover` runs the test in the one build and `just test-secret` in
+    the other, as CI does; only the experiment build reports the row of `runtime/secret` as
+    stale;
   - constants, such as the fields of `cbor.DecOptions`: review the row of the literal that
     holds them;
   - blank imports, which run a package's code through its registration only. `hash.go`'s
@@ -326,6 +336,7 @@ not checked yet:
 | `chacha20poly1305` | `golang.org/x/crypto/chacha20poly1305` |
 | `blake2b`, `blake2s`, `sha3`: blank imports in `hash.go`, reached through `crypto.Hash.New` | `golang.org/x/crypto/…` |
 | `sha256`: blank import in `hash.go` | `crypto/sha256` |
+| `secret`: only with `GOEXPERIMENT=runtimesecret` | `runtime/secret` |
 | `blake3` | `github.com/zeebo/blake3` |
 | `edwards25519` | `filippo.io/edwards25519` |
 | `cbor` | `github.com/fxamacker/cbor/v2` |
@@ -362,7 +373,7 @@ not checked yet:
 | `decodeStorageInfo` | `cbor.DecMode.Unmarshal`, `cbor.EncMode.Marshal` | decodes metadata and refuses non-canonical encodings | storage, authenticated | strict mode refuses unknown and duplicate keys, indefinite lengths, tags and bad UTF-8; the re-encoding must match, which refuses the other encodings that strict mode lets through, such as field names in another case |
 | `CipherType.NewStorage` | `fips140.Enabled` | picks counter or random GCM nonces | none | fixed by GODEBUG at start-up |
 | `CipherType.newStorage` | `rand.Read` | each stream's random header and counter-nonce prefix | none | never returns an error |
-| `(*storageStream).periodAEAD` | `binary.BigEndian.AppendUint32` | the period's number in the stream key's context | local | headers have one size; the clipped header is never written to |
+| `(*storageStream).keyPeriod` | `binary.BigEndian.AppendUint32` | the period's number in the stream key's context | local | headers have one size; the clipped header is never written to |
 | `storageChunkAD` | `binary.BigEndian.PutUint32` | the chunk's index in its additional data | local | indexes stay below 2³² |
 | `(*storageStream).seal` | `cipher.AEAD.Seal`, `binary.BigEndian.PutUint32` | seals a chunk | local | counter nonce: the stream's random prefix and the index; every stream has its own keys |
 | `(*storageStream).open` | `cipher.AEAD.Open` | opens a chunk | storage | the chunk is longer than its overhead, so the nonce is whole; Open clears its output on failure |
@@ -399,8 +410,8 @@ not checked yet:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `KeyExchangeType.New` | `ecdh.X25519`, `ecdh.Curve.GenerateKey`, `rand.Reader`, `ecdh.PrivateKey.PublicKey`, `ecdh.PublicKey.Bytes`, `hpke.KEM.GenerateKey`, `hpke.PrivateKey.PublicKey`, `hpke.PublicKey.Bytes` | ephemeral key pairs | none | key generation draws from Go's own source (X25519 reads the reader under `GODEBUG=cryptocustomrand=1`); X25519 fails in FIPS 140-only mode; Bytes copies |
-| `(*X25519KeyExchange).MakeKeys` | `ecdh.X25519`, `ecdh.Curve.NewPublicKey`, `ecdh.PrivateKey.ECDH`, `ecdh.PublicKey.Bytes` | the shared secret | peer | NewPublicKey accepts any 32 bytes and copies; ECDH rejects a low-order point, whose secret is all zeros, in constant time; the material binds both public keys |
+| `KeyExchangeType.generate` | `ecdh.X25519`, `ecdh.Curve.GenerateKey`, `rand.Reader`, `ecdh.PrivateKey.PublicKey`, `ecdh.PublicKey.Bytes`, `hpke.KEM.GenerateKey`, `hpke.PrivateKey.PublicKey`, `hpke.PublicKey.Bytes` | ephemeral key pairs | none | key generation draws from Go's own source (X25519 reads the reader under `GODEBUG=cryptocustomrand=1`); X25519 fails in FIPS 140-only mode; Bytes copies |
+| `(*X25519KeyExchange).makeKeys` | `ecdh.X25519`, `ecdh.Curve.NewPublicKey`, `ecdh.PrivateKey.ECDH`, `ecdh.PublicKey.Bytes` | the shared secret | peer | NewPublicKey accepts any 32 bytes and copies; ECDH rejects a low-order point, whose secret is all zeros, in constant time; the material binds both public keys |
 | `newHybridKEMKeyExchange` | `hpke.MLKEM768X25519`, `hpke.MLKEM1024P384` | the KEM of a type | none | draft-ietf-hpke-pq: the combiner hashes both secrets with the curve half's ciphertext and public key |
 | `(*HybridKEMKeyExchange).encapsulate` | `hpke.KEM.NewPublicKey`, `hpke.NewSender`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Sender.Export` | the responder's reply and secret | peer | NewPublicKey checks the size, ML-KEM's modulus and P-384 points; CROP rejects an all-zero ML-KEM key; NewSender rejects a low-order X25519 part; export only, so no AEAD nonces; Export fails above 16320 bytes, HKDF-SHA512's limit, and CROP asks for 64 |
 | `(*HybridKEMKeyExchange).decapsulate` | `hpke.NewRecipient`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Recipient.Export` | the initiator's secret | peer | the size and the curve point are checked; ML-KEM rejects implicitly, so a changed ciphertext gives another secret without an error, which only an authenticated exchange catches |
@@ -417,7 +428,7 @@ not checked yet:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `KeyPairType.New` | `ed25519.GenerateKey`, `rand.Reader` | a new Ed25519 key pair | none | reads the seed from `crypto/rand.Reader` as the program sets it: the default one never fails, and a replaced one's error is returned |
+| `KeyPairType.generate` | `ed25519.GenerateKey`, `rand.Reader` | a new Ed25519 key pair | none | reads the seed from `crypto/rand.Reader` as the program sets it: the default one never fails, and a replaced one's error is returned |
 | `WithSignatureOptions` | `fips140.Enforced` | refuses Ed25519ctx in FIPS 140-only mode | none | an error instead of a failed verification |
 | `loadEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key of a loaded private key | storage | the key was derived from its seed and checked by `ed25519ConsistentKey` |
 | `ed25519ConsistentKey` | `ed25519.NewKeyFromSeed`, `subtle.ConstantTimeCompare` | checks a private key against its seed | storage or local | NewKeyFromSeed panics on a seed other than 32 bytes, so callers check for 64-byte keys; the compare covers the seed, so it is constant time |
@@ -448,7 +459,7 @@ not checked yet:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `MsgAuthCodeType.New` | `fips140.Enforced`, `hmac.New`, `blake3.NewKeyed`, `subtle.ConstantTimeCompare` | a MAC handler | local: keys, often derived | HMAC-BLAKE3 refused in FIPS 140-only mode, where hmac.New panics; hmac.New copies the key, and Hash.New returns a new hash per call; NewKeyed needs 32 bytes and copies; equal keys compared in constant time |
+| `MsgAuthCodeType.newHandler` | `fips140.Enforced`, `hmac.New`, `blake3.NewKeyed`, `subtle.ConstantTimeCompare` | a MAC handler | local: keys, often derived | HMAC-BLAKE3 refused in FIPS 140-only mode, where hmac.New panics; hmac.New copies the key, and Hash.New returns a new hash per call; NewKeyed needs 32 bytes and copies; equal keys compared in constant time |
 | `hmacKeysEquivalent` | `subtle.ConstantTimeCompare` | would HMAC apply both keys alike? | local | both are a block long, so constant time |
 | `hmacNormalizedKey` | `hash.Hash.BlockSize` | HMAC's pad size | none | the size crypto/hmac pads to: 64 bytes for BLAKE3, 128 for SHA-512 |
 | `(*HashBasedMAC).Sign` | `hash.Hash.Reset`, `hash.Hash.Size`, `binary.PutUvarint`, `rand.Read` | makes a MAC | local | Reset returns to the keyed start; PutUvarint writes the shortest form; a fresh 16-byte nonce |
@@ -459,6 +470,15 @@ not checked yet:
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
 | `NewSecret` | `rand.Read` | a random secret | none | fills the slice or crashes the program; never returns an error |
+
+### `secret_do.go`
+
+Only a build with `GOEXPERIMENT=runtimesecret` compiles this file; any other compiles
+`secret_do_off.go`, whose `secretDo` calls its function directly.
+
+| Function | Calls | Purpose | Input | Checked |
+|---|---|---|---|---|
+| `secretDo` | `secret.Do` | runs the making of keys: generating, loading, agreeing on and deriving them, keying MAC handlers and the key periods of ciphers | local | erases the registers and stack its function used before it returns, and the heap memory the function allocated once the garbage collector finds it unreachable, but no global variable; erases only on linux/amd64 and linux/arm64, and elsewhere calls the function directly; re-raises the function's panic; may nest |
 
 ### `storage.go`
 

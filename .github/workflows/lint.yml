@@ -86,6 +86,16 @@ jobs:
         if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
         run: sh scripts/coverage.sh
 
+      # Test again with Go's runtime/secret experiment, with which secretDo
+      # erases what making keys leaves in memory; TestSecretDoErases runs only
+      # then. Without the race detector, which refuses the test's reads of
+      # freed memory.
+      - name: Run tests with the runtimesecret experiment
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
+        env:
+          GOEXPERIMENT: runtimesecret
+        run: go test ./...
+
       # Briefly fuzz every fuzz target, with the same loop as `just fuzz`.
       - name: Run fuzz smoke test
         id: fuzz

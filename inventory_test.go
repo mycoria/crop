@@ -47,7 +47,7 @@ type cryptoCall struct {
 func TestCryptoInventory(t *testing.T) {
 	t.Parallel()
 
-	found, err := externalCryptoCalls()
+	found, linked, err := externalCryptoCalls()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,12 @@ func TestCryptoInventory(t *testing.T) {
 		}
 	}
 	for call := range listed {
-		if _, ok := found[call]; !ok {
+		// Only a build with GOEXPERIMENT=runtimesecret links runtime/secret
+		// and makes its call; any other leaves its row to that build. Every
+		// other row is checked in every build, so that a row whose package
+		// no build links, such as a misspelt one, is reported.
+		pkg, _, _ := strings.Cut(call.callee, ".")
+		if _, ok := found[call]; !ok && (pkg != "secret" || linked[pkg]) {
 			stale = append(stale, fmt.Sprintf("%s → %s", call.function, call.callee))
 		}
 	}
@@ -100,31 +105,35 @@ func isCryptoPackage(path string) bool {
 // goListPackage is what go list reports of a package.
 type goListPackage struct {
 	ImportPath string
+	Name       string
 	Export     string
 	GoFiles    []string
 	DepOnly    bool
 }
 
 // externalCryptoCalls type-checks crop's library code and returns its calls
-// into the packages that the inventory lists, each with where it is made.
-func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
+// into the packages that the inventory lists, each with where it is made, and
+// the names of the packages that the build links.
+func externalCryptoCalls() (calls map[cryptoCall][]token.Position, linked map[string]bool, err error) {
 	// go list builds the export data of every dependency, from which the
 	// type checker imports them, and names crop's files for this platform.
-	cmd := exec.Command("go", "list", "-deps", "-export", "-json=ImportPath,Export,GoFiles,DepOnly", ".")
+	cmd := exec.Command("go", "list", "-deps", "-export", "-json=ImportPath,Name,Export,GoFiles,DepOnly", ".")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("go list: %w: %s", err, stderr.Bytes())
+		return nil, nil, fmt.Errorf("go list: %w: %s", err, stderr.Bytes())
 	}
 	var self goListPackage
 	exports := make(map[string]string)
+	linked = make(map[string]bool)
 	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
 		var pkg goListPackage
 		if err := dec.Decode(&pkg); err != nil {
-			return nil, fmt.Errorf("go list: %w", err)
+			return nil, nil, fmt.Errorf("go list: %w", err)
 		}
 		exports[pkg.ImportPath] = pkg.Export
+		linked[pkg.Name] = true
 		if !pkg.DepOnly {
 			self = pkg
 		}
@@ -135,7 +144,7 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 	for _, name := range self.GoFiles {
 		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		files = append(files, file)
 	}
@@ -152,10 +161,10 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 		return os.Open(export)
 	})}
 	if _, err := conf.Check(self.ImportPath, fset, files, info); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	calls := make(map[cryptoCall][]token.Position)
+	calls = make(map[cryptoCall][]token.Position)
 	packageNames := make(map[string]string)
 	var errs []error
 	for _, file := range files {
@@ -189,7 +198,7 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 			})
 		}
 	}
-	return calls, errors.Join(errs...)
+	return calls, linked, errors.Join(errs...)
 }
 
 // packageVar returns the package-level variable that expr names as a

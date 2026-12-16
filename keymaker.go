@@ -182,16 +182,19 @@ func (b3km *BLAKE3KeyMaker) Format(f fmt.State, _ rune) {
 	formatSecretHolder(f, "BLAKE3KeyMaker", b3km.Type().String())
 }
 
-func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	// Clamp negative lengths, on which make panics, and allocate at most one
-	// byte more than the maximum, so that a huge length cannot crash the
-	// process. DeriveKeyInto checks for Burn first, then rejects lengths that
-	// are too short or too long.
-	dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
-	if err := b3km.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
+func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) (key []byte, err error) {
+	// Allocate the key in secretDo too, so that it is erased once dropped.
+	secretDo(func() {
+		// Clamp negative lengths, on which make panics, and allocate at most
+		// one byte more than the maximum, so that a huge length cannot crash
+		// the process. DeriveKeyInto checks for Burn first, then rejects
+		// lengths that are too short or too long.
+		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
+		if err = b3km.DeriveKeyInto(keyContext, keyParty, dst); err == nil {
+			key = dst
+		}
+	})
+	return key, err
 }
 
 func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
@@ -266,14 +269,16 @@ func (hkm *HKDFSHA512KeyMaker) Format(f fmt.State, _ rune) {
 	formatSecretHolder(f, "HKDFSHA512KeyMaker", hkm.Type().String())
 }
 
-func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	// Allocate as BLAKE3KeyMaker.DeriveKey does, so that a huge length cannot
-	// crash the process; DeriveKeyInto decides the error.
-	dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
-	if err := hkm.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
+func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) (key []byte, err error) {
+	// Allocate as BLAKE3KeyMaker.DeriveKey does, in secretDo and so that a
+	// huge length cannot crash the process; DeriveKeyInto decides the error.
+	secretDo(func() {
+		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
+		if err = hkm.DeriveKeyInto(keyContext, keyParty, dst); err == nil {
+			key = dst
+		}
+	})
+	return key, err
 }
 
 func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {

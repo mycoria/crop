@@ -62,7 +62,13 @@ func NewKeyExchangeResponder(kxt KeyExchangeType) (KeyExchange, error) {
 	return kxt.NewResponder()
 }
 
-func (kmt KeyExchangeType) New() (KeyExchange, error) {
+func (kmt KeyExchangeType) New() (kx KeyExchange, err error) {
+	secretDo(func() { kx, err = kmt.generate() })
+	return kx, err
+}
+
+// generate generates a key exchange of the type; New calls it in secretDo.
+func (kmt KeyExchangeType) generate() (KeyExchange, error) {
 	if !kmt.IsValid() {
 		return nil, fmt.Errorf("invalid key exchange type: %q", kmt)
 	}
@@ -195,7 +201,14 @@ func (xke *X25519KeyExchange) ExchangeMsg() ([]byte, error) {
 	return bytes.Clone(xke.pubKey), nil
 }
 
-func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error) {
+func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (km KeyMaker, err error) {
+	secretDo(func() { km, err = xke.makeKeys(exchMsg, keyMakerType) })
+	return km, err
+}
+
+// makeKeys agrees on the key material as MakeKeys describes, which calls it
+// in secretDo.
+func (xke *X25519KeyExchange) makeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error) {
 	xke.lock.Lock()
 	defer xke.lock.Unlock()
 
@@ -327,7 +340,14 @@ func (hke *HybridKEMKeyExchange) ExchangeMsg() ([]byte, error) {
 	return bytes.Clone(hke.msg), nil
 }
 
-func (hke *HybridKEMKeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error) {
+func (hke *HybridKEMKeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (km KeyMaker, err error) {
+	secretDo(func() { km, err = hke.makeKeys(exchMsg, keyMakerType) })
+	return km, err
+}
+
+// makeKeys agrees on the key material as MakeKeys describes, which calls it
+// in secretDo.
+func (hke *HybridKEMKeyExchange) makeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error) {
 	hke.lock.Lock()
 	defer hke.lock.Unlock()
 

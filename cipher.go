@@ -564,7 +564,14 @@ func (k *sessionKey) burn() {
 // is Go's GCM with random nonces, and ChaCha20-Poly1305 gets its derived IV.
 // It clears chain, so that a period's key cannot be derived again once the
 // next period's chain key is all that is left.
-func (s *sessionCipher) periodKey(chain []byte, period uint64, seal bool) (*sessionKey, []byte, error) {
+func (s *sessionCipher) periodKey(chain []byte, period uint64, seal bool) (key *sessionKey, next []byte, err error) {
+	secretDo(func() { key, next, err = s.derivePeriodKey(chain, period, seal) })
+	return key, next, err
+}
+
+// derivePeriodKey derives the keys as periodKey describes, which calls it in
+// secretDo.
+func (s *sessionCipher) derivePeriodKey(chain []byte, period uint64, seal bool) (*sessionKey, []byte, error) {
 	ct := s.cipherType
 	km, err := newKeyMaker(s.kmt, chain)
 	if err != nil {
@@ -1565,6 +1572,19 @@ func (st *storageStream) periodAEAD(index uint64) (cipher.AEAD, error) {
 	if st.aead != nil && st.period == period {
 		return st.aead, nil
 	}
+	var aead cipher.AEAD
+	var err error
+	secretDo(func() { aead, err = st.keyPeriod(period) })
+	if err != nil {
+		return nil, err
+	}
+	st.aead, st.period = aead, period
+	return aead, nil
+}
+
+// keyPeriod derives the key of the period and returns its AEAD; periodAEAD
+// calls it in secretDo, under the stream's lock.
+func (st *storageStream) keyPeriod(period uint64) (cipher.AEAD, error) {
 	keyContext := st.header
 	if period > 0 {
 		keyContext = binary.BigEndian.AppendUint32(slices.Clip(st.header), uint32(period)) //nolint:gosec // Periods are below storageMaxChunks.
@@ -1575,17 +1595,10 @@ func (st *storageStream) periodAEAD(index uint64) (cipher.AEAD, error) {
 	}
 	defer clear(key)
 
-	var aead cipher.AEAD
 	if st.counterGCM {
-		aead, err = newCounterGCM(key)
-	} else {
-		aead, err = st.cipher.cipherType.newAEAD(key)
+		return newCounterGCM(key)
 	}
-	if err != nil {
-		return nil, err
-	}
-	st.aead, st.period = aead, period
-	return aead, nil
+	return st.cipher.cipherType.newAEAD(key)
 }
 
 // deriveStreamKey derives a key of a stream from the key context and the

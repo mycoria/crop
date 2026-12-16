@@ -84,7 +84,13 @@ func NewKeyPair(kpType KeyPairType) (KeyPair, error) {
 	return kpType.New()
 }
 
-func (kpType KeyPairType) New() (KeyPair, error) {
+func (kpType KeyPairType) New() (kp KeyPair, err error) {
+	secretDo(func() { kp, err = kpType.generate() })
+	return kp, err
+}
+
+// generate generates a key pair of the type; New calls it in secretDo.
+func (kpType KeyPairType) generate() (KeyPair, error) {
 	if !kpType.IsValid() {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidKeyPairType, kpType)
 	}
@@ -235,7 +241,14 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 // rejects all-zero seeds and scalars, which a cleared buffer holds, and rejects
 // public keys whose ML-DSA half is degenerate (see [CompositeKeyPair]), for
 // which signatures can be forged too.
-func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
+func LoadKeyPair(stored *StoredKey) (kp KeyPair, err error) {
+	secretDo(func() { kp, err = loadKeyPair(stored) })
+	return kp, err
+}
+
+// loadKeyPair loads a key pair as LoadKeyPair describes, which calls it in
+// secretDo.
+func loadKeyPair(stored *StoredKey) (KeyPair, error) {
 	if stored == nil {
 		return nil, ErrInvalidFormat
 	}
@@ -657,11 +670,6 @@ func (edkp *Ed25519KeyPair) burn() {
 	edkp.lock.Lock()
 	defer edkp.lock.Unlock()
 
-	// TODO: Use guaranteed memory wiping as soon as Go supports it.
-	// runtime/secret (secret.Do) erases memory, but as of Go 1.27 it is still
-	// experimental (only built with GOEXPERIMENT=runtimesecret, no Go 1
-	// compatibility promise) and only erases on Linux (amd64 and arm64).
-	//
 	// Clear only the secret seed of the private key. The rest is the public
 	// key, which callers may share (e.g. MakeEd25519KeyPair(priv, priv[32:])),
 	// and an all-zero public key accepts forged signatures. A private key of

@@ -135,7 +135,13 @@ func (act MsgAuthCodeType) check() error {
 	return checkAllowed(act)
 }
 
-func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
+func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChecker) (h MsgAuthCodeHandler, err error) {
+	secretDo(func() { h, err = act.newHandler(signKey, verifyKey, seqChecker) })
+	return h, err
+}
+
+// newHandler makes a handler as New describes, which calls it in secretDo.
+func (act MsgAuthCodeType) newHandler(signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	if err := act.check(); err != nil {
 		return nil, err
 	}
