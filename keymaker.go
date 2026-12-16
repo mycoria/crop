@@ -187,17 +187,24 @@ func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int
 	secretDo(func() {
 		// Clamp negative lengths, on which make panics, and allocate at most
 		// one byte more than the maximum, so that a huge length cannot crash
-		// the process. DeriveKeyInto checks for Burn first, then rejects
+		// the process. deriveKeyInto checks for Burn first, then rejects
 		// lengths that are too short or too long.
 		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
-		if err = b3km.DeriveKeyInto(keyContext, keyParty, dst); err == nil {
+		if err = b3km.deriveKeyInto(keyContext, keyParty, dst); err == nil {
 			key = dst
 		}
 	})
 	return key, err
 }
 
-func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
+func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) (err error) {
+	secretDo(func() { err = b3km.deriveKeyInto(keyContext, keyParty, dst) })
+	return err
+}
+
+// deriveKeyInto derives a key as DeriveKeyInto describes; DeriveKey and
+// DeriveKeyInto call it in secretDo.
+func (b3km *BLAKE3KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []byte) error {
 	b3km.lock.RLock()
 	defer b3km.lock.RUnlock()
 
@@ -271,17 +278,24 @@ func (hkm *HKDFSHA512KeyMaker) Format(f fmt.State, _ rune) {
 
 func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) (key []byte, err error) {
 	// Allocate as BLAKE3KeyMaker.DeriveKey does, in secretDo and so that a
-	// huge length cannot crash the process; DeriveKeyInto decides the error.
+	// huge length cannot crash the process; deriveKeyInto decides the error.
 	secretDo(func() {
 		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
-		if err = hkm.DeriveKeyInto(keyContext, keyParty, dst); err == nil {
+		if err = hkm.deriveKeyInto(keyContext, keyParty, dst); err == nil {
 			key = dst
 		}
 	})
 	return key, err
 }
 
-func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
+func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) (err error) {
+	secretDo(func() { err = hkm.deriveKeyInto(keyContext, keyParty, dst) })
+	return err
+}
+
+// deriveKeyInto derives a key as DeriveKeyInto describes; DeriveKey and
+// DeriveKeyInto call it in secretDo.
+func (hkm *HKDFSHA512KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []byte) error {
 	hkm.lock.RLock()
 	defer hkm.lock.RUnlock()
 

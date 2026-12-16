@@ -420,8 +420,8 @@ not checked yet:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `(*BLAKE3KeyMaker).DeriveKeyInto` | `blake3.NewDeriveKey`, `blake3.Hasher.Digest`, `blake3.Digest.Read` | derives a key | local: the key material, context and party | the derive_key context is a constant; the fields go through a ValueHasher; the length is bounded; the XOF fills any length without an error |
-| `(*HKDFSHA512KeyMaker).DeriveKeyInto` | `sha512.New` | hashes the fields into HKDF's info | local | the info is 64 bytes whatever the fields' size |
+| `(*BLAKE3KeyMaker).deriveKeyInto` | `blake3.NewDeriveKey`, `blake3.Hasher.Digest`, `blake3.Digest.Read` | derives a key | local: the key material, context and party | the derive_key context is a constant; the fields go through a ValueHasher; the length is bounded; the XOF fills any length without an error |
+| `(*HKDFSHA512KeyMaker).deriveKeyInto` | `sha512.New` | hashes the fields into HKDF's info | local | the info is 64 bytes whatever the fields' size |
 | `hkdfSHA512Into` | `hkdf.Key`, `sha512.New` | HKDF-SHA512 | local | fails above 255 × 64 bytes, which the callers bound; in FIPS 140-only mode it needs a secret of 14 bytes, below the 32 that key makers require; the result is cleared once copied |
 
 ### `keypair.go`

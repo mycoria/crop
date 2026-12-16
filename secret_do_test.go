@@ -15,6 +15,8 @@ import (
 // garbage collector erases the object that each returns once it is
 // unreachable, which it does only for an object allocated inside
 // runtime/secret's Do, so that it also erases the keys that crop cannot clear.
+// DeriveKeyInto runs in secretDo too, but writes into the caller's buffer, so
+// that only its stack and its own garbage are erased, which no test can see.
 //
 // Go erases only on linux/amd64 and linux/arm64, and the test reads freed
 // memory, which the race detector and the sanitizers refuse. Neither the test

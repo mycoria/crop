@@ -180,17 +180,18 @@
 //
 // Built with GOEXPERIMENT=runtimesecret, crop makes its keys inside
 // runtime/secret's Do: it generates keys and [NewSecret]'s secrets, loads and
-// exchanges keys, derives keys with DeriveKey, makes MAC handlers, and keys
-// each key period of a [SessionCipher] and of each stream of a [StorageCipher]
-// there. On linux/amd64 and linux/arm64, Do erases the registers and the stack
-// that these used, and the garbage collector erases what they allocated once
-// it is unreachable, also the keys that Burn can only drop and the key
-// schedules of AEADs and keyed hashes: drop an object after Burn. Do makes
-// deriving a key several times slower, and a storage cipher pays it for each
-// stream, so also for each item that it seals or opens at once. Signing,
-// verifying, MACs, challenges and the messages and chunks of ciphers run
-// outside Do, as do DeriveKeyInto and the keys of a [StoredKey], and Go does
-// not erase what they or a caller's own copies of keys leave in memory.
+// exchanges keys, derives keys, makes MAC handlers, and keys each key period
+// of a [SessionCipher] and of each stream of a [StorageCipher] there. On
+// linux/amd64 and linux/arm64, Do erases the registers and the stack that
+// these used, and the garbage collector erases what they allocated once it is
+// unreachable, also the keys that Burn can only drop and the key schedules of
+// AEADs and keyed hashes: drop an object after Burn. Do makes deriving a key
+// several times slower, and a storage cipher pays it for each stream, so also
+// for each item that it seals or opens at once. Signing, verifying, MACs,
+// challenges and the messages and chunks of ciphers run outside Do, as do the
+// keys of a [StoredKey], and Go does not erase what they or a caller's own
+// copies of keys leave in memory, such as the buffer that DeriveKeyInto writes
+// a key into.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop
