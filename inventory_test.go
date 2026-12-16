@@ -160,7 +160,7 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 	packageNames := make(map[string]string)
 	var errs []error
 	for _, file := range files {
-		for name, node := range namedDecls(file) {
+		for _, decl := range namedDecls(file) {
 			record := func(pkg *types.Package, callee string, pos token.Pos) {
 				// Callees are named by package name, which must therefore
 				// stand for one package only.
@@ -168,10 +168,10 @@ func externalCryptoCalls() (map[cryptoCall][]token.Position, error) {
 					errs = append(errs, fmt.Errorf("packages %q and %q have the same name", path, pkg.Path()))
 				}
 				packageNames[pkg.Name()] = pkg.Path()
-				call := cryptoCall{function: name, callee: callee}
+				call := cryptoCall{function: decl.name, callee: callee}
 				calls[call] = append(calls[call], fset.Position(pos))
 			}
-			ast.Inspect(node, func(n ast.Node) bool {
+			ast.Inspect(decl.node, func(n ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.CompositeLit:
 					if pkg, callee := cryptoType(info.TypeOf(n)); pkg != nil {
@@ -210,34 +210,36 @@ func packageVar(info *types.Info, expr ast.Expr) *types.Var {
 	return v
 }
 
-// namedDecls yields the top-level declarations of the file, each with the
-// name that the inventory gives it: "F" for a function, "T.M" or "(*T).M" for
-// a method, and "var x" for a variable.
-func namedDecls(file *ast.File) func(yield func(string, ast.Node) bool) {
-	return func(yield func(string, ast.Node) bool) {
-		for _, decl := range file.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if !yield(funcName(decl), decl) {
-					return
+// namedDecl is a top-level declaration with the name that the inventory
+// gives it: "F" for a function, "T.M" or "(*T).M" for a method, and "var x"
+// for a variable.
+type namedDecl struct {
+	name string
+	node ast.Node
+}
+
+// namedDecls returns the top-level declarations of the file.
+func namedDecls(file *ast.File) []namedDecl {
+	var decls []namedDecl
+	for _, decl := range file.Decls {
+		switch decl := decl.(type) {
+		case *ast.FuncDecl:
+			decls = append(decls, namedDecl{funcName(decl), decl})
+		case *ast.GenDecl:
+			for _, spec := range decl.Specs {
+				value, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
 				}
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					value, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					names := make([]string, 0, len(value.Names))
-					for _, ident := range value.Names {
-						names = append(names, ident.Name)
-					}
-					if !yield(decl.Tok.String()+" "+strings.Join(names, ", "), value) {
-						return
-					}
+				names := make([]string, 0, len(value.Names))
+				for _, ident := range value.Names {
+					names = append(names, ident.Name)
 				}
+				decls = append(decls, namedDecl{decl.Tok.String() + " " + strings.Join(names, ", "), value})
 			}
 		}
 	}
+	return decls
 }
 
 // funcName returns the name of a function, or of a method with its receiver
