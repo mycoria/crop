@@ -78,24 +78,20 @@ func TestCryptoInventory(t *testing.T) {
 	}
 }
 
+// notCryptoPackages are the standard library packages whose calls the
+// inventory leaves out, as they neither compute on keys nor parse encodings
+// of them.
+var notCryptoPackages = []string{
+	"bytes", "cmp", "errors", "fmt", "io", "maps", "math", "slices",
+	"strconv", "strings", "sync", "sync/atomic", "time", "unicode/utf8",
+}
+
 // isCryptoPackage reports whether the inventory lists the calls into the
-// package with the import path: the standard library's cryptography and
-// hashes, the encodings that build cryptographic input or parse keys and
-// signatures, math/big, which computes on signatures, and every module that
-// crop depends on.
+// package with the import path: every package but crop and those in
+// notCryptoPackages. A package that nobody has classified yet is listed, so
+// that a call into it fails the test until someone reviews it.
 func isCryptoPackage(path string) bool {
-	switch path {
-	case "crypto", "hash", "encoding/asn1", "encoding/binary", "encoding/json", "math/big":
-		return true
-	case "github.com/mycoria/crop":
-		return false
-	}
-	if strings.HasPrefix(path, "crypto/") {
-		return true
-	}
-	// Only the paths of modules have a dot in their first element.
-	first, _, _ := strings.Cut(path, "/")
-	return strings.Contains(first, ".")
+	return path != "github.com/mycoria/crop" && !slices.Contains(notCryptoPackages, path)
 }
 
 // goListPackage is what go list reports of a package.

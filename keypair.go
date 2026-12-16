@@ -345,6 +345,11 @@ var ed25519SmallOrderKeys = func() (keys [7][ed25519.PublicKeySize]byte) {
 		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p = 0 (order 4)
 		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p+1 = 1 (order 1)
 	} {
+		// Decode fails on a character that is not a hex digit, panics if dst
+		// is shorter than half of src, and leaves the rest of dst unset if
+		// src is shorter, without an error. Each constant has 64 digits,
+		// which fill the 32 bytes exactly; a malformed one panics when the
+		// package loads.
 		if _, err := hex.Decode(keys[i][:], []byte(key)); err != nil {
 			panic(err)
 		}

@@ -237,10 +237,11 @@ Each row names a top-level declaration of CROP's library code, then every extern
 cryptographic function, method or variable it uses. `TestCryptoInventory` type-checks the
 package and compares its findings with these rows, so the list cannot drift:
 
-- **What it lists:** references to the functions, methods and variables of the packages
-  `crypto`, `crypto/…`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/json` and
-  `math/big`, and of every module, and composite literals of their types, such as
-  `cbor.DecOptions{…}` or `ed25519.Options{…}`.
+- **What it lists:** references to the functions, methods and variables of every package
+  other than CROP, and composite literals of their types, such as `cbor.DecOptions{…}` or
+  `ed25519.Options{…}`. It leaves out only the standard library packages that
+  `notCryptoPackages` in `inventory_test.go` names as not cryptographic, such as `bytes`,
+  `fmt` and `strings`, so that a call into a package nobody has classified fails the test.
 - **How it names them:** a method by the type it is called on, such as `cipher.AEAD.Seal` or
   `hash.Hash.Write`, and a method of a package variable by the variable, such as
   `binary.BigEndian.PutUint64`.
@@ -276,7 +277,7 @@ against the versions in `go.sum`, which `/update-deps` checks again on each upda
 | Package | Import path |
 |---|---|
 | `aes`, `cipher`, `ecdh`, `ecdsa`, `ed25519`, `elliptic`, `fips140`, `hkdf`, `hmac`, `hpke`, `mldsa`, `rand`, `sha512`, `subtle` | `crypto/…` |
-| `crypto`, `hash`, `asn1`, `binary`, `json`, `big` | `crypto`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/json`, `math/big` |
+| `crypto`, `hash`, `asn1`, `binary`, `hex`, `json`, `big` | `crypto`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/hex`, `encoding/json`, `math/big` |
 | `chacha20poly1305` | `golang.org/x/crypto/chacha20poly1305` |
 | `blake2b`, `blake2s`, `sha3`: blank imports in `hash.go`, reached through `crypto.Hash.New` | `golang.org/x/crypto/…` |
 | `sha256`: blank import in `hash.go` | `crypto/sha256` |
@@ -375,6 +376,7 @@ against the versions in `go.sum`, which `/update-deps` checks again on each upda
 | `WithSignatureOptions` | `fips140.Enforced` | refuses Ed25519ctx in FIPS 140-only mode | none | an error instead of a failed verification |
 | `loadEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key of a loaded private key | storage | the key was derived from its seed and checked by `ed25519ConsistentKey` |
 | `ed25519ConsistentKey` | `ed25519.NewKeyFromSeed`, `subtle.ConstantTimeCompare` | checks a private key against its seed | storage or local | NewKeyFromSeed panics on a seed other than 32 bytes, so callers check for 64-byte keys; the compare covers the seed, so it is constant time |
+| `var ed25519SmallOrderKeys` | `hex.Decode` | decodes the encodings of the small-order Ed25519 points | local: constants in the source | each constant has 64 digits, which fill the 32 bytes exactly; a shorter one would leave bytes unset without an error, and a malformed one panics when the package loads |
 | `isCanonicalPoint` | `edwards25519.Point.SetBytes`, `edwards25519.Point.Bytes` | is the public key the canonical encoding of a point? | peer or storage | SetBytes accepts non-canonical encodings, so the key must equal its re-encoding |
 | `MakeEd25519KeyPair` | `ed25519.PrivateKey.Public` | the public key part of a private key | local | copies the last 32 bytes unchecked: Sign checks them against the seed, and Verify only validates them as a public key |
 | `(*Ed25519KeyPair).options` | `ed25519.Options` | the options that sign and verify | local: the context | a context selects Ed25519ctx, none pure Ed25519; Hash stays zero, as `crypto.SHA512` would select Ed25519ph |
