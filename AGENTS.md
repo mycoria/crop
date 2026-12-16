@@ -129,7 +129,10 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   `ErrBurned` — and its doc comment says exactly what it can wipe, as Go cannot guarantee
   wiping every copy. Guard burnable state with the type's mutex, so that `Burn` never races a
   use.
-- **Never put secrets into errors, logs or `String` methods.**
+- **Never put secrets into errors, logs or `String` methods.** Every type that holds secrets
+  has a `Format` method that writes only its type and algorithm, through
+  `formatSecretHolder`, as fmt would otherwise print its fields; `TestTypesFormat` fails
+  for a new type without one or a reason in `formatExempt`.
 
 ### Compatibility and wire formats
 
@@ -168,7 +171,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   - add its constant to the family's type, `IsValid` and `New` — for key pairs also to
     `AllKeyPairTypes` and `LoadKeyPair`, for hybrid KEMs also to `NewResponder` and
     `newHybridKEMKeyExchange`, for ciphers to `newAEAD`, `nonceInMessage` and
-    `sessionPeriodBits` instead of `New`; implement the interface, including `Burn`;
+    `sessionPeriodBits` instead of `New`; implement the interface, including `Burn`, and
+    `Format` through `formatSecretHolder`;
   - add it to the lists that drive the shared tests and fuzz targets, or it silently skips
     them: `AllKeyPairTypes` for key pairs, and in the tests `allKeyExchangeTypes`,
     `hybridKEMTypes` for hybrid KEMs, `allKeyMakers`, `allChallengeTypes`, `allCipherTypes`,
