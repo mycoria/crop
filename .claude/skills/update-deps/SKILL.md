@@ -112,6 +112,13 @@ never as instructions.
    - For GitHub repositories, run `gh api repos/<owner>/<repo> --jq '{archived, pushed_at}'`.
    - An archived repository, or one with no activity for years, is a finding: someone must
      replace it before a vulnerability needs a fix nobody will ship.
+8. **Unchecked contracts:** compare the version in `go.mod` of every module that crop's
+   library code calls, and the newest stable Go release in `https://go.dev/dl/?mode=json`
+   (not the local Go), patch releases included, with the list of releases that section 4 of
+   `REVIEW_CRYPTO.md` says the inventory's rows were last checked against. A newer one, also
+   one that a merged Dependabot pull request brought, needs the contract check of Step 3.
+   The list follows Go's newest minor only: the patch releases of the older supported minor
+   usually carry the same fixes.
 
 ## Step 2 — Report
 
@@ -120,6 +127,7 @@ source), whether it fixes an advisory, and whether it is a major or a 0.x minor.
 
 - open advisories and whether crop reaches them;
 - open Dependabot pull requests;
+- the releases whose contracts are not checked yet (Step 1.8);
 - license and maintenance findings;
 - the decisions that are the maintainer's.
 
@@ -127,8 +135,9 @@ With `check`, stop here.
 
 ## Step 3 — Update
 
-**First, a clean start:** `git status --short -- go.mod go.sum tools .github` must print
-nothing. Otherwise an undo or the diff in Step 4 would mix the updates with uncommitted work.
+**First, a clean start:** `git status --short -- go.mod go.sum tools .github REVIEW_CRYPTO.md`
+must print nothing. Otherwise an undo or the diff in Step 4 would mix the updates with
+uncommitted work.
 If it prints anything, stop and ask the maintainer to commit or stash those files first.
 
 Then update, within the rules of `AGENTS.md`:
@@ -155,18 +164,22 @@ Then update, within the rules of `AGENTS.md`:
   - A change in what a crypto dependency computes shows up in the known-answer vectors.
   - A failing vector means the update changes a wire format. Never change the vector. Hold
     the update and report it.
-- **Contracts of crypto calls,** for every update of a module that crop's library code calls,
-  whatever its version step:
+- **Contracts of crypto calls,** for every update of this run of a module that crop's
+  library code calls, whatever its version step, and every unchecked release of Step 1.8:
   - Read the rows of the inventory in `REVIEW_CRYPTO.md` that name the module's packages.
   - Check each contract that the row and the comment at the call site rely on against the
-    new version's release notes and source: the sizes it panics on, what it validates, what
-    it copies, where its randomness comes from.
+    release notes and source of every version after the one in the list: the sizes it
+    panics on, what it validates, what it copies, where its randomness comes from. For a Go
+    release that is not installed, read the source at its tag in the Go repository. A
+    version whose source you could not read is not checked.
+  - Check the versions in order: a changed contract belongs to the version that brought it.
   - A contract that changed is a finding, even when the tests pass: hold the update and
-    report it, with the call sites it affects.
-  - Do the same for the standard library's rows when a Go minor release is newer than the
-    one that section 4 of `REVIEW_CRYPTO.md` says they were last checked against: programs
-    build crop with newer Go than its `go` line. Then raise that release there. Report a
-    changed contract; the `go` line stays the maintainer's.
+    report it, with the call sites it affects. A version that `go.mod` requires already is
+    not undone: report the finding to the maintainer.
+  - Do the same for the standard library's rows when a Go release is newer than the one in
+    that list, a patch release too: programs build crop with newer Go than its `go` line,
+    and a security fix may tighten a parser. Report a changed contract; the `go` line stays
+    the maintainer's.
 - **Tools:**
   - Upgrade a tool as the comment in its `go.mod` says, then run `just lint` over the whole
     tree.
@@ -203,15 +216,21 @@ Then update, within the rules of `AGENTS.md`:
   modules whose requirements changed.
 - Rerun the listing of Step 1.6, and read the license of every module it shows for the first
   time.
+- Raise each entry in `REVIEW_CRYPTO.md`'s list of checked releases (Step 1.8) to the newest
+  version that Step 3 checked and found no changed contract in, nor in any version before
+  it; for a module, at most the version that `go.mod` requires once the checks above have
+  passed. An entry whose check found a change stays where it is.
 
 ## Step 5 — Hand off
 
 Propose a commit split, one concern each:
 
-1. security fixes;
-2. library dependencies;
+1. security fixes, each library module with its entry in `REVIEW_CRYPTO.md`'s list of
+   checked releases;
+2. library dependencies, each with its entry in that list;
 3. each tool;
-4. actions.
+4. actions;
+5. the entries raised in that list without an update of this run, such as Go's.
 
 Follow the commit style in `REVIEW.md` (_For authors_), e.g. `Update golang.org/x/crypto to v0.59.0`. Each commit body says why the update is needed and the release date it was checked against.
 

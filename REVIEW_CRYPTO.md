@@ -33,11 +33,12 @@ Run through this list for every external cryptographic call that a change adds o
 what you find as `REVIEW.md` says.
 
 1. **Read the contract at the version CROP builds with.** Use the Go release in `go.mod`'s
-   `go` line and the module versions in `go.sum`, not your memory. Read the source wherever the
+   `go` line and the module versions in `go.mod`, not your memory. Read the source wherever the
    documentation is silent: which sizes it panics on, what it validates, what it copies.
-   `go doc <pkg>.<Name>` and `$(go env GOROOT)/src` are at hand. The `go` line is a minimum:
-   programs build CROP with newer Go, so a new Go minor release calls for the same check of
-   the standard library's contracts.
+   `go doc <pkg>.<Name>` and `$(go env GOROOT)/src` are at hand. The `go` line and the module
+   versions are minimums: programs build CROP with newer Go and, through minimal version
+   selection, newer modules, so a new release of either calls for the same check. Section 4
+   lists the releases that the rows were last checked against.
 2. **Trace every argument to its source**: a peer, storage, the program, or CROP itself
    (section 4 uses these labels). Input from a peer or from storage is validated before the
    call. No value an attacker chooses can reach a size, slice or key that makes the callee
@@ -281,8 +282,18 @@ whatever its caller has.
 
 **Checked** names what the call site relies on and how it holds.
 
-The standard library's rows were last checked against **Go 1.27**, and the modules' rows
-against the versions in `go.sum`, which `/update-deps` checks again on each update.
+The rows were last checked against these releases. `/update-deps` raises one once every row
+of its packages holds for the new release, so a newer Go, or a newer version in `go.mod`, is
+not checked yet:
+
+- Go 1.27.4;
+- `golang.org/x/crypto` v0.62.0;
+- `github.com/zeebo/blake3` v0.3.0;
+- `filippo.io/edwards25519` v1.2.0;
+- `github.com/fxamacker/cbor/v2` v2.10.0;
+- `github.com/mr-tron/base58` v1.3.1;
+- `github.com/klauspost/compress` v1.20.5;
+- `github.com/pierrec/lz4/v4` v4.1.35.
 
 | Package | Import path |
 |---|---|
@@ -462,11 +473,11 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   slice is collected, and `rand.Read` passes the bytes of a `crypto/rand.Reader` that the
   program set through a heap copy. The section's closing sentence covers them only in
   general. Fix: name them next to the other copies that Burn cannot clear.
-- **💎 > uncommon > medium impact: the contracts are checked against one Go release.** The
-  `go` line is a minimum, and programs build CROP with newer Go, whose contracts may differ:
-  Go 1.26 changed which calls read the reader they are given. Fix: re-read the standard
-  library's rows at each Go minor release (section 2, item 1), and run CI on the latest Go
-  too.
+- **💎 > uncommon > medium impact: the contracts are checked against one release of Go and
+  of each module.** The `go` line and the module versions are minimums, and programs build
+  CROP with newer ones, whose contracts may differ: Go 1.26 changed which calls read the
+  reader they are given. Fix: re-read the rows at each new release (section 2, item 1), and
+  run CI on the latest Go too.
 
 ### Ideas for checking more by machine
 
