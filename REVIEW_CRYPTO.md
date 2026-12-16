@@ -522,8 +522,8 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   the same key. Fix: say on both loaders that callers compare keys, never encodings.
 - **💎 > exotic > low impact: `doc.go`'s Burn section does not name some copies.** Among the
   copies that section 3, _Key lifecycle and `Burn`_, lists, it leaves out the expanded
-  Ed25519 keys that `crypto/ed25519` caches, the encodings of a stored key and the buffers
-  the encoders build them in, and the heap copy in `rand.Read`. Its closing sentence covers
+  Ed25519 keys that `crypto/ed25519` caches, the buffers in which the encoders build the
+  encodings of a stored key, and the heap copy in `rand.Read`. Its closing sentence covers
   them only in general. Fix: name them next to the other copies that Burn cannot clear.
 - **💎 > uncommon > medium impact: the contracts are checked against one release of Go and
   of each module.** The `go` line and the module versions are minimums, and programs build

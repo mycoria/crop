@@ -14,11 +14,16 @@ import (
 // Key holds a private key if IsPrivate is set: fmt prints a StoredKey without
 // its key, but not in an unexported field of another struct (see the package
 // documentation), and Text, Bytes and JSON encode it, as do encoding/json and
-// CBOR.
+// CBOR. Burn it once the key is loaded or encoded. A StoredKey is not safe for
+// concurrent use.
 type StoredKey struct {
 	Type      string `cbor:"t,omitzero" json:"t,omitzero"`
 	IsPrivate bool   `cbor:"p,omitzero" json:"p,omitzero"`
 	Key       []byte `cbor:"k,omitzero" json:"k,omitzero"`
+
+	// burned makes Bytes, JSON and LoadKeyPair fail with ErrBurned after
+	// Burn. The encodings leave it out.
+	burned bool
 }
 
 // Format writes the stored key as "crop.StoredKey("<type>", private)", or
@@ -28,6 +33,18 @@ type StoredKey struct {
 // StoredKey held by value too.
 func (sk StoredKey) Format(f fmt.State, _ rune) {
 	formatSecretHolder(f, "StoredKey", strconv.QuoteToASCII(sk.Type)+", "+sk.kind())
+}
+
+// Burn clears the key, so that a private key does not stay in memory once it
+// is loaded or encoded, and makes the stored key unusable: Bytes, JSON and
+// LoadKeyPair fail with ErrBurned afterwards, and Text encodes no key. Go
+// cannot guarantee wiping every copy, such as the encodings that the stored
+// key made. A copy of the stored key made before Burn shares the cleared key,
+// but is not burned.
+func (sk *StoredKey) Burn() {
+	clear(sk.Key)
+	sk.Key = nil
+	sk.burned = true
 }
 
 // kind returns "private" for a private key and "public" for a public one, as
@@ -119,8 +136,12 @@ func LoadKeyFromText(text string) (*StoredKey, error) {
 	return key, nil
 }
 
-// Bytes returns the stored key formatted in binary format.
+// Bytes returns the stored key formatted in binary format. It fails with
+// ErrBurned after Burn.
 func (sk *StoredKey) Bytes() ([]byte, error) {
+	if sk.burned {
+		return nil, ErrBurned
+	}
 	// Marshal writes the fields in their order, without the zero ones; the
 	// result holds a private key as it is, in a new slice.
 	return cbor.Marshal(sk)
@@ -144,8 +165,11 @@ func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	return key, nil
 }
 
-// JSON returns the stored key as json.
+// JSON returns the stored key as json. It fails with ErrBurned after Burn.
 func (sk *StoredKey) JSON() ([]byte, error) {
+	if sk.burned {
+		return nil, ErrBurned
+	}
 	// Marshal writes Key in base64; the result holds a private key as it is,
 	// in a new slice.
 	return json.Marshal(sk)

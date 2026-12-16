@@ -175,6 +175,8 @@
 //     AEADs; a [StorageCipher] clears its key material, and its writers and
 //     readers fail too. crypto/cipher cannot clear an AEAD's key schedule,
 //     nor flate the data that it holds for a stream compressed with DEFLATE.
+//   - A [StoredKey] clears its key, but not the encodings it made: burn one
+//     once its key is loaded or encoded.
 //
 // Built with GOEXPERIMENT=runtimesecret, crop makes its keys inside
 // runtime/secret's Do: it generates keys and [NewSecret]'s secrets, loads and

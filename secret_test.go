@@ -465,6 +465,16 @@ func TestFormatHidesSecrets(t *testing.T) {
 				}
 			}
 
+			// A StoredKey is not safe for concurrent use: burn it before
+			// printing it again.
+			if sk, ok := h.value.(*StoredKey); ok {
+				sk.Burn()
+				if got := fmt.Sprint(h.value); got != want {
+					t.Errorf("after Burn, prints %q, want %q", got, want)
+				}
+				return
+			}
+
 			// Burn or Close the object while printing it.
 			var end func()
 			switch v := h.value.(type) {

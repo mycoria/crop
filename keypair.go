@@ -240,7 +240,8 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 // the RFC 10073 encodings, more strictly than the RFC (see [CompositeKeyPair]),
 // rejects all-zero seeds and scalars, which a cleared buffer holds, and rejects
 // public keys whose ML-DSA half is degenerate (see [CompositeKeyPair]), for
-// which signatures can be forged too.
+// which signatures can be forged too. It fails with [ErrBurned] for a burned
+// stored key.
 func LoadKeyPair(stored *StoredKey) (kp KeyPair, err error) {
 	secretDo(func() { kp, err = loadKeyPair(stored) })
 	return kp, err
@@ -249,8 +250,11 @@ func LoadKeyPair(stored *StoredKey) (kp KeyPair, err error) {
 // loadKeyPair loads a key pair as LoadKeyPair describes, which calls it in
 // secretDo.
 func loadKeyPair(stored *StoredKey) (KeyPair, error) {
-	if stored == nil {
+	switch {
+	case stored == nil:
 		return nil, ErrInvalidFormat
+	case stored.burned:
+		return nil, ErrBurned
 	}
 
 	// Get and check key type.

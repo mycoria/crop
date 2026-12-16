@@ -125,6 +125,46 @@ func ExampleNewKeyPair() {
 	// verifier can sign: false
 }
 
+// A private key is saved and loaded back. Burn each stored key once its key is
+// encoded or loaded, so that the private key does not stay in memory.
+func ExampleStoredKey_Burn() {
+	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer signer.Burn()
+
+	stored, err := signer.Export()
+	if err != nil {
+		log.Fatal(err)
+	}
+	data, err := stored.Bytes() // Write data to protected storage.
+	stored.Burn()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	loaded, err := crop.LoadKeyFromBytes(data)
+	clear(data)
+	if err != nil {
+		log.Fatal(err)
+	}
+	restored, err := crop.LoadKeyPair(loaded)
+	loaded.Burn()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer restored.Burn()
+	fmt.Println("restored can sign:", restored.HasPrivate())
+
+	_, err = stored.Bytes()
+	fmt.Println("burned key encodes:", err == nil)
+
+	// Output:
+	// restored can sign: true
+	// burned key encodes: false
+}
+
 // fmt prints an object that holds secrets only as its type and algorithm, so
 // that logging one by mistake leaks no key.
 func ExampleCompositeKeyPair_Format() {

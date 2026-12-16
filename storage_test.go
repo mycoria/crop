@@ -41,6 +41,45 @@ func TestStoredKey_JSONRoundTrip(t *testing.T) {
 	}
 }
 
+// TestStoredKey_Burn checks that Burn clears the key, also through a copy of
+// the slice that held it, and makes Bytes, JSON and LoadKeyPair fail with
+// ErrBurned, so that a burned stored key is neither encoded nor loaded; that
+// Text then encodes no key; and that a second Burn does no harm.
+func TestStoredKey_Burn(t *testing.T) {
+	t.Parallel()
+
+	for _, kpt := range AllKeyPairTypes() {
+		t.Run(string(kpt), func(t *testing.T) {
+			t.Parallel()
+
+			stored, err := mustNewKeyPair(t, kpt).Export()
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := stored.Key
+
+			stored.Burn()
+
+			if !allZero(key) || stored.Key != nil {
+				t.Errorf("Burn leaves the key: %x, %x", key, stored.Key)
+			}
+			if _, err := stored.Bytes(); !errors.Is(err, ErrBurned) {
+				t.Errorf("Bytes after Burn = %v, want ErrBurned", err)
+			}
+			if _, err := stored.JSON(); !errors.Is(err, ErrBurned) {
+				t.Errorf("JSON after Burn = %v, want ErrBurned", err)
+			}
+			if _, err := LoadKeyPair(stored); !errors.Is(err, ErrBurned) {
+				t.Errorf("LoadKeyPair after Burn = %v, want ErrBurned", err)
+			}
+			if got, want := stored.Text(), string(kpt)+":private:"; got != want {
+				t.Errorf("Text after Burn = %q, want %q", got, want)
+			}
+			stored.Burn()
+		})
+	}
+}
+
 func TestLoadKey_RejectsInvalidData(t *testing.T) {
 	t.Parallel()
 
