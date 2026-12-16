@@ -709,7 +709,7 @@ func TestVectors_HybridKEMKeyExchange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: MakeKeys: %v", v.kxt, err)
 		}
-		if material := km.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, mustHex(t, v.secret)) {
+		if material := *km.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, mustHex(t, v.secret)) {
 			t.Fatalf("%s: crop vector mismatch\n got: %x\nwant: %s", v.kxt, material, v.secret)
 		}
 
@@ -731,7 +731,7 @@ func TestVectors_HybridKEMKeyExchange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: Export for the responder's reply: %v", v.kxt, err)
 		}
-		if material := responderKeys.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, secret) {
+		if material := *responderKeys.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, secret) {
 			t.Fatalf("%s: crop's responder and crypto/hpke disagree\n crop: %x\n hpke: %x", v.kxt, material, secret)
 		}
 	}

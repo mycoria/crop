@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"go/ast"
@@ -90,7 +91,7 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 			switch {
 			case secret == nil:
 				continue
-			case len(secret) < 16:
+			case len(secret) < 12:
 				t.Fatalf("%s: a secret of %d bytes is too short to find in the output", name, len(secret))
 			}
 			h.secrets = append(h.secrets, bytes.Clone(secret))
@@ -102,6 +103,7 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	add("zero CompositeKeyPair", &CompositeKeyPair{}, "")
 	add("zero HybridKEMKeyExchange", &HybridKEMKeyExchange{}, "")
 	add("zero StoredKey", StoredKey{}, `"", public`)
+	add("zero ValueHasher", ValueHasher{}, "<nil>")
 
 	for _, kpt := range AllKeyPairTypes() {
 		// keyPair returns a new key pair, its export and its secret. The
@@ -152,7 +154,9 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 		if err != nil {
 			t.Fatalf("%s: NewAuthCodeHandler: %v", act, err)
 		}
-		add("MAC "+string(act), handler, string(act), signKey, verifyKey)
+		// An HMAC holds its keys XORed with the inner and outer pads.
+		add("MAC "+string(act), handler, string(act), signKey, verifyKey,
+			xorBytes(signKey, 0x36), xorBytes(signKey, 0x5c), xorBytes(verifyKey, 0x36), xorBytes(verifyKey, 0x5c))
 	}
 
 	for _, ch := range allChallengeTypes {
@@ -169,11 +173,7 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	// with a constant, and SHA-512's the data it has not hashed yet.
 	hmacKey, data := NewSecret(32), NewSecret(32)
 	keyed := hmac.New(sha512.New, hmacKey)
-	ipad := bytes.Clone(hmacKey)
-	for i := range ipad {
-		ipad[i] ^= 0x36
-	}
-	add("value hasher HMAC-SHA512", NewValueHasher(keyed), fmt.Sprintf("%T", keyed), ipad)
+	add("value hasher HMAC-SHA512", NewValueHasher(keyed), fmt.Sprintf("%T", keyed), xorBytes(hmacKey, 0x36))
 	plain := sha512.New()
 	vh := NewValueHasher(plain)
 	vh.Add(data)
@@ -182,9 +182,26 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	for _, ct := range allCipherTypes {
 		material := NewSecret(32)
 		a, b := newSessionPairFrom(t, ct, false, material)
+		// Send a message, so that the ciphers hold its nonce. A nonce that
+		// is not in the message is the nonce IV of its key XORed with the
+		// sequence number, which is; one in the message is public.
+		message, _, err := a.Seal(nil, []byte("format"), nil)
+		if err == nil {
+			_, _, err = b.Open(nil, message, nil)
+		}
+		if err != nil {
+			t.Fatalf("%s: send a message: %v", ct, err)
+		}
 		for party, s := range map[string]SessionCipher{"a": a, "b": b} {
 			impl := s.(*sessionCipher)
-			add("session "+string(ct)+" "+party, s, string(ct), material, impl.sealChain, impl.openChain)
+			secrets := [][]byte{material, impl.secrets.sealChain, impl.secrets.openChain}
+			for _, nonce := range [][]byte{impl.secrets.sealNonce[:], impl.secrets.openNonce[:]} {
+				// A cipher that has not sealed or opened holds a zero nonce.
+				if !ct.nonceInMessage() && !allZero(nonce) {
+					secrets = append(secrets, nonce)
+				}
+			}
+			add("session "+string(ct)+" "+party, s, string(ct), secrets...)
 		}
 
 		sc := newStorageCipher(t, ct)
@@ -274,9 +291,9 @@ func keyMakerMaterial(t *testing.T, km KeyMaker) []byte {
 
 	switch km := km.(type) {
 	case *BLAKE3KeyMaker:
-		return km.material
+		return *km.material
 	case *HKDFSHA512KeyMaker:
-		return km.material
+		return *km.material
 	}
 	t.Fatalf("unknown key maker %T", km)
 	return nil
@@ -304,17 +321,33 @@ func secretForms(secret []byte) []string {
 			strings.TrimSuffix(strings.TrimPrefix(fmt.Sprintf("%#v", b), "[]byte{"), "}"),
 		)
 	}
+	// Keyed BLAKE3 holds its key as little-endian 32-bit words.
+	for i := 0; i+8 <= len(secret); i += 4 {
+		w0, w1 := binary.LittleEndian.Uint32(secret[i:]), binary.LittleEndian.Uint32(secret[i+4:])
+		forms = append(forms, fmt.Sprintf("%d %d", w0, w1), fmt.Sprintf("%x %x", w0, w1))
+	}
 	return forms
+}
+
+// xorBytes returns a copy of b with each byte XORed with x.
+func xorBytes(b []byte, x byte) []byte {
+	out := bytes.Clone(b)
+	for i := range out {
+		out[i] ^= x
+	}
+	return out
 }
 
 // TestFormatHidesSecrets checks that fmt prints every object that holds
 // secrets as "crop.<type>(<details>)" with every verb, a copy of an exported
 // one without a lock alike, as go vet reports no such copy, and a nil pointer
 // to one as "<nil>"; that no secret shows in any of the forms of secretForms,
-// also with the object inside other values; and that Format reads nothing
-// that Burn or Close change, so that it prints alike after them and races
-// neither under the race detector. The objects come from the test lists, so
-// that a new algorithm whose type lacks a Format method fails here.
+// also with the object inside other values, an unexported field included,
+// where fmt calls no Format method and only the object's layout keeps its
+// secrets out; and that Format reads nothing that Burn or Close change, so
+// that it prints alike after them and races neither under the race detector.
+// The objects come from the test lists, so that a new algorithm whose type
+// lacks a Format method, or holds a secret inline, fails here.
 func TestFormatHidesSecrets(t *testing.T) {
 	t.Parallel()
 
@@ -336,6 +369,12 @@ func TestFormatHidesSecrets(t *testing.T) {
 			// of an exported type without a lock: only another package's code
 			// copies, and go vet reports the copies of the others.
 			typ := reflect.TypeOf(h.value)
+			// fmt calls no Format method in an unexported field of another
+			// struct, so there only a pointer keeps the secrets out: fmt
+			// follows one pointer from there, but prints the next as its
+			// address. A StoredKey's key is the exported Key field, which only
+			// its holder can keep out of such a field.
+			unexported := reflect.Indirect(reflect.ValueOf(h.value)).Type() != reflect.TypeFor[StoredKey]()
 			values := []any{h.value}
 			var nilValue any
 			if typ.Kind() == reflect.Pointer {
@@ -359,11 +398,15 @@ func TestFormatHidesSecrets(t *testing.T) {
 					// fmt calls Format of a value inside another value too,
 					// such as an exported field of a struct that a logger
 					// prints.
-					for _, got := range []string{
+					containers := []string{
 						got,
 						fmt.Sprintf(verb, struct{ Held any }{value}),
 						fmt.Sprintf(verb, []any{value}),
-					} {
+					}
+					if unexported {
+						containers = append(containers, fmt.Sprintf(verb, struct{ held any }{value}))
+					}
+					for _, got := range containers {
 						for _, form := range forms {
 							if strings.Contains(got, form) {
 								t.Fatalf("%s prints a secret of %T as %q: %q", verb, value, form, got)
@@ -401,10 +444,12 @@ func TestFormatHidesSecrets(t *testing.T) {
 // reason.
 var formatExempt = map[string]string{
 	"allowedKey":            "names an algorithm",
+	"challengeSecrets":      "holds a challenge's purpose and contexts, but only behind the pointer of a HashedContextChallenge",
 	"ChallengeType":         "names an algorithm",
 	"CipherType":            "names an algorithm",
 	"CompositePublicKey":    "holds a public key",
 	"compositeKeys":         "holds keys, but only behind the pointer of a CompositeKeyPair",
+	"compositeSecrets":      "holds private keys, but only behind the pointer of a compositeKeys",
 	"compositeParams":       "holds the constants of a key pair type",
 	"CompressionType":       "names an algorithm",
 	"ecdsaSignature":        "holds a signature, which is public",
@@ -417,6 +462,7 @@ var formatExempt = map[string]string{
 	"sessionChain":          "names the keys of a session direction",
 	"sessionChains":         "records which session keys a key maker handed out",
 	"sessionKey":            "holds a key, but only behind the pointers of a sessionCipher",
+	"sessionSecrets":        "holds chain keys and nonces, but only behind the pointer of a sessionCipher",
 	"SignatureOptions":      "holds a signature context, which is not secret",
 	"storageBoundary":       "holds offsets",
 	"storageCompressor":     "holds plaintext, but only behind the pointer of a storageWriter",
@@ -426,7 +472,9 @@ var formatExempt = map[string]string{
 	"storageInfoWire":       "is the encoding of StorageInfo, never handed out",
 	"storageOffsets":        "holds offsets",
 	"storagePart":           "holds plaintext, but only behind the pointer of a storageReader, or within a call",
+	"storageReaderSecrets":  "holds a reader's plaintext, but only behind the pointer of a storageReader",
 	"storageStream":         "holds a stream's AEAD, but only behind the pointers of the storage writers and readers",
+	"storageWriterSecrets":  "holds a writer's plaintext, but only behind the pointer of a storageWriter",
 	"StrictSequenceChecker": "holds sequence numbers",
 	"Suite":                 "names algorithms",
 }

@@ -69,12 +69,14 @@ func (ct ChallengeType) New(purpose, requesterContext, responderContext string) 
 			h = SHA512
 		}
 		return &HashedContextChallenge{
-			challengeType:    ct,
-			hash:             h,
-			challengeData:    NewSecret(32),
-			purpose:          purpose,
-			requesterContext: requesterContext,
-			responderContext: responderContext,
+			challengeType: ct,
+			hash:          h,
+			challengeData: NewSecret(32),
+			secrets: &challengeSecrets{
+				purpose:          purpose,
+				requesterContext: requesterContext,
+				responderContext: responderContext,
+			},
 		}, nil
 
 	default:
@@ -107,16 +109,25 @@ type Challenge interface {
 // purpose or a context holds a secret shared by the peers, or if the
 // challenge and the response are exchanged over an authenticated channel.
 type HashedContextChallenge struct {
-	challengeType    ChallengeType
-	hash             Hash
-	challengeData    []byte
-	purpose          string
-	requesterContext string
-	responderContext string
+	challengeType ChallengeType
+	hash          Hash
+	challengeData []byte
+	// secrets is behind a pointer, so that fmt prints only its address where
+	// it calls no Format method (see the package documentation).
+	secrets *challengeSecrets
 
 	// answeredLock guards answered, which makes the challenge single-use.
 	answeredLock sync.Mutex
 	answered     bool
+}
+
+// challengeSecrets holds what a HashedContextChallenge hashes besides the
+// challenge, of which the purpose or a context holds the secret that the
+// peers share. It never changes.
+type challengeSecrets struct {
+	purpose          string
+	requesterContext string
+	responderContext string
 }
 
 func (hcc *HashedContextChallenge) Type() ChallengeType {
@@ -162,15 +173,15 @@ func (hcc *HashedContextChallenge) makeHash(input []byte, reverse bool) []byte {
 	vh := NewValueHasher(hcc.hash.New())
 
 	vh.AddString("hashed context challenge") // Fixed internal value.
-	vh.AddString(hcc.purpose)                // Add purpose.
+	vh.AddString(hcc.secrets.purpose)        // Add purpose.
 	if !reverse {
 		// Add request, then response context for checking response.
-		vh.AddString(hcc.requesterContext)
-		vh.AddString(hcc.responderContext)
+		vh.AddString(hcc.secrets.requesterContext)
+		vh.AddString(hcc.secrets.responderContext)
 	} else {
 		// Add response, then request context for making response.
-		vh.AddString(hcc.responderContext)
-		vh.AddString(hcc.requesterContext)
+		vh.AddString(hcc.secrets.responderContext)
+		vh.AddString(hcc.secrets.requesterContext)
 	}
 	vh.Add(input)
 

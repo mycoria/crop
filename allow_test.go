@@ -152,7 +152,7 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		add(kpt, "LoadKeyPair private", func() error { return ignoreValue(LoadKeyPair(private)) })
 		add(kpt, "LoadKeyPair public", func() error { return ignoreValue(LoadKeyPair(public)) })
 		if kpt == KeyPairTypeEd25519 {
-			privKey := kp.(*Ed25519KeyPair).privKey
+			privKey := kp.(*Ed25519KeyPair).private()
 			add(kpt, "MakeEd25519KeyPair", func() error { return ignoreValue(MakeEd25519KeyPair(privKey, nil)) })
 		}
 	}

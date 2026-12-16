@@ -159,7 +159,7 @@ func TestCompositeKeyPair_ToPublicHoldsNoPrivateKey(t *testing.T) {
 	for _, kpt := range compositeKeyPairTypes {
 		keys := compositeKeysOf(t, mustNewKeyPair(t, kpt))
 		pub := compositeKeysOf(t, (&CompositeKeyPair{keys: keys}).ToPublic())
-		if pub.privKey != nil || pub.mldsaPriv != nil || pub.edPriv != nil || pub.ecPriv != nil {
+		if pub.secrets != nil || pub.mldsaPriv != nil || pub.ecPriv != nil {
 			t.Errorf("%s: public copy holds a private key", kpt)
 		}
 		if keys.ecPriv != nil && pub.ecPub == &keys.ecPriv.PublicKey {
@@ -182,10 +182,10 @@ func TestCompositeKeyPair_LoadRejectsInvalidKeys(t *testing.T) {
 	t.Parallel()
 
 	edKey := mustNewKeyPair(t, KeyPairTypeMLDSA65Ed25519)
-	edPriv := compositeKeysOf(t, edKey).privKey
+	edPriv := compositeKeysOf(t, edKey).secrets.privKey
 	edPub := compositeKeysOf(t, edKey).pubKey
 	ecKey := mustNewKeyPair(t, KeyPairTypeMLDSA87ECDSAP521)
-	ecPriv := compositeKeysOf(t, ecKey).privKey
+	ecPriv := compositeKeysOf(t, ecKey).secrets.privKey
 	ecPub := compositeKeysOf(t, ecKey).pubKey
 	ecSeed, ecClassical := ecPriv[:mldsa.PrivateKeySize], ecPriv[mldsa.PrivateKeySize:]
 	ecScalar := ecClassical[len(ecPrivateKeyPrefix) : len(ecPrivateKeyPrefix)+p521ScalarSize]
@@ -513,14 +513,15 @@ func TestCompositeKeyPair_ZeroValue(t *testing.T) {
 
 // TestCompositeKeyPair_Burn checks that Burn clears the private key, which
 // holds both seeds, and the Ed25519 private key, makes every later call that
-// can fail fail with ErrBurned, and leaves copies made before intact.
+// can fail fail with ErrBurned, and leaves copies made before intact; and that
+// a public key pair and a burned one burn without panicking.
 func TestCompositeKeyPair_Burn(t *testing.T) {
 	t.Parallel()
 
 	for _, kpt := range compositeKeyPairTypes {
 		kp := mustNewKeyPair(t, kpt)
 		keys := compositeKeysOf(t, kp)
-		privKey, edPriv := keys.privKey, keys.edPriv
+		privKey, edPriv := keys.secrets.privKey, keys.secrets.edPriv
 		pubKey := kp.PublicKey().(CompositePublicKey)
 		pub := kp.ToPublic()
 		exported, err := kp.Export()
@@ -557,6 +558,14 @@ func TestCompositeKeyPair_Burn(t *testing.T) {
 		}
 		if loaded, err := LoadKeyPair(exported); err != nil || !loaded.PublicKey().(CompositePublicKey).Equal(pubKey) {
 			t.Errorf("%s: exported key does not load after Burn: %v", kpt, err)
+		}
+
+		// A key pair without private keys burns too, and so does one that is
+		// burned already.
+		kp.Burn()
+		pub.Burn()
+		if err := pub.Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
+			t.Errorf("%s: Verify after Burn of the public copy = %v, want ErrBurned", kpt, err)
 		}
 	}
 }
@@ -732,8 +741,8 @@ func TestCompositeKeyPair_PrivateKeyEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	mldsaSeed := keys.mldsaPriv.Bytes()
-	if want := slices.Concat(mldsaSeed, ecPrivateKeyOf(scalar)); !bytes.Equal(keys.privKey, want) {
-		t.Fatalf("private key encoding = %x, want %x", keys.privKey, want)
+	if want := slices.Concat(mldsaSeed, ecPrivateKeyOf(scalar)); !bytes.Equal(keys.secrets.privKey, want) {
+		t.Fatalf("private key encoding = %x, want %x", keys.secrets.privKey, want)
 	}
 	ecPub, err := keys.ecPub.Bytes()
 	if err != nil {

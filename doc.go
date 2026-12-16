@@ -46,11 +46,21 @@
 // methods, though:
 //
 //   - Not in an unexported field of another struct, where fmt calls no
-//     method. There it prints a StoredKey or a [CompositeKeyPair] held by
-//     value with its fields, and with a verb that a pointer does not take,
-//     such as %s or %q, also the fields of an object that a pointer or an
-//     interface points to, keys included. Give such a struct a Format or
-//     String method of its own.
+//     method. There it prints the fields of an object, also of one that an
+//     interface holds, and with a verb that a pointer does not take, such as
+//     %s or %q, also of one that a pointer points to, but it follows no
+//     further pointer. So crop keeps its keys, key material, nonces,
+//     plaintext, the state of a ValueHasher's hash and the purpose and
+//     contexts of a challenge at least two pointers away from such a field,
+//     also in a copy of a [CompositeKeyPair] or a ValueHasher, and fmt prints
+//     those pointers as addresses. It still prints what is not secret there,
+//     such as public keys, exchange messages, signature contexts, the key
+//     contexts and parties of the session keys that a key maker handed out,
+//     additional data, ciphertext and challenges, and it prints the key of a
+//     StoredKey, which is an exported field. It also reads the fields without
+//     the object's lock, so that printing races a goroutine that uses or
+//     burns the object. Give such a struct a Format or String method of its
+//     own.
 //   - Not for a copy of an [Ed25519KeyPair], a key exchange, a key maker, a
 //     [HashBasedMAC] or a [HashedContextChallenge]: keep each behind the
 //     pointer that its constructor returns. go vet reports such a copy, as it

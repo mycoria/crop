@@ -359,7 +359,7 @@ func TestStorageCompression_SmallRoom(t *testing.T) {
 				t.Fatal(err)
 			}
 			sw := w.(*storageWriter)
-			room := storageChunkCap(0) - len(sw.chunk)
+			room := storageChunkCap(0) - len(sw.secrets.chunk)
 			if sw.index > 0 || room < wanted || room > wanted+10 {
 				t.Fatalf("the data leaves %d bytes of chunk %d, want %d", room, sw.index, wanted)
 			}
@@ -423,7 +423,7 @@ func TestStorageCompression_FitTries(t *testing.T) {
 		if _, err := w.Write(start); err != nil {
 			t.Fatal(err)
 		}
-		room := storageChunkCap(0) - len(w.(*storageWriter).chunk)
+		room := storageChunkCap(0) - len(w.(*storageWriter).secrets.chunk)
 		if _, err = w.Write(thinning); err == nil {
 			err = w.Close()
 		}
@@ -1161,7 +1161,7 @@ func TestStorageOffsets(t *testing.T) {
 // storageWriterCleared returns whether the writer dropped the compressor that
 // it had, and neither holds plaintext.
 func storageWriterCleared(sw *storageWriter, c *storageCompressor) bool {
-	return sw.compressor == nil && allZero(sw.chunk[:cap(sw.chunk)]) &&
+	return sw.compressor == nil && allZero(sw.secrets.chunk[:cap(sw.secrets.chunk)]) &&
 		storageCompressorCleared(c)
 }
 
@@ -1176,8 +1176,8 @@ func storageCompressorCleared(c *storageCompressor) bool {
 // storageReaderCleared returns whether the reader of a compressed stream holds
 // no plaintext, but for the window of flate, which it dropped.
 func storageReaderCleared(sr *storageReader) bool {
-	return allZero(sr.plaintext[:cap(sr.plaintext)]) && allZero(sr.part) &&
-		sr.unread == nil && sr.parts == nil && sr.decompressor.r == nil
+	return allZero(sr.secrets.plaintext[:cap(sr.secrets.plaintext)]) && allZero(sr.part) &&
+		sr.secrets.unread == nil && sr.parts == nil && sr.decompressor.r == nil
 }
 
 // TestStorageCompression_Burn checks that the writers and readers of
@@ -1344,11 +1344,11 @@ func TestStorageCompression_OpenClears(t *testing.T) {
 			opened := &recordingAEAD{AEAD: aead}
 			stream.aead = opened
 			sr := &storageReader{
-				r:         bytes.NewReader(sealed[storageHeaderSize:]),
-				cipher:    sc.(*storageCipher),
-				stream:    stream,
-				sealed:    make([]byte, storageBlockSize+1),
-				plaintext: make([]byte, 0, storageChunkSize),
+				r:       bytes.NewReader(sealed[storageHeaderSize:]),
+				cipher:  sc.(*storageCipher),
+				stream:  stream,
+				sealed:  make([]byte, storageBlockSize+1),
+				secrets: &storageReaderSecrets{plaintext: make([]byte, 0, storageChunkSize)},
 			}
 			if err := sr.start(); !errors.Is(err, tc.start) {
 				t.Fatalf("%s: start: %v, want %v", name, err, tc.start)

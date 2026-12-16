@@ -322,17 +322,17 @@ func TestBLAKE3KeyMaker_Burn_ZeroizesMaterialAndCallerSlice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewKeyMaker error: %v", err)
 	}
-	b3 := km.(*BLAKE3KeyMaker)
+	material := *km.(*BLAKE3KeyMaker).material
 
 	// Ensure initially non-zero
-	if allZero(b3.material) || allZero(src) {
+	if allZero(material) || allZero(src) {
 		t.Fatalf("test setup: material should be non-zero")
 	}
 
 	km.Burn()
 
 	// Internal material zeroized
-	if !allZero(b3.material) {
+	if !allZero(material) {
 		t.Fatalf("internal material not zeroized after Burn")
 	}
 	// Since New stores the same slice, the caller's buffer is also zeroized

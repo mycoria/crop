@@ -424,7 +424,7 @@ func TestSessionCipher_KeyPeriods(t *testing.T) {
 			sa, sb := a.(*sessionCipher), b.(*sessionCipher)
 			firstOfNext := sa.periodStart(1)
 			setNextSealSeq(t, a, firstOfNext-2)
-			sealChain, openChain := sa.sealChain, sb.openChain
+			sealChain, openChain := sa.secrets.sealChain, sb.secrets.openChain
 			sealed := make([][]byte, 0, 4)
 			for range 4 {
 				msg, _, err := a.Seal(nil, []byte("m"), nil)
@@ -771,8 +771,8 @@ func TestCipher_DerivationFailures(t *testing.T) {
 
 			a, _ := newSessionPair(t, ct, false)
 			c, d := newSessionPair(t, ct, false)
-			clear(a.(*sessionCipher).sealChain)
-			clear(d.(*sessionCipher).openChain)
+			clear(a.(*sessionCipher).secrets.sealChain)
+			clear(d.(*sessionCipher).secrets.openChain)
 			for _, s := range []SessionCipher{a, c} {
 				setNextSealSeq(t, s, s.(*sessionCipher).periodStart(1)-1)
 			}
@@ -882,10 +882,10 @@ func TestSessionCipher_Burn(t *testing.T) {
 			if _, _, err := b.Open(nil, next, nil); !errors.Is(err, ErrDecryptionFailed) {
 				t.Fatalf("forgery under the next key: got %v, want ErrDecryptionFailed", err)
 			}
-			if sb.openPrev == nil || sb.openNext == nil || sb.openChain == nil {
+			if sb.openPrev == nil || sb.openNext == nil || sb.secrets.openChain == nil {
 				t.Fatal("the receiver holds no previous or next key")
 			}
-			chains := [][]byte{sa.sealChain, sa.openChain, sb.openChain}
+			chains := [][]byte{sa.secrets.sealChain, sa.secrets.openChain, sb.secrets.openChain}
 			keys := []*sessionKey{sa.sealKey, sa.openKey, sb.openPrev, sb.openKey, sb.openNext}
 
 			a.Burn()
@@ -903,7 +903,7 @@ func TestSessionCipher_Burn(t *testing.T) {
 			}
 			// With ChaCha20-Poly1305, they hold the IV XORed with a sequence
 			// number.
-			if !allZero(sa.sealNonce[:]) || !allZero(sb.openNonce[:]) {
+			if !allZero(sa.secrets.sealNonce[:]) || !allZero(sb.secrets.openNonce[:]) {
 				t.Fatal("Burn left a nonce")
 			}
 			if sealed, seq, err := a.Seal(nil, make([]byte, sessionMaxMessageSize+1), nil); !errors.Is(err, ErrBurned) || errors.Is(err, ErrNewKeyNeeded) || sealed != nil || seq != 0 {
@@ -1731,7 +1731,7 @@ func TestStorageCipher_Limits(t *testing.T) {
 				}
 				sw := w.(*storageWriter)
 				sw.index = storageMaxChunks - 1
-				data := storagePlaintext(storageChunkSize - len(sw.chunk))
+				data := storagePlaintext(storageChunkSize - len(sw.secrets.chunk))
 				if more {
 					data = append(data, 0)
 				}
@@ -1828,7 +1828,7 @@ func TestStorageCipher_Burn(t *testing.T) {
 			if read, err := io.ReadAll(r); !errors.Is(err, ErrBurned) || len(read) > 0 {
 				t.Errorf("reader: read %d bytes, %v; want ErrBurned", len(read), err)
 			}
-			if !allZero(r.(*storageReader).plaintext[:storageChunkSize]) {
+			if !allZero(r.(*storageReader).secrets.plaintext[:storageChunkSize]) {
 				t.Error("the reader kept the open chunk's plaintext after Burn")
 			}
 			if _, err := ra.ReadAt(make([]byte, 1), 0); !errors.Is(err, ErrBurned) {
@@ -1876,7 +1876,7 @@ func TestStorageCipher_BurnWriters(t *testing.T) {
 			if err := w.Close(); !errors.Is(err, ErrBurned) {
 				t.Errorf("writer's Close: got %v, want ErrBurned", err)
 			}
-			if sw := w.(*storageWriter); !allZero(sw.chunk[:cap(sw.chunk)]) {
+			if sw := w.(*storageWriter); !allZero(sw.secrets.chunk[:cap(sw.secrets.chunk)]) {
 				t.Error("the writer kept the data written to it after Burn")
 			}
 			if n, err := w.Write([]byte("m")); n != 0 || !errors.Is(err, ErrBurned) {
@@ -1926,7 +1926,7 @@ func TestStorageCipher_BurnDuringWrite(t *testing.T) {
 	if _, err := w.Write(storagePlaintext(3 * storageChunkSize)); !errors.Is(err, ErrBurned) {
 		t.Fatalf("Write: got %v, want ErrBurned", err)
 	}
-	if sw := w.(*storageWriter); !allZero(sw.chunk[:cap(sw.chunk)]) {
+	if sw := w.(*storageWriter); !allZero(sw.secrets.chunk[:cap(sw.secrets.chunk)]) {
 		t.Error("the writer kept plaintext after Burn")
 	}
 }
@@ -1957,7 +1957,7 @@ func TestStorageCipher_ReaderClears(t *testing.T) {
 		if _, err := io.ReadAll(r); !errors.Is(err, tc.want) {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if !allZero(r.(*storageReader).plaintext[:storageChunkSize]) {
+		if !allZero(r.(*storageReader).secrets.plaintext[:storageChunkSize]) {
 			t.Errorf("%s: the reader kept plaintext", name)
 		}
 	}

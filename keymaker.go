@@ -114,12 +114,12 @@ func newKeyMaker(kmt KeyMakerType, keyMaterial []byte) (KeyMaker, error) {
 	switch kmt {
 	case KeyMakerTypeBLAKE3:
 		return &BLAKE3KeyMaker{
-			material: keyMaterial,
+			material: &keyMaterial,
 		}, nil
 
 	case KeyMakerTypeHKDFSHA512:
 		return &HKDFSHA512KeyMaker{
-			material: keyMaterial,
+			material: &keyMaterial,
 		}, nil
 
 	default:
@@ -161,8 +161,11 @@ type BLAKE3KeyMaker struct {
 	sessionChains
 
 	// lock keeps Burn from changing the material while deriving keys.
-	lock     sync.RWMutex
-	material []byte
+	lock sync.RWMutex
+	// material is behind a pointer, so that fmt prints only its address
+	// where it calls no Format method (see the package documentation). It is
+	// nil after Burn.
+	material *[]byte
 }
 
 func (b3km *BLAKE3KeyMaker) Type() KeyMakerType {
@@ -217,7 +220,7 @@ func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byt
 	vh.AddString(keyContext)
 	vh.AddString(keyParty)
 	vh.AddUint(uint64(len(dst)))
-	vh.Add(b3km.material)
+	vh.Add(*b3km.material)
 	vh.finish()
 	// Digest reads the hash as an XOF of any length: it always fills dst and
 	// never returns an error.
@@ -229,7 +232,9 @@ func (b3km *BLAKE3KeyMaker) Burn() {
 	b3km.lock.Lock()
 	defer b3km.lock.Unlock()
 
-	clear(b3km.material)
+	if b3km.material != nil {
+		clear(*b3km.material)
+	}
 	b3km.material = nil
 }
 
@@ -240,8 +245,11 @@ type HKDFSHA512KeyMaker struct {
 	sessionChains
 
 	// lock keeps Burn from changing the material while deriving keys.
-	lock     sync.RWMutex
-	material []byte
+	lock sync.RWMutex
+	// material is behind a pointer, so that fmt prints only its address
+	// where it calls no Format method (see the package documentation). It is
+	// nil after Burn.
+	material *[]byte
 }
 
 func (hkm *HKDFSHA512KeyMaker) Type() KeyMakerType {
@@ -294,7 +302,7 @@ func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []
 	vh.AddUint(uint64(len(dst)))
 	info := vh.Sum(nil)
 
-	return hkdfSHA512Into(dst, hkm.material, []byte(hkdfSHA512Salt), string(info))
+	return hkdfSHA512Into(dst, *hkm.material, []byte(hkdfSHA512Salt), string(info))
 }
 
 // Burn clears the key material where it can; Go cannot guarantee wiping
@@ -303,7 +311,9 @@ func (hkm *HKDFSHA512KeyMaker) Burn() {
 	hkm.lock.Lock()
 	defer hkm.lock.Unlock()
 
-	clear(hkm.material)
+	if hkm.material != nil {
+		clear(*hkm.material)
+	}
 	hkm.material = nil
 }
 

@@ -104,7 +104,7 @@ func (kpType KeyPairType) New() (KeyPair, error) {
 		}
 		return &Ed25519KeyPair{
 			pubKey:      pub,
-			privKey:     priv,
+			privKey:     &priv,
 			pubKeyValid: true,
 		}, nil
 
@@ -291,7 +291,7 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 	// point of prime order.
 	return &Ed25519KeyPair{
 		pubKey:      privKey.Public().(ed25519.PublicKey),
-		privKey:     privKey,
+		privKey:     &privKey,
 		pubKeyValid: true,
 	}, nil
 }
@@ -390,9 +390,12 @@ type Ed25519KeyPair struct {
 
 	// lock keeps Burn from changing the keys while they are in use: a private
 	// key cleared during signing leaks the private key.
-	lock    sync.RWMutex
-	pubKey  ed25519.PublicKey
-	privKey ed25519.PrivateKey
+	lock   sync.RWMutex
+	pubKey ed25519.PublicKey
+	// privKey is behind a pointer, so that fmt prints only its address where
+	// it calls no Format method (see the package documentation). It is nil
+	// for a key pair without a private key; use private to read it.
+	privKey *ed25519.PrivateKey
 	// pubKeyValid is true when the public key was validated and is an
 	// unaliased copy owned by this key pair, so Verify can skip validating it
 	// again. Only constructors set it, before the key pair is shared: a key
@@ -421,10 +424,13 @@ func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) (*
 	if len(pubKey) == 0 && len(privKey) == ed25519.PrivateKeySize {
 		pubKey = privKey.Public().(ed25519.PublicKey)
 	}
-	return &Ed25519KeyPair{
-		pubKey:  pubKey,
-		privKey: privKey,
-	}, nil
+	kp := &Ed25519KeyPair{pubKey: pubKey}
+	// Point to the private key only if there is one: HasPrivate and Export
+	// tell a key pair without one by its nil pointer.
+	if privKey != nil {
+		kp.privKey = &privKey
+	}
+	return kp, nil
 }
 
 // errEd25519ctxFIPS140Only refuses Ed25519ctx in Go's FIPS 140-only mode,
@@ -449,6 +455,15 @@ func (edkp *Ed25519KeyPair) keys() *Ed25519KeyPair {
 		return edkp.shared
 	}
 	return edkp
+}
+
+// private returns the private key, or nil for a key pair without one. Call it
+// on the holder of the keys, under its lock.
+func (edkp *Ed25519KeyPair) private() ed25519.PrivateKey {
+	if edkp.privKey == nil {
+		return nil
+	}
+	return *edkp.privKey
 }
 
 // options returns the options for crypto/ed25519 that sign and verify with
@@ -521,14 +536,15 @@ func (edkp *Ed25519KeyPair) Sign(data []byte) (signature []byte, err error) {
 		return nil, err
 	}
 
-	switch len(keys.privKey) {
+	privKey := keys.private()
+	switch len(privKey) {
 	case 0:
 		return nil, ErrNoPrivateKey
 	case ed25519.PrivateKeySize:
 		// A key made without LoadKeyPair, or corrupted through an aliased
 		// slice (e.g. from MakeEd25519KeyPair or PrivateKeyData), may be
 		// inconsistent, so check it and sign with the seed-derived key.
-		derived, err := ed25519ConsistentKey(keys.privKey)
+		derived, err := ed25519ConsistentKey(privKey)
 		if err != nil {
 			return nil, err
 		}
@@ -600,7 +616,7 @@ func (edkp *Ed25519KeyPair) PrivateKeyData() []byte {
 	keys.lock.RLock()
 	defer keys.lock.RUnlock()
 
-	return keys.privKey
+	return keys.private()
 }
 
 // Export serializes the key pair to a StoredKey, without its signature
@@ -620,7 +636,7 @@ func (edkp *Ed25519KeyPair) Export() (*StoredKey, error) {
 	}
 	// Copy the key, so that the stored key does not change with the key pair.
 	if stored.IsPrivate {
-		stored.Key = bytes.Clone(keys.privKey)
+		stored.Key = bytes.Clone(keys.private())
 	} else {
 		if keys.pubKey == nil {
 			return nil, ErrNoPublicKey
@@ -650,10 +666,11 @@ func (edkp *Ed25519KeyPair) burn() {
 	// key, which callers may share (e.g. MakeEd25519KeyPair(priv, priv[32:])),
 	// and an all-zero public key accepts forged signatures. A private key of
 	// another size has no known layout, so clear all of it.
-	if len(edkp.privKey) == ed25519.PrivateKeySize {
-		clear(edkp.privKey[:ed25519.SeedSize])
+	privKey := edkp.private()
+	if len(privKey) == ed25519.PrivateKeySize {
+		clear(privKey[:ed25519.SeedSize])
 	} else {
-		clear(edkp.privKey)
+		clear(privKey)
 	}
 	edkp.privKey = nil
 	// Do not clear the public key either: it is not secret, and may be shared
