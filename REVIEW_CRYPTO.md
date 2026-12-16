@@ -187,7 +187,8 @@ another type.
   `Sign`: Ed25519 signs with the embedded public key as it is, and a wrong one leaks the
   private key.
 - **`Burn`:** clears what CROP holds, and drops references to what it cannot clear. These
-  external copies stay until the garbage collector frees them:
+  external copies stay until the garbage collector frees them, or until their memory is
+  reused:
   - `ecdh.PrivateKey`, `hpke.PrivateKey`, `mldsa.PrivateKey` and `ecdsa.PrivateKey`, which have
     no way to clear;
   - the pads of `crypto/hmac` and the keyed state of BLAKE3;
@@ -195,7 +196,10 @@ another type.
   - the expanded Ed25519 key, which `crypto/ed25519` caches per private key slice until that
     slice is collected;
   - every string and every new slice that an encoding returns: `StoredKey.Text`, `Bytes` and
-    `JSON`;
+    `JSON`, and the buffers in which `fmt`, `encoding/json` and CBOR build them, which they
+    keep in a pool for reuse;
+  - the working memory of the base58, JSON and CBOR encoders and decoders, on the heap or,
+    for small keys, on the stack;
   - the heap copy through which `rand.Read` passes the bytes of a `crypto/rand.Reader` that
     the program set.
 
@@ -468,11 +472,11 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   bytes; CBOR also indefinite lengths, JSON also base64 with any padding bits. A program that hashes, signs or
   compares the encoding of a public key, instead of the key, can be given another encoding of
   the same key. Fix: say on both loaders that callers compare keys, never encodings.
-- **💎 > exotic > low impact: `doc.go`'s Burn section does not name two copies.**
-  `crypto/ed25519` caches the expanded private key of every key that signs, until the key's
-  slice is collected, and `rand.Read` passes the bytes of a `crypto/rand.Reader` that the
-  program set through a heap copy. The section's closing sentence covers them only in
-  general. Fix: name them next to the other copies that Burn cannot clear.
+- **💎 > exotic > low impact: `doc.go`'s Burn section does not name some copies.** Among the
+  copies that section 3, _Key lifecycle and `Burn`_, lists, it leaves out the expanded
+  Ed25519 keys that `crypto/ed25519` caches, the encodings of a stored key and the buffers
+  the encoders build them in, and the heap copy in `rand.Read`. Its closing sentence covers
+  them only in general. Fix: name them next to the other copies that Burn cannot clear.
 - **💎 > uncommon > medium impact: the contracts are checked against one release of Go and
   of each module.** The `go` line and the module versions are minimums, and programs build
   CROP with newer ones, whose contracts may differ: Go 1.26 changed which calls read the
