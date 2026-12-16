@@ -1316,8 +1316,10 @@ func decodeStorageInfo(encoded []byte) (*StorageInfo, error) {
 	// The encoding comes from a chunk that authenticated, so only a holder of
 	// the key chose it, and it is at most a chunk long. Unmarshal with the
 	// strict options refuses what storageInfoDecMode lists, and bounds
-	// nesting and the number of elements; it accepts encodings that are not
-	// the shortest or not sorted, which the check below refuses.
+	// nesting and the number of elements. It accepts other encodings of the
+	// same metadata, such as ones that are not the shortest or not sorted,
+	// field names in another case, or an array of integers for the digest:
+	// the check below refuses them.
 	var wire storageInfoWire
 	if err := storageInfoDecMode.Unmarshal(encoded, &wire); err != nil || wire.Created == nil {
 		return nil, errStorageInfo

@@ -145,9 +145,13 @@ session cipher a key maker of its own session.
     (`(*storageCompressor).packLZ4`). That data is not public, but the caller asked to
     compress it, so the compressor branched on it already, as `AGENTS.md` allows.
 
-  Lint does not flag `bytes.CutPrefix` and `bytes.CutSuffix`, which `loadCompositePrivateKey`
-  uses on the fixed DER template around a P-521 private scalar: they compare the template
-  only, never the scalar.
+  Lint flags these names only. It does not flag `==` on arrays or strings, nor other
+  functions that stop at the first difference, such as `bytes.HasPrefix` or `slices.Contains`,
+  so review those by hand. CROP uses such functions on data that is not secret, for example
+  `slices.Contains` on the list of small-order Ed25519 points (`hasSmallOrder`),
+  `strings.EqualFold` on key type names, and `bytes.CutPrefix` and `bytes.CutSuffix` on the
+  fixed DER template around a P-521 private scalar (`loadCompositePrivateKey`), which compare
+  the template only, never the scalar.
 - External code that is **not** constant time touches secrets in a few places:
   - `base58.Encode` and `base58.Decode` on private keys in the text format;
   - base64 in `encoding/json`, on private keys in the JSON format;
@@ -163,7 +167,7 @@ All randomness comes from `crypto/rand`. Since Go 1.26, what a program does to
 
 | Call | Source |
 |---|---|
-| `rand.Read`: `NewSecret`, MAC nonces, storage headers, composite key seeds | `crypto/rand.Reader` as the program sets it; Go's own source if it is unchanged. Never returns an error: it crashes the program if the OS, or a reader the program set, fails. A reader the program set fills a heap copy first, which cannot be cleared |
+| `rand.Read`: `NewSecret`, MAC nonces, storage headers and nonce prefixes, composite key seeds | `crypto/rand.Reader` as the program sets it; Go's own source if it is unchanged. Never returns an error: it crashes the program if the OS, or a reader the program set, fails. A reader the program set fills a heap copy first, which cannot be cleared |
 | `ed25519.GenerateKey(rand.Reader)` in `KeyPairType.New` | the reader it is given: the same as `rand.Read`. It returns a replaced reader's error, and FIPS 140-only mode refuses a replaced reader |
 | `ecdh` key generation (X25519, P-521) and `ecdsa.Sign` | Go's own source; under `GODEBUG=cryptocustomrand=1`, the reader they are given: `crypto/rand.Reader` as the program sets it |
 | `mldsa` Sign, `hpke` key generation and encapsulation, GCM with random nonces | Go's own source, always: they take no reader, or ignore it |
@@ -223,8 +227,9 @@ another type.
   - the heap copy through which `rand.Read` passes the bytes of a `crypto/rand.Reader` that
     the program set.
 
-  `doc.go`'s _Burn_ section names all of these but the Ed25519 cache and the encodings, which
-  its closing "Even a cleared key may leave copies in memory that Go cannot reach" covers.
+  `doc.go`'s _Burn_ section names all of these but the Ed25519 cache, the encodings and the
+  `rand.Read` heap copy, which its closing "Even a cleared key may leave copies in memory
+  that Go cannot reach" covers.
 
 ### The allow list
 
@@ -352,9 +357,9 @@ whatever its caller has.
 | `mustDecMode` | `cbor.DecOptions.DecMode` | builds the strict decoding mode | none | fixed options, so an error is a programmer error |
 | `(*StorageInfo).check` | `hash.Hash.Size` | the digest size of the named hash | local or storage | the name was checked, so `Hash.New` is not nil |
 | `encodeStorageInfo` | `cbor.EncMode.Marshal` | encodes metadata | local | checked first; size bounded after |
-| `decodeStorageInfo` | `cbor.DecMode.Unmarshal`, `cbor.EncMode.Marshal` | decodes metadata and refuses non-canonical encodings | storage, authenticated | strict mode refuses unknown and duplicate keys, indefinite lengths, tags and bad UTF-8; the re-encoding must match |
+| `decodeStorageInfo` | `cbor.DecMode.Unmarshal`, `cbor.EncMode.Marshal` | decodes metadata and refuses non-canonical encodings | storage, authenticated | strict mode refuses unknown and duplicate keys, indefinite lengths, tags and bad UTF-8; the re-encoding must match, which refuses the other encodings that strict mode lets through, such as field names in another case |
 | `CipherType.NewStorage` | `fips140.Enabled` | picks counter or random GCM nonces | none | fixed by GODEBUG at start-up |
-| `CipherType.newStorage` | `rand.Read` | each stream's random header | none | never returns an error |
+| `CipherType.newStorage` | `rand.Read` | each stream's random header and counter-nonce prefix | none | never returns an error |
 | `(*storageStream).periodAEAD` | `binary.BigEndian.AppendUint32` | the period's number in the stream key's context | local | headers have one size; the clipped header is never written to |
 | `storageChunkAD` | `binary.BigEndian.PutUint32` | the chunk's index in its additional data | local | indexes stay below 2³² |
 | `(*storageStream).seal` | `cipher.AEAD.Seal`, `binary.BigEndian.PutUint32` | seals a chunk | local | counter nonce: the stream's random prefix and the index; every stream has its own keys |
@@ -459,9 +464,9 @@ whatever its caller has.
 | `(*StoredKey).Text` | `base58.Encode` | the text format | local | not constant time; returns a string that cannot be cleared |
 | `LoadKeyFromText` | `base58.Decode` | parses the text format | storage or peer | quadratic time, bounded by `maxKeyTextSize`; one encoding per key; not constant time |
 | `(*StoredKey).Bytes` | `cbor.Marshal` | the CBOR format | local | fields in order, deterministic |
-| `LoadKeyFromBytes` | `cbor.Unmarshal` | parses the CBOR format | storage or peer | default options bound nesting and elements, but accept many encodings of a key; LoadKeyPair validates the key |
+| `LoadKeyFromBytes` | `cbor.Unmarshal` | parses the CBOR format | storage or peer | default options bound nesting and elements, but accept many encodings of a key, such as field names in any case or an array of integers for its bytes; LoadKeyPair validates the key |
 | `(*StoredKey).JSON` | `json.Marshal` | the JSON format | local | base64 is not constant time |
-| `LoadKeyFromJSON` | `json.Unmarshal` | parses the JSON format | storage or peer | keys match without case; the last duplicate wins; unknown keys are ignored; LoadKeyPair validates the key |
+| `LoadKeyFromJSON` | `json.Unmarshal` | parses the JSON format | storage or peer | accepts many encodings of a key, such as keys that match without case, a repeated key whose last value wins, unknown keys, and key bytes in base64 with any padding bits or as an array of integers; LoadKeyPair validates the key |
 
 <!-- inventory:end -->
 
@@ -479,14 +484,16 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   storage private. Fix: document it on `StoredKey`, or encode with a constant-time
   implementation, which writes the same strings and so keeps the format.
 - **💎 > rare > medium impact: a stored key has many CBOR and JSON encodings.**
-  `LoadKeyFromBytes` and `LoadKeyFromJSON` accept duplicate and unknown keys, and indefinite
-  lengths. JSON also matches keys without regard to case. A program that hashes, signs or
+  `LoadKeyFromBytes` and `LoadKeyFromJSON` accept many encodings of one key, such as
+  duplicate and unknown keys, field names in any case, and an array of integers for the key's
+  bytes; CBOR also indefinite lengths, JSON also base64 with any padding bits. A program that hashes, signs or
   compares the encoding of a public key, instead of the key, can be given another encoding of
   the same key. Fix: say on both loaders that callers compare keys, never encodings.
-- **💎 > exotic > low impact: `doc.go`'s Burn section does not name the Ed25519 key cache.**
+- **💎 > exotic > low impact: `doc.go`'s Burn section does not name two copies.**
   `crypto/ed25519` caches the expanded private key of every key that signs, until the key's
-  slice is collected. The section's closing sentence covers it only in general. Fix: name it
-  next to the other copies that Burn cannot clear.
+  slice is collected, and `rand.Read` passes the bytes of a `crypto/rand.Reader` that the
+  program set through a heap copy. The section's closing sentence covers them only in
+  general. Fix: name them next to the other copies that Burn cannot clear.
 - **💎 > uncommon > medium impact: the contracts are checked against one Go release.** The
   `go` line is a minimum, and programs build CROP with newer Go, whose contracts may differ:
   Go 1.26 changed which calls read the reader they are given. Fix: re-read the standard

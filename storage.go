@@ -130,9 +130,10 @@ func (sk *StoredKey) Bytes() ([]byte, error) {
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	key := &StoredKey{}
 	// Unmarshal uses CBOR's default options: it bounds nesting and the
-	// number of elements, but accepts unknown and duplicate keys, indefinite
-	// lengths and tags, so a key has many encodings. LoadKeyPair validates
-	// the key itself.
+	// number of elements, but accepts many encodings of a key, such as
+	// unknown and duplicate keys, field names in any case, indefinite
+	// lengths, tags, null fields, and an array of integers for the key's
+	// bytes. LoadKeyPair validates the key itself.
 	err := cbor.Unmarshal(data, key)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
@@ -153,9 +154,10 @@ func (sk *StoredKey) JSON() ([]byte, error) {
 // LoadKeyFromJSON loads a stored key from json.
 func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
 	key := &StoredKey{}
-	// Unmarshal matches keys without regard to case, lets a repeated key
-	// win, and ignores unknown keys, so a key has many encodings; it decodes
-	// Key from base64. LoadKeyPair validates the key itself.
+	// Unmarshal accepts many encodings of a key. For example, it matches keys
+	// without regard to case, lets a repeated key win, ignores unknown keys,
+	// and decodes Key from base64 with any padding bits and line breaks, or
+	// from an array of integers. LoadKeyPair validates the key itself.
 	err := json.Unmarshal(data, key)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
