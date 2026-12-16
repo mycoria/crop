@@ -164,8 +164,9 @@ Then update, within the rules of `AGENTS.md`:
   - A contract that changed is a finding, even when the tests pass: hold the update and
     report it, with the call sites it affects.
   - Do the same for the standard library's rows when a Go minor release is newer than the
-    one the rows were last checked against: programs build crop with newer Go than its `go`
-    line. Report a changed contract; the `go` line stays the maintainer's.
+    one that section 4 of `REVIEW_CRYPTO.md` says they were last checked against: programs
+    build crop with newer Go than its `go` line. Then raise that release there. Report a
+    changed contract; the `go` line stays the maintainer's.
 - **Tools:**
   - Upgrade a tool as the comment in its `go.mod` says, then run `just lint` over the whole
     tree.

@@ -357,8 +357,7 @@ var ed25519SmallOrderKeys = func() (keys [7][ed25519.PublicKeySize]byte) {
 // encodings, which would give a key more than one encoding.
 func isCanonicalPoint(pubKey ed25519.PublicKey) bool {
 	// SetBytes rejects bytes that encode no point, and accepts every encoding
-	// of one, also with a y of p or more; Bytes returns the canonical one. The
-	// key is public, so bytes.Equal's timing is fine.
+	// of one, also with a y of p or more; Bytes returns the canonical one.
 	point, err := new(edwards25519.Point).SetBytes(pubKey)
 	return err == nil && bytes.Equal(point.Bytes(), pubKey) //nolint:forbidigo // The key is public.
 }

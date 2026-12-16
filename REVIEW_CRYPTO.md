@@ -23,11 +23,8 @@ Read it when a change:
 
 Read it before a security audit (`/audit`) too.
 
-`TestCryptoInventory` (`inventory_test.go`) keeps section 4 complete. It fails when a
-function of the library code uses an external cryptographic function, method or variable that
-the function's row does not name, and when a row names one that the function no longer uses.
-A further call of a callee that the row names already passes it, and still needs its comment
-and a review.
+`TestCryptoInventory` (`inventory_test.go`) keeps section 4 complete; section 4 says what it
+checks and what it misses.
 
 ## 2. How to review cryptographic code: a checklist
 
@@ -97,55 +94,28 @@ what you find as `REVIEW.md` says.
 
 ### Invariants
 
-These hold for every external call. `AGENTS.md`, _Security_, states them as rules:
-
-- invalid input from a peer or from storage returns an error, never a panic;
-- keys are validated beyond their length: all-zero keys, small-order points, non-canonical
-  encodings, and private keys that do not match their public keys are rejected;
-- a MAC or AEAD authenticates a message before the message can change any state, such as a
-  sequence window;
-- secrets are compared in constant time, and cleared once used;
-- keys are derived only through `KeyMaker`, and structured data is hashed only through
-  `ValueHasher`, except the message of RFC 10073 composite signatures, whose fixed layout the
-  RFC prescribes;
-- every algorithm passes the allow list before it is used.
+`AGENTS.md`, _Security_, states the invariants that every external call keeps. For one call,
+they come down to three questions: does a value from a peer or from storage reach the callee
+only once CROP has checked what the callee does not; can the call change any state before a
+message has authenticated; and does a secret pass through code that is not constant time?
 
 ### What `doc.go` guarantees
 
-`doc.go` is the contract with users; a change to an external call must keep it true. It
-promises:
-
-- the process-wide allow list, which by default allows LiteV1's and SolidV1's algorithms;
-- that every invalid input returns an error;
-- the single-use limits: a key exchange makes keys once, a challenge accepts one response, a
-  MAC handler and a session cipher accept each sequence number once, after authenticating;
-- the key limits: a session cipher changes keys before one reaches its limit, and a storage
-  cipher keys each stream on its own, changes its key every 64 GiB and seals at most 256 TiB
-  per stream;
-- what `Burn` wipes, type by type.
-
-It also lists what callers must do: authenticate key exchanges, verify signatures through CROP,
-check key types and suites, check hash names from outside with `Hash.IsValid`, and give each
-session cipher a key maker of its own session.
+`doc.go` is the contract with users, and a change to an external call must keep it true: the
+allow list, an error for every invalid input, the single-use and key limits, what `Burn`
+wipes, and, under _Using crop safely_, what callers must do.
 
 ### Constant time
 
 - Secrets are compared with `subtle.ConstantTimeCompare`. It returns at once for inputs of
   different lengths, which reveals only the length: that is acceptable for MACs, challenge
   responses and checksums, whose lengths are public.
-- CROP compares public data with ordinary functions. Lint (forbidigo) flags `bytes.Equal`,
-  `bytes.Compare`, `slices.Equal`, `slices.Compare` and `reflect.DeepEqual` outside tests, so
-  each use carries a `nolint` that says why its timing tells an attacker nothing:
-  - `bytes.Compare` on the X25519 public keys (`(*X25519KeyExchange).MakeKeys`);
-  - `bytes.Equal` on an Ed25519 public key and its canonical re-encoding (`isCanonicalPoint`);
-  - `bytes.Equal` on the storage metadata and its re-encoding (`decodeStorageInfo`). Both
-    come from a chunk that authenticated, which only a holder of the key can make;
-  - `bytes.Equal` on two composite public keys (`CompositePublicKey.Equal`);
-  - `bytes.Equal` on a part's data and what LZ4 decompressed it to
-    (`(*storageCompressor).packLZ4`). That data is not public, but the caller asked to
-    compress it, so the compressor branched on it already, as `AGENTS.md` allows.
+- CROP compares public data with ordinary functions. Outside tests, lint flags the comparison
+  functions that the forbidigo rule in `.golangci.yml` names, so each use carries a
+  `nolint:forbidigo` that says why its timing tells an attacker nothing. To list them, run
+  `grep -n 'nolint:forbidigo' *.go`.
 
-  Lint flags these names only. It does not flag `==` on arrays or strings, nor other
+  Lint flags only those functions. It does not flag `==` on arrays or strings, nor other
   functions that stop at the first difference, such as `bytes.HasPrefix` or `slices.Contains`,
   so review those by hand. CROP uses such functions on data that is not secret, for example
   `slices.Contains` on the list of small-order Ed25519 points (`hasSmallOrder`),
@@ -227,10 +197,6 @@ another type.
   - the heap copy through which `rand.Read` passes the bytes of a `crypto/rand.Reader` that
     the program set.
 
-  `doc.go`'s _Burn_ section names all of these but the Ed25519 cache, the encodings and the
-  `rand.Read` heap copy, which its closing "Even a cleared key may leave copies in memory
-  that Go cannot reach" covers.
-
 ### The allow list
 
 `checkAllowed` runs in every constructor and loader, right after the name check, so that a
@@ -244,21 +210,9 @@ and Ed25519ctx.
 
 ### Wire formats and vectors
 
-These formats are frozen once released (`AGENTS.md`, _Compatibility and wire formats_):
-
-- the `ValueHasher` stream;
-- key derivation, including the key material of each key exchange;
-- the MAC layout and the challenge response;
-- the session and storage cipher formats;
-- the RFC 10073 encodings;
-- the `StoredKey` encodings.
-
-`vectors_test.go` pins each with a known-answer test: ValueHasher, KeyMaker,
-KeyMakerHKDFSHA512, X25519KeyExchange, HybridKEMKeyExchange, MsgAuthCode,
-MsgAuthCodeFromKeyMaker, MsgAuthCodeFromHKDFSHA512KeyMaker, ChallengeResponse,
-ChallengeResponseSHA512, StoredKey, Ed25519StoredKey, Ed25519ctx, CompositeSignatures,
-SessionCipher and StorageCipher. A failing vector means the format changed: fix the code,
-never the vector.
+`AGENTS.md`, _Compatibility and wire formats_, lists the formats that are frozen once
+released, and the `TestVectors_…` tests in `vectors_test.go` pin each with known-answer
+vectors.
 
 The primitives themselves are tested against published vectors:
 
@@ -274,9 +228,8 @@ The primitives themselves are tested against published vectors:
 | Composite signatures | RFC 10073, `testdata/rfc10073_testvectors.json` |
 | Other hashes | each package's own function |
 
-Thirteen fuzz targets in `fuzz_test.go` cover the parsers of untrusted input: MACs, the three
-stored key formats, key pairs, signatures, key exchange messages, session messages, and
-storage streams, first chunks and metadata.
+The fuzz targets in `fuzz_test.go` cover the parsers of untrusted input, such as MACs, stored
+keys, signatures, key exchange messages, session messages and storage streams.
 
 ## 4. Inventory of external calls
 
@@ -317,19 +270,22 @@ whatever its caller has.
 
 **Checked** names what the call site relies on and how it holds.
 
-| Package | Import path | Version |
-|---|---|---|
-| `aes`, `cipher`, `ecdh`, `ecdsa`, `ed25519`, `elliptic`, `fips140`, `hkdf`, `hmac`, `hpke`, `mldsa`, `rand`, `sha512`, `subtle` | `crypto/…` | Go 1.27 |
-| `crypto`, `hash`, `asn1`, `binary`, `json`, `big` | `crypto`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/json`, `math/big` | Go 1.27 |
-| `chacha20poly1305` | `golang.org/x/crypto/chacha20poly1305` | v0.60.0 |
-| `blake2b`, `blake2s`, `sha3`: blank imports in `hash.go`, reached through `crypto.Hash.New` | `golang.org/x/crypto/…` | v0.60.0 |
-| `sha256`: blank import in `hash.go` | `crypto/sha256` | Go 1.27 |
-| `blake3` | `github.com/zeebo/blake3` | v0.3.0 |
-| `edwards25519` | `filippo.io/edwards25519` | v1.2.0 |
-| `cbor` | `github.com/fxamacker/cbor/v2` | v2.10.0 |
-| `base58` | `github.com/mr-tron/base58` | v1.3.1 |
-| `flate` | `github.com/klauspost/compress/flate` | v1.20.5 |
-| `lz4` | `github.com/pierrec/lz4/v4` | v4.1.35 |
+The standard library's rows were last checked against **Go 1.27**, and the modules' rows
+against the versions in `go.sum`, which `/update-deps` checks again on each update.
+
+| Package | Import path |
+|---|---|
+| `aes`, `cipher`, `ecdh`, `ecdsa`, `ed25519`, `elliptic`, `fips140`, `hkdf`, `hmac`, `hpke`, `mldsa`, `rand`, `sha512`, `subtle` | `crypto/…` |
+| `crypto`, `hash`, `asn1`, `binary`, `json`, `big` | `crypto`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/json`, `math/big` |
+| `chacha20poly1305` | `golang.org/x/crypto/chacha20poly1305` |
+| `blake2b`, `blake2s`, `sha3`: blank imports in `hash.go`, reached through `crypto.Hash.New` | `golang.org/x/crypto/…` |
+| `sha256`: blank import in `hash.go` | `crypto/sha256` |
+| `blake3` | `github.com/zeebo/blake3` |
+| `edwards25519` | `filippo.io/edwards25519` |
+| `cbor` | `github.com/fxamacker/cbor/v2` |
+| `base58` | `github.com/mr-tron/base58` |
+| `flate` | `github.com/klauspost/compress/flate` |
+| `lz4` | `github.com/pierrec/lz4/v4` |
 
 <!-- inventory:begin -->
 
@@ -499,23 +455,17 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   Go 1.26 changed which calls read the reader they are given. Fix: re-read the standard
   library's rows at each Go minor release (section 2, item 1), and run CI on the latest Go
   too.
-- **The inventory sees a call only by its static type.** It misses a call on an external
-  value through an interface of another package, such as a hash written to as an `io.Writer`.
-  CROP's library code holds every external value by its own type, so that the test sees it.
 
 ### Ideas for checking more by machine
 
-| Idea | What it catches | Effort | Value | Status |
+| Idea | What it catches | Effort | Value | Note |
 |---|---|---|---|---|
-| Inventory test (`TestCryptoInventory`) | an external crypto call nobody reviewed, and stale rows | low | high | done |
-| forbidigo rule for `bytes.Equal`, `bytes.Compare`, `slices.Equal`, `slices.Compare` and `reflect.DeepEqual` outside tests | a secret compared in variable time; each use on public data gets a `nolint` with its reason | low | medium | done |
-| The forbidigo rule for examples too: exempt only the tests that are not examples, and set `exclude-godoc-examples: false` | a variable-time compare in code that users copy | low, once `ExampleNewStorageCipher` compares its private key with `subtle.ConstantTimeCompare`, not `bytes.Equal` | medium | proposed: changes an example |
-| A ruleguard or semgrep rule for `==` and `!=` on byte arrays, and on `string()` of byte slices | the variable-time compares that forbidigo cannot see by name | medium: a rules file, plus gocritic's ruleguard or a semgrep job in CI | medium | proposed |
-| Extend the inventory test: every call needs a comment in the lines above it, or a trailing one | a call added without its contract note | medium: a comment above a block of calls is hard to tell from an unrelated one | low | proposed |
-| Wycheproof suites run through CROP's API: X25519, Ed25519, ECDSA P-521 with SHA-512 in DER, AES-GCM, ChaCha20-Poly1305, HMAC-SHA512 | wrapper checks that reject valid input or accept invalid input, such as DER edge cases | medium: vendor the JSON into `testdata/` and map each case to the API | high | proposed |
-| A test that every algorithm in the shared test lists has a known-answer vector | a new algorithm without vectors | low: a table in `vectors_test.go` with a case per type | medium | proposed; needs no change to existing vectors |
-| Property tests: flipping any bit of a MAC, signature or sealed message fails; a type's output never verifies under another type; decode, encode, decode of stored keys gives the same key | forgeries and type confusion across the whole input, not only the fuzzers' paths | medium | medium | proposed |
+| The forbidigo rule for examples too: exempt only the tests that are not examples, and set `exclude-godoc-examples: false` | a variable-time compare in code that users copy | low, once `ExampleNewStorageCipher` compares its private key with `subtle.ConstantTimeCompare`, not `bytes.Equal` | medium | changes an example |
+| A ruleguard or semgrep rule for `==` and `!=` on byte arrays, and on `string()` of byte slices | the variable-time compares that forbidigo cannot see by name | medium: a rules file, plus gocritic's ruleguard or a semgrep job in CI | medium | |
+| Extend the inventory test: every call needs a comment in the lines above it, or a trailing one | a call added without its contract note | medium: a comment above a block of calls is hard to tell from an unrelated one | low | |
+| Wycheproof suites run through CROP's API: X25519, Ed25519, ECDSA P-521 with SHA-512 in DER, AES-GCM, ChaCha20-Poly1305, HMAC-SHA512 | wrapper checks that reject valid input or accept invalid input, such as DER edge cases | medium: vendor the JSON into `testdata/` and map each case to the API | high | |
+| A test that every algorithm in the shared test lists has a known-answer vector | a new algorithm without vectors | low: a table in `vectors_test.go` with a case per type | medium | needs no change to existing vectors |
+| Property tests: flipping any bit of a MAC, signature or sealed message fails; a type's output never verifies under another type; decode, encode, decode of stored keys gives the same key | forgeries and type confusion across the whole input, not only the fuzzers' paths | medium | medium | |
 | Mutation testing of the security checks | checks without a test that fails when they break | medium per run | high | `/audit` Step 4 does it by hand; a tool such as gremlins could run it in CI |
-| Contract check on upgrades: when Go or a crypto module changes, `/update-deps` re-reads the inventory rows of that package against the release notes | a contract that changed under a pinned call, as Go 1.26's ignored readers did | low: a step in the skill | medium | done, for modules and for Go minor releases |
-| A `/crypto-review` Claude skill that applies section 2 to every inventory row that a diff touches | a review that skips the checklist | low | medium | proposed; `/check` and `/audit` read this guide instead |
-| CI runs of the tests under `GODEBUG=cryptocustomrand=1`, and of the FIPS-approved algorithms' tests under `GODEBUG=fips140=only` | a panic, or a changed source of randomness, in a mode that only a few tests run, in subprocesses | medium: the tests of refused algorithms must skip in FIPS mode | medium | proposed |
+| A `/crypto-review` Claude skill that applies section 2 to every inventory row that a diff touches | a review that skips the checklist | low | medium | `/check` and `/audit` read this guide instead |
+| CI runs of the tests under `GODEBUG=cryptocustomrand=1`, and of the FIPS-approved algorithms' tests under `GODEBUG=fips140=only` | a panic, or a changed source of randomness, in a mode that only a few tests run, in subprocesses | medium: the tests of refused algorithms must skip in FIPS mode | medium | |
