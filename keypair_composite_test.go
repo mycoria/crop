@@ -255,7 +255,7 @@ func TestCompositeKeyPair_LoadRejectsInvalidKeys(t *testing.T) {
 		{"P-521: long public", KeyPairTypeMLDSA87ECDSAP521, false, append(bytes.Clone(ecPub), 0), ErrInvalidFormat},
 		{"P-521: off-curve public", KeyPairTypeMLDSA87ECDSAP521, false, slices.Concat(ecMLDSAPub, offCurve), ErrInvalidFormat},
 	} {
-		kp, err := LoadKeyPair(&StoredKey{Type: string(tc.kpt), IsPrivate: tc.private, Key: tc.key})
+		kp, err := LoadKeyPair(NewStoredKey(string(tc.kpt), tc.private, tc.key))
 		if !errors.Is(err, tc.wantErr) || kp != nil {
 			t.Errorf("%s: LoadKeyPair = %v, %v; want nil, %v", tc.name, kp, err, tc.wantErr)
 		}
@@ -263,10 +263,10 @@ func TestCompositeKeyPair_LoadRejectsInvalidKeys(t *testing.T) {
 
 	// The valid keys load, so the cases above fail for their change alone.
 	for _, stored := range []*StoredKey{
-		{Type: string(KeyPairTypeMLDSA65Ed25519), IsPrivate: true, Key: edPriv},
-		{Type: string(KeyPairTypeMLDSA65Ed25519), Key: edPub},
-		{Type: string(KeyPairTypeMLDSA87ECDSAP521), IsPrivate: true, Key: ecPriv},
-		{Type: string(KeyPairTypeMLDSA87ECDSAP521), Key: ecPub},
+		NewStoredKey(string(KeyPairTypeMLDSA65Ed25519), true, edPriv),
+		NewStoredKey(string(KeyPairTypeMLDSA65Ed25519), false, edPub),
+		NewStoredKey(string(KeyPairTypeMLDSA87ECDSAP521), true, ecPriv),
+		NewStoredKey(string(KeyPairTypeMLDSA87ECDSAP521), false, ecPub),
 	} {
 		if _, err := LoadKeyPair(stored); err != nil {
 			t.Errorf("%s: valid key does not load: %v", stored.Type, err)
@@ -389,7 +389,7 @@ func TestMLDSAWeakPublicKeys(t *testing.T) {
 				if !mldsaWeakPublicKey(weak, params.mldsaPolys) {
 					t.Errorf("%s: not detected as weak", tc.name)
 				}
-				kp, err := LoadKeyPair(&StoredKey{Type: string(kpt), Key: slices.Concat(weak, classical)})
+				kp, err := LoadKeyPair(NewStoredKey(string(kpt), false, slices.Concat(weak, classical)))
 				if !errors.Is(err, ErrInvalidFormat) || kp != nil {
 					t.Errorf("%s: LoadKeyPair = %v, %v; want nil, ErrInvalidFormat", tc.name, kp, err)
 				}
@@ -648,9 +648,9 @@ func TestCompositeKeyPair_CopiesKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		clear(exported.Key)
-		clear(pubExported.Key)
-		clear(reexported.Key)
+		exported.Burn()
+		pubExported.Burn()
+		reexported.Burn()
 		clear(kp.PublicKey().(CompositePublicKey))
 		clear(pub.PublicKey().(CompositePublicKey))
 
@@ -658,7 +658,7 @@ func TestCompositeKeyPair_CopiesKeys(t *testing.T) {
 		if err := pub.Verify(signTestData, sig); err != nil {
 			t.Errorf("%s: key pairs changed with their copies: %v", kpt, err)
 		}
-		if again, err := kp.Export(); err != nil || allZero(again.Key) {
+		if again, err := kp.Export(); err != nil || allZero(again.Key()) {
 			t.Errorf("%s: private key changed with a copy: %v", kpt, err)
 		}
 	}
@@ -721,7 +721,7 @@ func TestCompositeKeyPair_StoredKeyFormats(t *testing.T) {
 		if kp.Type() != KeyPairTypeMLDSA87ECDSAP521 {
 			t.Fatalf("%s: round trip gives type %q", name, kp.Type())
 		}
-		if !bytes.Equal(kp.PublicKey().(CompositePublicKey), exported.Key) {
+		if !bytes.Equal(kp.PublicKey().(CompositePublicKey), exported.Key()) {
 			t.Fatalf("%s: round trip changed the key", name)
 		}
 	}

@@ -52,15 +52,14 @@
 //     further pointer. So crop keeps its keys, key material, nonces,
 //     plaintext, the state of a ValueHasher's hash and the purpose and
 //     contexts of a challenge at least two pointers away from such a field,
-//     also in a copy of a [CompositeKeyPair] or a ValueHasher, and fmt prints
-//     those pointers as addresses. It still prints what is not secret there,
-//     such as public keys, exchange messages, signature contexts, the key
-//     contexts and parties of the session keys that a key maker handed out,
-//     additional data, ciphertext and challenges, and it prints the key of a
-//     StoredKey, which is an exported field. It also reads the fields without
-//     the object's lock, so that printing races a goroutine that uses or
-//     burns the object. Give such a struct a Format or String method of its
-//     own.
+//     also in a copy of a [StoredKey], a CompositeKeyPair or a ValueHasher,
+//     and fmt prints those pointers as addresses. It still prints what is
+//     not secret there, such as public keys, exchange messages, signature
+//     contexts, the key contexts and parties of the session keys that a key
+//     maker handed out, additional data, ciphertext and challenges. It also
+//     reads the fields without the object's lock, so that printing races a
+//     goroutine that uses or burns the object. Give such a struct a Format or
+//     String method of its own.
 //   - Not for a copy of an [Ed25519KeyPair], a key exchange, a key maker, a
 //     [HashBasedMAC] or a [HashedContextChallenge]: keep each behind the
 //     pointer that its constructor returns. go vet reports such a copy, as it
@@ -73,7 +72,10 @@
 // CompositeKeyPair or ValueHasher by value, gets its Format method, and prints
 // as the embedded object only, with a nil embedded pointer as <nil> or as a
 // panic that fmt recovers: give such a struct a Format or String method of
-// its own.
+// its own. One that embeds a StoredKey or a pointer to one also gets its CBOR
+// and JSON marshalers, so that encoding/json and CBOR encode and decode it as
+// the stored key alone, and encoding a nil embedded pointer panics: hold a
+// StoredKey in a named field.
 //
 // # Using crop safely
 //
@@ -175,7 +177,8 @@
 //     AEADs; a [StorageCipher] clears its key material, and its writers and
 //     readers fail too. crypto/cipher cannot clear an AEAD's key schedule,
 //     nor flate the data that it holds for a stream compressed with DEFLATE.
-//   - A [StoredKey] clears its key, but not the encodings it made: burn one
+//   - A [StoredKey] clears its key, which its copies share, but not the
+//     encodings it made or the copies of its key that Key returned: burn one
 //     once its key is loaded or encoded.
 //
 // Built with GOEXPERIMENT=runtimesecret, crop makes its keys inside

@@ -249,14 +249,22 @@ func LoadKeyPair(stored *StoredKey) (kp KeyPair, err error) {
 
 // loadKeyPair loads a key pair as LoadKeyPair describes, which calls it in
 // secretDo.
-func loadKeyPair(stored *StoredKey) (KeyPair, error) {
-	switch {
-	case stored == nil:
+func loadKeyPair(stored *StoredKey) (kp KeyPair, err error) {
+	if stored == nil {
 		return nil, ErrInvalidFormat
-	case stored.burned:
-		return nil, ErrBurned
 	}
+	// Load the key under the stored key's lock, so that Burn cannot clear it
+	// meanwhile; useKey fails with ErrBurned first.
+	err = stored.useKey(func(key []byte) (err error) {
+		kp, err = loadStoredKey(stored, key)
+		return err
+	})
+	return kp, err
+}
 
+// loadStoredKey loads a key pair from the stored key and its key, as
+// LoadKeyPair describes.
+func loadStoredKey(stored *StoredKey, key []byte) (KeyPair, error) {
 	// Get and check key type.
 	kpType, ok := FindStoredKeyType(stored, AllKeyPairTypes())
 	if !ok {
@@ -269,25 +277,26 @@ func loadKeyPair(stored *StoredKey) (KeyPair, error) {
 	// Load key.
 	switch kpType {
 	case KeyPairTypeEd25519:
-		return loadEd25519KeyPair(stored)
+		return loadEd25519KeyPair(stored.IsPrivate, key)
 
 	case KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
 		if stored.IsPrivate {
-			return loadCompositePrivateKey(kpType, stored.Key)
+			return loadCompositePrivateKey(kpType, key)
 		}
-		return loadCompositePublicKey(kpType, stored.Key)
+		return loadCompositePublicKey(kpType, key)
 
 	default:
 		return nil, fmt.Errorf("key pair type %s not yet implemented", kpType)
 	}
 }
 
-// loadEd25519KeyPair loads an Ed25519 key pair from a copy of the stored key.
-func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
-	if !stored.IsPrivate {
+// loadEd25519KeyPair loads an Ed25519 key pair from a copy of the key of a
+// stored key, a private key if private is set.
+func loadEd25519KeyPair(private bool, key []byte) (KeyPair, error) {
+	if !private {
 		// Validate the copy, not the stored key, so that pubKeyValid always
 		// holds for the exact bytes the key pair verifies with.
-		pubKey := ed25519.PublicKey(bytes.Clone(stored.Key))
+		pubKey := ed25519.PublicKey(bytes.Clone(key))
 		if err := validateEd25519PublicKey(pubKey); err != nil {
 			return nil, err
 		}
@@ -297,10 +306,10 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 		}, nil
 	}
 
-	if len(stored.Key) != ed25519.PrivateKeySize {
+	if len(key) != ed25519.PrivateKeySize {
 		return nil, errEd25519PrivateKeySize
 	}
-	privKey, err := ed25519ConsistentKey(stored.Key)
+	privKey, err := ed25519ConsistentKey(key)
 	if err != nil {
 		return nil, err
 	}
@@ -647,20 +656,14 @@ func (edkp *Ed25519KeyPair) Export() (*StoredKey, error) {
 		return nil, ErrBurned
 	}
 
-	stored := &StoredKey{
-		Type:      string(edkp.Type()),
-		IsPrivate: keys.privKey != nil,
-	}
 	// Copy the key, so that the stored key does not change with the key pair.
-	if stored.IsPrivate {
-		stored.Key = bytes.Clone(keys.private())
-	} else {
-		if keys.pubKey == nil {
-			return nil, ErrNoPublicKey
-		}
-		stored.Key = bytes.Clone(keys.pubKey)
+	if keys.privKey != nil {
+		return newStoredKey(string(edkp.Type()), true, bytes.Clone(keys.private())), nil
 	}
-	return stored, nil
+	if keys.pubKey == nil {
+		return nil, ErrNoPublicKey
+	}
+	return newStoredKey(string(edkp.Type()), false, bytes.Clone(keys.pubKey)), nil
 }
 
 // Burn makes the key pair and every key pair that shares its keys unusable;

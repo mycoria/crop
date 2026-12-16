@@ -118,7 +118,7 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 				t.Fatalf("%s: Export: %v", kpt, err)
 			}
 			// An Ed25519 private key ends with its public key.
-			secret := stored.Key
+			secret := stored.Key()
 			if kpt == KeyPairTypeEd25519 {
 				secret = secret[:ed25519.SeedSize]
 			}
@@ -418,12 +418,6 @@ func TestFormatHidesSecrets(t *testing.T) {
 			// of an exported type without a lock: only another package's code
 			// copies, and go vet reports the copies of the others.
 			typ := reflect.TypeOf(h.value)
-			// fmt calls no Format method in an unexported field of another
-			// struct, so there only a pointer keeps the secrets out: fmt
-			// follows one pointer from there, but prints the next as its
-			// address. A StoredKey's key is the exported Key field, which only
-			// its holder can keep out of such a field.
-			unexported := reflect.Indirect(reflect.ValueOf(h.value)).Type() != reflect.TypeFor[StoredKey]()
 			values := []any{h.value}
 			var nilValue any
 			if typ.Kind() == reflect.Pointer {
@@ -446,16 +440,16 @@ func TestFormatHidesSecrets(t *testing.T) {
 					}
 					// fmt calls Format of a value inside another value too,
 					// such as an exported field of a struct that a logger
-					// prints.
-					containers := []string{
+					// prints. In an unexported field it calls no Format
+					// method, so there only pointers keep the secrets out:
+					// fmt follows one pointer from there, but prints the next
+					// as its address.
+					for _, got := range []string{
 						got,
 						fmt.Sprintf(verb, struct{ Held any }{value}),
 						fmt.Sprintf(verb, []any{value}),
-					}
-					if unexported {
-						containers = append(containers, fmt.Sprintf(verb, struct{ held any }{value}))
-					}
-					for _, got := range containers {
+						fmt.Sprintf(verb, struct{ held any }{value}),
+					} {
 						for _, form := range forms {
 							if strings.Contains(got, form) {
 								t.Fatalf("%s prints a secret of %T as %q: %q", verb, value, form, got)
@@ -463,16 +457,6 @@ func TestFormatHidesSecrets(t *testing.T) {
 						}
 					}
 				}
-			}
-
-			// A StoredKey is not safe for concurrent use: burn it before
-			// printing it again.
-			if sk, ok := h.value.(*StoredKey); ok {
-				sk.Burn()
-				if got := fmt.Sprint(h.value); got != want {
-					t.Errorf("after Burn, prints %q, want %q", got, want)
-				}
-				return
 			}
 
 			// Burn or Close the object while printing it.
@@ -501,7 +485,7 @@ func TestFormatHidesSecrets(t *testing.T) {
 
 // formatExempt lists the types of crop that need no Format method, with the
 // reason.
-var formatExempt = map[string]string{
+var formatExempt = map[string]string{ //nolint:gosec // Maps type names to reasons, not to credentials.
 	"allowedKey":            "names an algorithm",
 	"challengeSecrets":      "holds a challenge's purpose and contexts, but only behind the pointer of a HashedContextChallenge",
 	"ChallengeType":         "names an algorithm",
@@ -534,6 +518,8 @@ var formatExempt = map[string]string{
 	"storageReaderSecrets":  "holds a reader's plaintext, but only behind the pointer of a storageReader",
 	"storageStream":         "holds a stream's AEAD, but only behind the pointers of the storage writers and readers",
 	"storageWriterSecrets":  "holds a writer's plaintext, but only behind the pointer of a storageWriter",
+	"storedKeyEncoding":     "holds a key while a StoredKey is encoded or decoded, and is never handed out",
+	"storedKeySecret":       "holds a key, but only behind the pointer of a StoredKey",
 	"StrictSequenceChecker": "holds sequence numbers",
 	"Suite":                 "names algorithms",
 }

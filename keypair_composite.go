@@ -661,9 +661,9 @@ func (ckp *CompositeKeyPair) Export() (*StoredKey, error) {
 	}
 	// Copy the key, so that the stored key does not change with the key pair.
 	if keys.secrets != nil {
-		return &StoredKey{Type: string(keys.kpType), IsPrivate: true, Key: bytes.Clone(keys.secrets.privKey)}, nil
+		return newStoredKey(string(keys.kpType), true, bytes.Clone(keys.secrets.privKey)), nil
 	}
-	return &StoredKey{Type: string(keys.kpType), Key: bytes.Clone(keys.pubKey)}, nil
+	return newStoredKey(string(keys.kpType), false, bytes.Clone(keys.pubKey)), nil
 }
 
 // Burn makes the key pair unusable: Sign, Verify and Export fail with

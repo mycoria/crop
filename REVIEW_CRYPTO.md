@@ -211,9 +211,9 @@ another type.
   - the key schedules of AES-GCM and ChaCha20-Poly1305, which copy the key;
   - the expanded Ed25519 key, which `crypto/ed25519` caches per private key slice until that
     slice is collected;
-  - every string and every new slice that an encoding returns: `StoredKey.Text`, `Bytes` and
-    `JSON`, and the buffers in which `fmt`, `encoding/json` and CBOR build them, which they
-    keep in a pool for reuse;
+  - every string and every new slice that an encoding returns: `StoredKey.Text`, `Bytes`,
+    `JSON`, `MarshalCBOR` and `MarshalJSON`, and the buffers in which `fmt`, `encoding/json`
+    and CBOR build them, which they keep in a pool for reuse;
   - the working memory of the base58, JSON and CBOR encoders and decoders, on the heap or,
     for small keys, on the stack;
   - the heap copy through which `rand.Read` passes the bytes of a `crypto/rand.Reader` that
@@ -486,10 +486,12 @@ Only a build with `GOEXPERIMENT=runtimesecret` compiles this file; any other com
 |---|---|---|---|---|
 | `(*StoredKey).Text` | `base58.Encode` | the text format | local | not constant time; returns a string that cannot be cleared |
 | `LoadKeyFromText` | `base58.Decode` | parses the text format | storage or peer | quadratic time, bounded by `maxKeyTextSize`; one encoding per key; not constant time |
-| `(*StoredKey).Bytes` | `cbor.Marshal` | the CBOR format | local | fields in order, deterministic |
+| `StoredKey.MarshalCBOR` | `cbor.Marshal` | the CBOR format, for `Bytes` and for values that hold a stored key | local | fields in order, deterministic; encodes a copy of the fields, never the struct that holds the key |
 | `LoadKeyFromBytes` | `cbor.Unmarshal` | parses the CBOR format | storage or peer | default options bound nesting and elements, but accept many encodings of a key, such as field names in any case or an array of integers for its bytes; LoadKeyPair validates the key |
-| `(*StoredKey).JSON` | `json.Marshal` | the JSON format | local | base64 is not constant time |
+| `StoredKey.MarshalJSON` | `json.Marshal` | the JSON format, for `JSON` and for values that hold a stored key | local | base64 is not constant time; encodes a copy of the fields, never the struct that holds the key |
 | `LoadKeyFromJSON` | `json.Unmarshal` | parses the JSON format | storage or peer | accepts many encodings of a key, such as keys that match without case, a repeated key whose last value wins, unknown keys, and key bytes in base64 with any padding bits or as an array of integers; LoadKeyPair validates the key |
+| `(*StoredKey).UnmarshalCBOR` | `cbor.Unmarshal` | decodes a stored key inside a value of the caller's | storage or peer | the options and encodings of `LoadKeyFromBytes`; decodes into a new encoding, so that a failure leaves the stored key as it was; nil and burned stored keys fail; LoadKeyPair validates the key |
+| `(*StoredKey).UnmarshalJSON` | `json.Unmarshal` | decodes a stored key inside a value of the caller's | storage or peer | the encodings of `LoadKeyFromJSON`; decodes into a new encoding, so that a failure leaves the stored key as it was; nil and burned stored keys fail; LoadKeyPair validates the key |
 
 <!-- inventory:end -->
 

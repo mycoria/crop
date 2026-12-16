@@ -258,7 +258,7 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 		"responder":       ignoreValue(KeyExchangeType("unknown").NewResponder()),
 		"KeyMakerType":    ignoreValue(KeyMakerType("unknown").New(NewSecret(32))),
 		"KeyPairType":     ignoreValue(KeyPairType("unknown").New()),
-		"LoadKeyPair":     ignoreValue(LoadKeyPair(&StoredKey{Type: "unknown", Key: NewSecret(32)})),
+		"LoadKeyPair":     ignoreValue(LoadKeyPair(NewStoredKey("unknown", false, NewSecret(32)))),
 		"ChallengeType":   ignoreValue(ChallengeType("unknown").New("test", "a", "b")),
 		"MsgAuthCodeType": ignoreValue(MsgAuthCodeType("unknown").New(testSignKey, testVerifyKey, NewStrictSequenceChecker())),
 		"CipherType":      ignoreValue(CipherType("unknown").NewSession(nil, "test", "a", "b", false)),
@@ -311,7 +311,7 @@ func TestAllowList_BeforeOtherChecks(t *testing.T) { //nolint:paralleltest // Ch
 	// constructor refuses the algorithm whatever its other arguments.
 	for _, kpt := range AllKeyPairTypes() {
 		for _, isPrivate := range []bool{true, false} {
-			stored := &StoredKey{Type: string(kpt), IsPrivate: isPrivate, Key: []byte{1}}
+			stored := NewStoredKey(string(kpt), isPrivate, []byte{1})
 			if _, err := LoadKeyPair(stored); !errors.Is(err, ErrNotAllowed) {
 				t.Errorf("LoadKeyPair of a malformed %s key (private %t): got %v, want ErrNotAllowed", kpt, isPrivate, err)
 			}
