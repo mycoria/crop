@@ -1289,6 +1289,9 @@ func TestStorageCipher_InvalidInfo(t *testing.T) {
 
 	tooLarge := largestStorageInfo(t)
 	tooLarge.Custom["k"] += "v"
+	// What fits without compression leaves no room for data with it.
+	tooLargeToCompress := largestStorageInfo(t)
+	tooLargeToCompress.Custom["k"] = tooLargeToCompress.Custom["k"][:len(tooLargeToCompress.Custom["k"])-100]
 	for name, info := range map[string]*StorageInfo{
 		"name with a slash":         {Name: "a/b"},
 		"name with a backslash":     {Name: `a\b`},
@@ -1307,6 +1310,11 @@ func TestStorageCipher_InvalidInfo(t *testing.T) {
 		"created before 1678":       {Created: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)},
 		"modified after 2262":       {Modified: time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)},
 		"larger than a chunk holds": tooLarge,
+		"unknown compression":       {Compression: "zstd"},
+		"compression in lower case": {Compression: "deflate"},
+		"too large with DEFLATE":    tooLargeToCompress.withCompression(CompressionTypeDeflate),
+		"too large with auto":       tooLargeToCompress.withCompression(CompressionTypeAuto),
+		"too large either way":      tooLarge.withCompression(CompressionTypeAuto),
 	} {
 		sc := newStorageCipher(t, CipherTypeAES256GCM)
 		if _, err := sc.Seal(nil, nil, info); !errors.Is(err, errInvalidStorageInfo) {
@@ -1323,6 +1331,7 @@ func TestStorageCipher_InvalidInfo(t *testing.T) {
 		{Name: "secret/name"},
 		{Name: "secret", Created: time.Date(1600, 1, 2, 3, 4, 5, 0, time.UTC)},
 		{Hash: "secret", Digest: make([]byte, 16)},
+		{Compression: "secret"},
 	} {
 		_, err := sc.Seal(nil, nil, info)
 		if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "1600") {

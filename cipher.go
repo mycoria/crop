@@ -112,6 +112,9 @@ const (
 	// storageMaxInfoSize bounds the encoded metadata of a stream, so that it
 	// and its length fit into the first chunk, which a reader opens first.
 	storageMaxInfoSize = storageFirstChunkSize - storageInfoLengthSize
+	// storageMaxCompressedInfoSize is that bound for a compressed stream,
+	// which leaves room for data in the first chunk's frame.
+	storageMaxCompressedInfoSize = storageMaxInfoSize - storageFrameHeaderSize - storageFrameMinRoom
 )
 
 // IsValid returns whether this cipher type is supported.
@@ -888,9 +891,10 @@ func (s *sessionCipher) Burn() {
 // StorageCipher encrypts data at rest, such as private keys or backups, as a
 // stream of chunks that it seals and opens one at a time, so that sealing or
 // opening a stream of any size, up to 2³² blocks of 64 KiB (256 TiB), takes
-// about 128 KiB of memory: a chunk's plaintext and its sealed form. Seal and
-// Open seal and open a stream held in memory, NewWriter, NewReader and
-// NewReaderAt stream it, and all write and read the same format:
+// about 128 KiB of memory: a chunk's plaintext and its sealed form. What a
+// compressed stream takes on top is at its CompressionType. Seal and Open seal
+// and open a stream held in memory, NewWriter, NewReader and NewReaderAt stream
+// it, and all write and read the same format:
 //
 //	block 0: header ‖ chunk 0
 //	block i: chunk i
@@ -931,6 +935,24 @@ func (s *sessionCipher) Burn() {
 // to 65 472 bytes without metadata. Data may be empty: its stream is the
 // header and one chunk, which holds the metadata.
 //
+// The writer compresses the data, but never the metadata, if the metadata's
+// Compression asks for it; read at CompressionType what that reveals. Each
+// chunk then holds a frame, chunk 0 after the metadata:
+//
+//	frame: offset (8 bytes) ‖ length (4 bytes) ‖ parts ‖ padding
+//	part:  size (4 bytes) ‖ body
+//
+// The frame holds a range of the data: offset is where that range starts in
+// the data, and length its size. A frame holds 1 byte up to 1 MiB of data; only
+// the frame of a stream without data holds none, and no part. Every part holds
+// 64 KiB of the data, but the frame's last, which holds the rest of it. Each is
+// compressed on its own, so that a reader decompresses only the parts it needs:
+// body is a DEFLATE stream that is smaller than the data, or the data as it is,
+// and size is the size of body, plus 2³¹ if it is the data as it is. All
+// numbers are big-endian. The writer puts as many parts into a frame as fit,
+// and zero bytes fill the block, so that every block but the last is still
+// 64 KiB; the last chunk has no padding.
+//
 // Its methods are safe for concurrent use. The writers and readers that it
 // makes are not, but for the StorageReaderAt.
 type StorageCipher interface {
@@ -945,8 +967,12 @@ type StorageCipher interface {
 	Seal(plaintext, additionalData []byte, info *StorageInfo) ([]byte, error)
 	// Open authenticates and decrypts a sealed stream, and returns its
 	// plaintext in a new slice and its metadata, nil for a stream without
-	// metadata. Every stream it rejects
-	// returns ErrDecryptionFailed. It fails with ErrBurned after Burn.
+	// metadata. It decompresses the data of a compressed stream, which the
+	// metadata's Compression tells: up to 1 MiB for each of its chunks, also a
+	// last one of few bytes. To bound the data's size, take it from
+	// NewReaderAt first. Every stream it rejects returns ErrDecryptionFailed,
+	// but for one whose data is too large for a slice, as 2 GiB are on a 32-bit
+	// platform. It fails with ErrBurned after Burn.
 	Open(sealed, additionalData []byte) ([]byte, *StorageInfo, error)
 	// NewWriter writes the header of a new stream to w, and returns a writer
 	// that seals the metadata of info, or none for nil, and what is written
@@ -958,10 +984,14 @@ type StorageCipher interface {
 	// plaintext that the writer holds; a writer dropped before keeps up to a
 	// chunk of it, which is only released for garbage collection. Don't Close
 	// a writer to abandon its stream: that completes a stream of the data
-	// written so far. It fails for metadata that StorageInfo does not allow,
-	// and with ErrBurned after Burn, and so does every later call of the
-	// writer, whatever it returned before, but Close of a closed writer, as
-	// Burn cannot undo a complete stream.
+	// written so far. If the metadata's Compression asks for it, the writer
+	// compresses the data, and holds up to 128 KiB more of it, as it is or
+	// compressed, which it clears likewise; but the compressor holds hundreds
+	// of KiB of the data, also after Close, which crop cannot clear, and which
+	// are only released for garbage collection. It fails for metadata that
+	// StorageInfo does not allow, and with ErrBurned after Burn, and so does
+	// every later call of the writer, whatever it returned before, but Close of
+	// a closed writer, as Burn cannot undo a complete stream.
 	NewWriter(w io.Writer, additionalData []byte, info *StorageInfo) (io.WriteCloser, error)
 	// NewReader reads the header and the first chunk of a stream from r,
 	// which hold its metadata, and returns a reader of its data. r must end
@@ -973,7 +1003,11 @@ type StorageCipher interface {
 	// returned io.EOF. It clears the data's plaintext that it holds once Read
 	// returned an error, io.EOF too; a reader dropped before keeps a chunk's
 	// plaintext, and every reader keeps the metadata that Info returns, which
-	// are only released for garbage collection. Every stream it rejects
+	// are only released for garbage collection. The reader decompresses the
+	// data of a compressed stream, once it authenticated the chunk that holds
+	// it, and returns none of a part before all of the part decompressed; the
+	// decompressor then holds up to 32 KiB of the data, which crop cannot
+	// clear, and which is only released likewise. Every stream it rejects
 	// returns ErrDecryptionFailed, also from Read, whose errors are final but
 	// for Burn: it fails with ErrBurned after Burn, and so does every later
 	// Read, whatever error it returned before.
@@ -985,13 +1019,30 @@ type StorageCipher interface {
 	// it rejects returns ErrDecryptionFailed, also from ReadAt. ReadAt takes
 	// about 128 KiB of memory per call, whose plaintext it clears before it
 	// returns. The reader keeps the metadata that Info returns, which is only
-	// released for garbage collection. It fails with ErrBurned after Burn, and
-	// so does ReadAt.
+	// released for garbage collection.
+	//
+	// ReadAt reads exactly the chunks that hold the range, each with one call
+	// of r's ReadAt, so that r may be a remote source. In a compressed stream,
+	// it has to search the first of them, as their data varies in size: that
+	// takes about four chunks for the first range, and none for a range that
+	// follows one it read. The reader remembers where the chunks it opened
+	// start, in up to 64 KiB. ReadAt decompresses all of each part that holds
+	// some of the range, 64 KiB for one byte: read a whole stream with
+	// NewReader instead. The decompressor holds up to 32 KiB of what each call
+	// read, which crop cannot clear.
+	//
+	// ReadAt sees only what it reads: whoever has the key could seal a
+	// compressed stream whose chunks contradict each other or its Size, or do
+	// not decompress, which Open and NewReader reject, and ReadAt only where
+	// it comes across it.
+	//
+	// It fails with ErrBurned after Burn, and so does ReadAt.
 	NewReaderAt(r io.ReaderAt, size int64, additionalData []byte) (StorageReaderAt, error)
 	// Burn makes the cipher unusable and clears its key material: its
 	// methods, and every later call of the writers and readers it made, fail
 	// with ErrBurned, but Close of a closed writer, which cannot fail. Go
-	// cannot wipe the key schedules of the AEADs of the streams it made,
+	// cannot wipe the key schedules of the AEADs of the streams it made, nor
+	// the data that the compressors and decompressors of its streams hold,
 	// which are only released for garbage collection.
 	Burn()
 }
@@ -1012,8 +1063,8 @@ type StorageReaderAt interface {
 	// Info returns a copy of the stream's metadata, which NewReaderAt
 	// authenticated, or nil for a stream without metadata.
 	Info() *StorageInfo
-	// Size returns the size of the stream's data, which NewReaderAt
-	// authenticated.
+	// Size returns the size of the stream's data, once decompressed, which
+	// NewReaderAt authenticated.
 	Size() int64
 }
 
@@ -1047,6 +1098,16 @@ type StorageInfo struct {
 	Digest []byte
 	// Custom holds fields of the caller's own, in UTF-8.
 	Custom map[string]string
+	// Compression is how Seal and NewWriter compress the data; empty is not
+	// at all. Read at CompressionType what the size of a compressed stream
+	// reveals before you set it. In the metadata of a stream it is
+	// CompressionTypeDeflate or empty, also if its sealer left the choice to
+	// CompressionTypeAuto; the readers decompress the data by it. Sealing with
+	// the metadata that a stream opened with compresses again as that stream:
+	// empty the field first if the size of the new one must not show how well
+	// its data compresses. With compression, the metadata's encoding takes at
+	// most 65 204 bytes.
+	Compression CompressionType
 }
 
 // storageInfoWire is the encoding of StorageInfo: a CBOR map with text keys,
@@ -1059,6 +1120,9 @@ type storageInfoWire struct {
 	Hash     string            `cbor:"hash,omitempty"`
 	Digest   []byte            `cbor:"digest,omitempty"`
 	Custom   map[string]string `cbor:"custom,omitempty"`
+	// Compression is the CompressionType that a stream's data is compressed
+	// with, never CompressionTypeAuto.
+	Compression string `cbor:"compression,omitempty"`
 }
 
 var (
@@ -1137,7 +1201,34 @@ func (info *StorageInfo) check() error {
 			return fmt.Errorf("%w: custom field is not UTF-8", errInvalidStorageInfo)
 		}
 	}
+	if info.Compression != "" && !info.Compression.IsValid() {
+		return fmt.Errorf("%w: unknown compression", errInvalidStorageInfo)
+	}
 	return nil
+}
+
+// maxSize returns the limit of the metadata's encoding.
+func (info *StorageInfo) maxSize() int {
+	if info.Compression != "" {
+		return storageMaxCompressedInfoSize
+	}
+	return storageMaxInfoSize
+}
+
+// compression returns the metadata's Compression, and "", as for data that is
+// not compressed, for no metadata.
+func (info *StorageInfo) compression() CompressionType {
+	if info == nil {
+		return ""
+	}
+	return info.Compression
+}
+
+// withCompression returns a copy of the metadata with the compression type,
+// which shares the rest of its memory.
+func (info StorageInfo) withCompression(ct CompressionType) *StorageInfo {
+	info.Compression = ct
+	return &info
 }
 
 // encodeStorageInfo checks and encodes the metadata, whose zero creation
@@ -1160,6 +1251,8 @@ func encodeStorageInfo(info *StorageInfo, now time.Time) ([]byte, error) {
 		Hash:    string(info.Hash),
 		Digest:  info.Digest,
 		Custom:  info.Custom,
+
+		Compression: string(info.Compression),
 	}
 	if !info.Modified.IsZero() {
 		wire.Modified = unixNano(info.Modified)
@@ -1168,8 +1261,8 @@ func encodeStorageInfo(info *StorageInfo, now time.Time) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errInvalidStorageInfo, err)
 	}
-	if len(encoded) > storageMaxInfoSize {
-		return nil, fmt.Errorf("%w: %d bytes encoded, the limit is %d", errInvalidStorageInfo, len(encoded), storageMaxInfoSize)
+	if limit := info.maxSize(); len(encoded) > limit {
+		return nil, fmt.Errorf("%w: %d bytes encoded, the limit is %d", errInvalidStorageInfo, len(encoded), limit)
 	}
 	return encoded, nil
 }
@@ -1182,8 +1275,8 @@ func unixNano(t time.Time) *int64 {
 
 // decodeStorageInfo decodes and checks the metadata of a stream, nil for
 // none. It refuses metadata that a writer does not write: an encoding other
-// than the deterministic one, without a creation time, or that StorageInfo
-// does not allow.
+// than the deterministic one, without a creation time, that StorageInfo does
+// not allow, or with a compression that names no algorithm.
 func decodeStorageInfo(encoded []byte) (*StorageInfo, error) {
 	if len(encoded) == 0 {
 		return nil, nil //nolint:nilnil // nil is no metadata, which is valid.
@@ -1199,11 +1292,13 @@ func decodeStorageInfo(encoded []byte) (*StorageInfo, error) {
 		Hash:    Hash(wire.Hash),
 		Digest:  wire.Digest,
 		Custom:  wire.Custom,
+
+		Compression: CompressionType(wire.Compression),
 	}
 	if wire.Modified != nil {
 		info.Modified = time.Unix(0, *wire.Modified).UTC()
 	}
-	if info.check() != nil {
+	if info.check() != nil || info.Compression == CompressionTypeAuto || len(encoded) > info.maxSize() {
 		return nil, errStorageInfo
 	}
 	// Refuse other encodings of the same metadata, so that each has one.
@@ -1564,7 +1659,10 @@ func splitStorageInfo(first []byte) (*StorageInfo, []byte, error) {
 
 func (s *storageCipher) Seal(plaintext, additionalData []byte, info *StorageInfo) ([]byte, error) {
 	var sealed bytes.Buffer
-	sealed.Grow(storageHeaderSize + len(plaintext) + (len(plaintext)/storageChunkSize+2)*storageChunkOverhead + 512)
+	if info.compression() == "" {
+		// A compressed stream would keep the memory that it does not need.
+		sealed.Grow(storageHeaderSize + len(plaintext) + (len(plaintext)/storageChunkSize+2)*storageChunkOverhead + 512)
+	}
 	w, err := s.NewWriter(&sealed, additionalData, info)
 	if err != nil {
 		return nil, err
@@ -1583,15 +1681,48 @@ func (s *storageCipher) Open(sealed, additionalData []byte) ([]byte, *StorageInf
 	if err != nil {
 		return nil, nil, err
 	}
-	// The data is shorter than the stream, so reading it ends at io.EOF; the
-	// buffer is never reallocated, which would leave a copy of the data.
-	plaintext := make([]byte, len(sealed))
-	n, err := io.ReadFull(r, plaintext)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		clear(plaintext)
+	plaintext, err := r.(*storageReader).readAll(sealed, additionalData)
+	if err != nil {
 		return nil, nil, err
 	}
-	return plaintext[:n], r.Info(), nil
+	return plaintext, r.Info(), nil
+}
+
+// readAll returns all data of the sealed stream, which the reader has yet to
+// return any of, in a new slice, and if it fails, that slice emptied and
+// cleared. It ends the reader, which clears the plaintext that it holds.
+func (sr *storageReader) readAll(sealed, additionalData []byte) ([]byte, error) {
+	// Reading the data ends at io.EOF, as the buffer is larger: uncompressed
+	// data is shorter than its stream. The buffer is never reallocated, which
+	// would leave a copy of the data.
+	size := int64(len(sealed))
+	if sr.part != nil {
+		// The last chunk tells the size of compressed data, at most
+		// storageFrameMaxData for each chunk of the stream.
+		ra, err := sr.cipher.NewReaderAt(bytes.NewReader(sealed), size, additionalData)
+		if err == nil && ra.Size() >= math.MaxInt {
+			err = fmt.Errorf("%w: data larger than memory", errMessageTooLarge)
+		}
+		if err != nil {
+			// Clear the first chunk's plaintext, which the reader holds.
+			sr.fail(err)
+			return nil, err
+		}
+		size = ra.Size() + 1
+	}
+	plaintext := make([]byte, size)
+	n, err := io.ReadFull(sr, plaintext)
+	if err == nil {
+		// The chunks hold more data than the last one says, which the reader
+		// would find out only there: never return a part of the data.
+		err = errStorageFrame
+		sr.fail(err)
+	}
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		clear(plaintext)
+		return plaintext[:0], err
+	}
+	return plaintext[:n], nil
 }
 
 // storageWriter seals the stream written to it, a chunk at a time.
@@ -1606,6 +1737,10 @@ type storageWriter struct {
 	chunk  []byte
 	sealed []byte
 	index  uint64
+	// compressor compresses the data for chunk, or decides whether to, for a
+	// stream whose metadata asks for it; it is nil for any other, and once the
+	// writer decided not to.
+	compressor *storageCompressor
 	// err is the writer's final error: once writing failed, or after Close,
 	// it writes nothing more. closed is whether Close completed the stream,
 	// which an error that wraps errStorageWriterClosed does not tell, such as
@@ -1618,14 +1753,41 @@ func (s *storageCipher) NewWriter(w io.Writer, additionalData []byte, info *Stor
 	if s.burned() {
 		return nil, ErrBurned
 	}
-	encoded, err := encodeStorageInfo(info, s.now())
+	now := s.now()
+	if info.compression() == "" {
+		encoded, err := encodeStorageInfo(info, now)
+		if err != nil {
+			return nil, err
+		}
+		return s.newWriter(w, additionalData, encoded)
+	}
+
+	if err := info.check(); err != nil {
+		return nil, err
+	}
+	// Encode the metadata of both outcomes, so that metadata that is too large
+	// fails here and not once the writer decided.
+	plain, err := encodeStorageInfo(info.withCompression(""), now)
 	if err != nil {
 		return nil, err
 	}
-	return s.newWriter(w, additionalData, encoded)
+	encoded, err := encodeStorageInfo(info.withCompression(CompressionTypeDeflate), now)
+	if err != nil {
+		return nil, err
+	}
+	sw, err := s.newWriter(w, additionalData, plain)
+	if err != nil {
+		return nil, err
+	}
+	sw.compressor = newStorageCompressor(encoded, len(encoded)-len(plain), info.Compression == CompressionTypeAuto)
+	if !sw.compressor.judging {
+		sw.startCompressing()
+	}
+	return sw, nil
 }
 
-// newWriter is NewWriter with the encoded metadata, which the tests choose.
+// newWriter is NewWriter with the encoded metadata, which the tests choose,
+// and without compression.
 func (s *storageCipher) newWriter(w io.Writer, additionalData, encodedInfo []byte) (*storageWriter, error) {
 	if w == nil {
 		return nil, errors.New("missing writer")
@@ -1642,10 +1804,15 @@ func (s *storageCipher) newWriter(w io.Writer, additionalData, encodedInfo []byt
 		return nil, fmt.Errorf("write header: %w", err)
 	}
 
-	chunk := make([]byte, 0, storageChunkSize)
-	chunk = binary.BigEndian.AppendUint16(chunk, uint16(len(encodedInfo))) //nolint:gosec // At most storageMaxInfoSize.
-	chunk = append(chunk, encodedInfo...)
+	chunk := appendStorageInfo(make([]byte, 0, storageChunkSize), encodedInfo)
 	return &storageWriter{w: w, cipher: s, stream: stream, chunk: chunk}, nil
+}
+
+// appendStorageInfo appends the encoded metadata, which starts the first
+// chunk, after its length.
+func appendStorageInfo(chunk, encodedInfo []byte) []byte {
+	chunk = binary.BigEndian.AppendUint16(chunk, uint16(len(encodedInfo))) //nolint:gosec // At most storageMaxInfoSize.
+	return append(chunk, encodedInfo...)
 }
 
 // Format writes the writer as "crop.storageWriter(<type>)" for every verb, so
@@ -1657,22 +1824,30 @@ func (sw *storageWriter) Format(f fmt.State, _ rune) {
 func (sw *storageWriter) Write(p []byte) (int, error) {
 	sw.checkBurned()
 	var n int
-	for len(p) > 0 {
-		if sw.err != nil {
-			return n, sw.err
-		}
+	for n < len(p) && sw.compressor != nil && sw.err == nil {
+		n += sw.compress(p[n:])
+	}
+	n += sw.fill(p[n:])
+	return n, sw.err
+}
+
+// fill puts data that is not compressed into chunks, and returns how much of
+// it, less than all if the writer failed. It writes a full chunk only once more
+// data follows, so that the last chunk of a stream is never empty.
+func (sw *storageWriter) fill(p []byte) int {
+	var n int
+	for n < len(p) && sw.err == nil {
 		full := storageChunkCap(sw.index)
 		if len(sw.chunk) == full {
 			// More plaintext follows, so the full chunk is not the last.
 			sw.flush(false)
 			continue
 		}
-		k := copy(sw.chunk[len(sw.chunk):full], p)
+		k := copy(sw.chunk[len(sw.chunk):full], p[n:])
 		sw.chunk = sw.chunk[:len(sw.chunk)+k]
-		p = p[k:]
 		n += k
 	}
-	return n, sw.err
+	return n
 }
 
 // flush seals the chunk and writes it; it sets err if that fails.
@@ -1707,6 +1882,7 @@ func (sw *storageWriter) fail(err error) {
 	sw.err = err
 	clear(sw.chunk)
 	sw.stream = nil
+	sw.dropCompressor()
 }
 
 // checkBurned ends the writer with ErrBurned after Burn, whatever error ended
@@ -1726,11 +1902,21 @@ func (sw *storageWriter) Close() error {
 	if sw.err != nil {
 		return sw.err
 	}
-	sw.flush(true)
+	for sw.err == nil && sw.compressor != nil && (sw.compressor.judging || len(sw.compressor.data) > 0) {
+		sw.endPart()
+	}
+	switch {
+	case sw.err != nil:
+	case sw.compressor != nil:
+		sw.endFrame(true)
+	default:
+		sw.flush(true)
+	}
 	if sw.err != nil {
 		return sw.err
 	}
 	sw.stream = nil
+	sw.dropCompressor()
 	sw.closed = true
 	sw.err = errStorageWriterClosed
 	return nil
@@ -1754,6 +1940,14 @@ type storageReader struct {
 	plaintext []byte
 	unread    []byte
 	index     uint64
+	// For a compressed stream, parts are the parts of the opened chunk's data
+	// that decompressor has yet to open, part is the buffer it does so into,
+	// which is nil for any other stream, and offset is where the next chunk's
+	// data starts in the data of the stream.
+	parts        []storagePart
+	part         []byte
+	decompressor storageDecompressor
+	offset       int64
 	// err is the reader's final error, io.EOF after the last chunk.
 	err error
 }
@@ -1787,18 +1981,34 @@ func (s *storageCipher) NewReader(r io.Reader, additionalData []byte) (StorageRe
 		sealed:    make([]byte, storageBlockSize+1),
 		plaintext: make([]byte, 0, storageChunkSize),
 	}
-	// Open the first chunk, which holds the metadata, so that Info returns
-	// authenticated metadata only.
-	sr.next()
-	if sr.err != nil && sr.err != io.EOF { //nolint:errorlint // next sets io.EOF itself.
-		return nil, sr.err
-	}
-	sr.info, sr.unread, err = splitStorageInfo(sr.unread)
-	if err != nil {
-		sr.fail(err)
+	if err := sr.start(); err != nil {
 		return nil, err
 	}
 	return sr, nil
+}
+
+// start opens the first chunk, which holds the metadata, so that Info returns
+// authenticated metadata only. If it fails, it ends the reader, which clears
+// the plaintext that it holds.
+func (sr *storageReader) start() error {
+	sr.next()
+	if sr.err != nil && sr.err != io.EOF { //nolint:errorlint // next sets io.EOF itself.
+		return sr.err
+	}
+	var err error
+	sr.info, sr.unread, err = splitStorageInfo(sr.unread)
+	if err != nil {
+		sr.fail(err)
+		return err
+	}
+	if sr.info.compression() != "" {
+		sr.part = make([]byte, storagePartSize)
+		sr.startFrame()
+		if sr.err != nil && sr.err != io.EOF { //nolint:errorlint // next sets io.EOF itself.
+			return sr.err
+		}
+	}
+	return nil
 }
 
 // Format writes the reader as "crop.storageReader(<type>)" for every verb, so
@@ -1816,9 +2026,13 @@ func (sr *storageReader) Read(p []byte) (int, error) {
 		sr.fail(ErrBurned)
 	}
 	for len(sr.unread) == 0 {
+		if len(sr.parts) > 0 {
+			sr.openPart()
+			continue
+		}
 		if sr.err != nil {
 			// The reader returned all plaintext it will: clear it.
-			clear(sr.plaintext[:cap(sr.plaintext)])
+			sr.clear()
 			return 0, sr.err
 		}
 		sr.next()
@@ -1865,18 +2079,30 @@ func (sr *storageReader) next() {
 	if last {
 		sr.err = io.EOF
 		sr.stream = nil
-		return
+	} else {
+		sr.sealed[0] = sr.sealed[full]
+		sr.carried = true
 	}
-	sr.sealed[0] = sr.sealed[full]
-	sr.carried = true
+	if sr.part != nil {
+		sr.startFrame()
+	}
 }
 
 // fail ends the reader with err, and clears the plaintext it holds.
 func (sr *storageReader) fail(err error) {
 	sr.err = err
 	sr.stream = nil
+	sr.clear()
+}
+
+// clear clears the plaintext that the reader holds, and drops what it cannot
+// clear.
+func (sr *storageReader) clear() {
 	clear(sr.plaintext[:cap(sr.plaintext)])
+	clear(sr.part)
 	sr.unread = nil
+	sr.parts = nil
+	sr.decompressor = storageDecompressor{}
 }
 
 // storageReaderAt opens the chunks of a stream that ReadAt reads.
@@ -1887,9 +2113,12 @@ type storageReaderAt struct {
 	size   int64
 	chunks int64
 	// dataStart is where the data starts in the plaintext of the stream,
-	// after the metadata, and plaintextEnd where that plaintext ends.
-	dataStart    int64
-	plaintextEnd int64
+	// after the metadata, and dataSize the size of the data, decompressed.
+	dataStart int64
+	dataSize  int64
+	// offsets tells where the chunks' data starts in a compressed stream; it
+	// is nil for any other.
+	offsets *storageOffsets
 }
 
 func (s *storageCipher) NewReaderAt(r io.ReaderAt, size int64, additionalData []byte) (StorageReaderAt, error) {
@@ -1915,27 +2144,55 @@ func (s *storageCipher) NewReaderAt(r io.ReaderAt, size int64, additionalData []
 		return nil, err
 	}
 
-	ra := &storageReaderAt{r: r, stream: stream, size: size, chunks: chunks, plaintextEnd: plaintextSize}
+	ra := &storageReaderAt{r: r, stream: stream, size: size, chunks: chunks}
+	if err := ra.start(plaintextSize); err != nil {
+		return nil, err
+	}
+	return ra, nil
+}
+
+// start opens the first and the last chunk of the stream, whose chunks hold
+// plaintextSize bytes, for the metadata and for the size of the data.
+func (ra *storageReaderAt) start(plaintextSize int64) error {
 	sealedBuf, plaintextBuf := make([]byte, storageBlockSize), make([]byte, 0, storageChunkSize)
 	defer clear(plaintextBuf[:cap(plaintextBuf)])
 	first, err := ra.openChunk(0, sealedBuf, plaintextBuf)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	info, data, err := splitStorageInfo(first)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	ra.info, ra.dataStart = info, int64(len(first)-len(data))
+	ra.dataSize = plaintextSize - ra.dataStart
+	compressed := info.compression() != ""
+	var firstFrame storageFrame
+	if compressed {
+		if firstFrame, err = splitStorageFrame(data, 0, ra.chunks == 1); err != nil {
+			return err
+		}
+	}
 	// Open the last chunk, which authenticates the size: no chunk before it
 	// is flagged as the last, so a stream cut or extended at a chunk boundary
 	// fails here.
-	if chunks > 1 {
-		if _, err := ra.openChunk(chunks-1, sealedBuf, plaintextBuf); err != nil {
-			return nil, err
+	last := data
+	if ra.chunks > 1 {
+		if last, err = ra.openChunk(ra.chunks-1, sealedBuf, plaintextBuf); err != nil {
+			return err
 		}
 	}
-	return ra, nil
+	if compressed {
+		lastFrame, err := splitStorageFrame(last, ra.chunks-1, true)
+		if err != nil {
+			return err
+		}
+		if ra.offsets, err = newStorageOffsets(ra.chunks, firstFrame, lastFrame); err != nil {
+			return err
+		}
+		ra.dataSize = lastFrame.end()
+	}
+	return nil
 }
 
 // readFullAt reads len(p) bytes at off of r. A source that ends before fails
@@ -1978,7 +2235,7 @@ func (ra *storageReaderAt) Info() *StorageInfo {
 }
 
 func (ra *storageReaderAt) Size() int64 {
-	return ra.plaintextEnd - ra.dataStart
+	return ra.dataSize
 }
 
 func (ra *storageReaderAt) ReadAt(p []byte, off int64) (int, error) {
@@ -1991,6 +2248,8 @@ func (ra *storageReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	case off >= ra.Size() && len(p) > 0:
 		// Also keeps the position below from overflowing.
 		return 0, io.EOF
+	case ra.offsets != nil:
+		return ra.readCompressedAt(p, off)
 	}
 
 	sealedBuf := make([]byte, storageBlockSize)
@@ -2000,7 +2259,7 @@ func (ra *storageReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	// pos is the position in the plaintext of the stream, after the
 	// metadata. Counted with the header, which takes the place of plaintext
 	// in block 0, chunk i's plaintext ends at (i+1) × storageChunkSize.
-	for pos := ra.dataStart + off; n < len(p) && pos < ra.plaintextEnd; {
+	for pos := ra.dataStart + off; n < len(p) && pos < ra.dataStart+ra.dataSize; {
 		index := (pos + storageHeaderSize) / storageChunkSize
 		plaintext, err := ra.openChunk(index, sealedBuf, plaintextBuf)
 		if err != nil {

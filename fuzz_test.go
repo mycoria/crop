@@ -8,7 +8,9 @@ package crop
 import (
 	"bytes"
 	"errors"
+	"io"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -409,6 +411,111 @@ func FuzzStorageFirstChunk(f *testing.F) {
 		}
 		for _, sc := range ciphers {
 			_, _, _ = openStorageEvery(t, sc, sealStorageChunks(t, sc, nil, chunks...), nil)
+		}
+	})
+}
+
+// FuzzStorageFrame checks that Open, the reader and the ReaderAt never panic on
+// any frames of a compressed stream, which whoever has the key chooses, agree
+// on what they open and reject, and return no more data than frames may hold.
+// ReadAt of any range must return, also from a stream whose middle chunk
+// NewReaderAt has not seen, and the data that Open returns if it opens one.
+func FuzzStorageFrame(f *testing.F) {
+	info := encodedStorageInfo(f, &StorageInfo{Created: time.Unix(0, 1), Compression: CompressionTypeDeflate})
+	sc := newStorageCipher(f, CipherTypeAES256GCM)
+
+	frame := func(offset uint64, data string) []byte {
+		return storageFramePlaintext(offset, uint32(len(data)), storedPart([]byte(data))) //nolint:gosec // A few bytes.
+	}
+	f.Add(frame(0, "hello"), []byte(nil), []byte(nil), uint8(0), uint32(1), uint16(3))
+	f.Add(frame(0, "hello"), frame(5, "world"), []byte(nil), uint8(1), uint32(4), uint16(9))
+	f.Add(frame(0, "hello"), frame(5, "world"), frame(10, "hello"), uint8(2), uint32(6), uint16(2))
+	f.Add(frame(0, "hello"), frame(6, "worl"), frame(10, "hello"), uint8(2), uint32(7), uint16(2))
+	f.Add(frame(0, "hello"), frame(5, "world"), frame(6, "h"), uint8(2), uint32(0), uint16(9))
+	f.Add(storageFramePlaintext(0, 0), []byte(nil), []byte(nil), uint8(0), uint32(0), uint16(0))
+	// The two are 260 bytes of text and 18 bytes, compressed by zlib.
+	repeated, vector := mustHex(f, storageDeflateRepeated), mustHex(f, storageDeflateVector)
+	f.Add(storageFramePlaintext(0, 260, storagePartOf(18, repeated)), storageFramePlaintext(260, 18, storagePartOf(10, vector)), frame(278, "end"), uint8(2), uint32(200), uint16(300))
+	f.Add([]byte{0xff}, []byte{0xff}, []byte{0xff}, uint8(2), uint32(0), uint16(1))
+
+	f.Fuzz(func(t *testing.T, first, second, third []byte, more uint8, off uint32, size uint16) {
+		if len(first) > storageMaxCompressedInfoSize-len(info) || len(second) > storageChunkSize || len(third) > storageChunkSize {
+			return
+		}
+		frames := [][]byte{first, second, third}[:1+more%3]
+		chunks := compressedStorageChunks(info, frames...)
+		if len(chunks[len(chunks)-1]) == 0 {
+			return // No stream has an empty chunk.
+		}
+		sealed := sealStorageChunks(t, sc, nil, chunks...)
+		opened, _, openErr := openStorageEvery(t, sc, sealed, nil)
+		if openErr == nil && len(opened) > len(frames)*storageFrameMaxData {
+			t.Fatalf("opened %d bytes from %d chunks", len(opened), len(frames))
+		}
+		ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
+		if err != nil {
+			return
+		}
+		got := make([]byte, size)
+		n, err := ra.ReadAt(got, int64(off))
+		if openErr != nil {
+			return // ReadAt sees only what it reads.
+		}
+		want := opened[min(int(off), len(opened)):]
+		want = want[:min(int(size), len(want))]
+		if !bytes.Equal(got[:n], want) || err != nil && !errors.Is(err, io.EOF) || err == nil && n < int(size) {
+			t.Fatalf("ReadAt of %d bytes at %d: %d bytes, %v, want %d", size, off, n, err, len(want))
+		}
+	})
+}
+
+// FuzzStorageCompression checks that any data, written in pieces of any size,
+// opens again from a compressed stream. The input is repeated, so that the
+// data fills more than a chunk, and the metadata's path leaves the first chunk
+// any room that metadata may.
+func FuzzStorageCompression(f *testing.F) {
+	sc := newStorageCipher(f, CipherTypeAES256GCM)
+	f.Add([]byte("hello "), uint16(1), uint16(1), uint16(0), true)
+	f.Add([]byte{0}, uint16(65535), uint16(4096), uint16(100), false)
+	f.Add(randomData("fuzz", 3000), uint16(100), uint16(65535), uint16(30_000), false)
+	f.Add(randomData("fuzz", 70_000), uint16(1), uint16(0), uint16(0), true)
+	f.Add(randomData("fuzz", 1000), uint16(100), uint16(65535), uint16(65535), false)
+	f.Add(textData(1000), uint16(300), uint16(9999), uint16(65535), true)
+
+	// What the rest of the metadata takes, next to a long path.
+	const path = 60_000
+	rest := len(encodedStorageInfo(f, &StorageInfo{
+		Created: time.Now(), Path: strings.Repeat("p", path), Compression: CompressionTypeDeflate,
+	})) - path
+
+	f.Fuzz(func(t *testing.T, data []byte, repeat, piece, path uint16, auto bool) {
+		const limit = 300_000
+		if len(data) > 0 {
+			data = bytes.Repeat(data, min(int(repeat)+1, limit/len(data)+1))
+		}
+		info := &StorageInfo{
+			Path:        strings.Repeat("p", min(int(path), storageMaxCompressedInfoSize-rest)),
+			Compression: CompressionTypeDeflate,
+		}
+		if auto {
+			info.Compression = CompressionTypeAuto
+		}
+		var sealed bytes.Buffer
+		w, err := sc.NewWriter(&sealed, nil, info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for p := range slices.Chunk(data, int(piece)+1) {
+			if _, err := w.Write(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		opened, _, err := openStorageEvery(t, sc, sealed.Bytes(), nil)
+		if err != nil || !bytes.Equal(opened, data) {
+			t.Fatalf("round trip of %d bytes opened %d, %v", len(data), len(opened), err)
 		}
 	})
 }

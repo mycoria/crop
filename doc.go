@@ -133,6 +133,11 @@
 //     [StorageReader] read as unauthenticated until it returned io.EOF, and
 //     check the name or path of a stream's [StorageInfo] before you write to
 //     it: whoever has the key chooses them.
+//   - Let a [StorageCipher] compress only data without secrets that an
+//     attacker could guess: the size of a compressed stream shows how well its
+//     data compresses (see [CompressionType]). It is off unless the metadata
+//     asks for it, and metadata that a stream opened with asks for it again if
+//     that stream is compressed.
 //
 // Single-use objects enforce their limits: a [KeyExchange] makes keys once, a
 // [Challenge] accepts one response, a [MsgAuthCodeHandler] accepts each
@@ -158,7 +163,8 @@
 //     clear a private key or a hash state.
 //   - A [SessionCipher] clears its chain keys and nonce IVs, and drops its
 //     AEADs; a [StorageCipher] clears its key material, and its writers and
-//     readers fail too. crypto/cipher cannot clear an AEAD's key schedule.
+//     readers fail too. crypto/cipher cannot clear an AEAD's key schedule,
+//     nor flate the data that it holds for a compressed stream.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop
