@@ -1162,22 +1162,35 @@ const (
 	storageDeflateVector   = "2b4b4d2ec92f2a432201"
 )
 
+// The LZ4 blocks of the same data, made by the C library of LZ4 1.10.0, whose
+// two compressors give the same blocks for it.
+const (
+	storageLZ4Full     = "df63726f702073746f72616765200d00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdb50652063726f"
+	storageLZ4Repeated = "df63726f702073746f72616765200d00df507261676520"
+	storageLZ4Vector   = "63766563746f720600506563746f72"
+)
+
 // The storage compression vectors, sealed as storageCipherVectors are, by the
 // cipher of type AES-256-GCM over HKDF-SHA512, with storageVectorInfo and
 // DEFLATE as its compression: one chunk that holds storageDeflateRepeated; and
 // the SHA-256 digest of a stream of two chunks. Its first holds two parts,
 // storageDeflateFull and "crop storage vector" as it is, with padding, and its
-// second storageDeflateVector.
+// second storageDeflateVector. The LZ4 vectors are the same with LZ4 as the
+// compression, and the LZ4 blocks.
 const (
 	storageCompressionVector          = "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526270000000088d079555d4fa02efda6b433dfe4ab9f70e508eb1fc747fc9ff973b9df599b72f403e4270a4f4dd8b3020a9d4728fcf4c0db0bf723805eaa715d0521145ad9fc12fc09148ed09b8a29a054bc57fb3bf8c511cb10f2fb98e6260e73ec7cadf82a6c89f80b69f6b2df0f7b6b263ebddd84984826480163ce9d0038bf89f07c1542f87fabfa77071f9c61c0cb6a8e7131f079dc16faa5a45504c422da86c093db90a208589c8e5e7b142d1d0904fae7be77b4ec8e211274c7456248e9f6b86ad2920fd11e5cece9df9773b9d4f229cced8c97ef380bf37340704c265e"
 	storageCompressionTwoChunksVector = "d904847de9cd1528d389e2122a33067212239efe46903b12804b87a0c58b3ebd"
+
+	storageCompressionLZ4Vector          = "0107000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526270000000088d479555d4fa02efda6b433dfe4ab9f70e508eb1fc747fc9ff973b9df599b72f403e4270a4f4dd8b3020a9d4728fcf4c0db0bf723805eaa715d0521145ad9fc12fc09148ed09b8a29a054bc57fb3bf8c511cb10f2fb98e6260e73ec7cadf82a6c89f80b69f6b2df0f7b6b263ebddd84984826480163ce9d0038bf89f07c1542f87fabfa77071f9c61c0cb6a8e7131f079dc16faa5a45504c422da86c093db90a20c5083fc123a40681d0904fae7be76b0ec8e2001aba4371f73e74fe35588dda19b741da363c7fb8bc2b1bd653fc908cddcbf97b1d40b65988d62b6"
+	storageCompressionLZ4TwoChunksVector = "f219cfec6d25698c5afb1ac5f7af220a58a45b85eaf4a597e2e124fe5c7f5a73"
 )
 
 // TestVectors_StorageCompression pins the format of compressed storage
 // streams: the name of the compression in the metadata's encoding, the frames'
 // offset ‖ length ‖ parts, the parts' size ‖ body, compressed or not, of 64 KiB
 // of data each but for the last, and the padding of a chunk that is not the
-// last. The frames are made by hand, as a writer's DEFLATE streams may change.
+// last. The frames are made by hand, as what a writer's compressor makes may
+// change.
 // Sealing them must give the vectors, and a cipher made as a program makes it
 // must open them. A change makes compressed data stored by an earlier version
 // unreadable.
@@ -1193,36 +1206,53 @@ func TestVectors_StorageCompression(t *testing.T) {
 		}
 		return sc
 	}
-	info := storageVectorInfo.withCompression(CompressionTypeDeflate)
-	seal := func(frames ...[]byte) []byte {
-		t.Helper()
-
-		chunks := compressedStorageChunks(encodedStorageInfo(t, info), frames...)
-		return sealStorageChunks(t, fixStorageCipher(newCipher()), []byte("key-1"), chunks...)
-	}
-
-	// The headers of the parts are spelled out, so that the vectors pin them.
-	one := seal(storageFramePlaintext(0, 260, mustHex(t, "00000012"+storageDeflateRepeated)))
-	if !bytes.Equal(one, mustHex(t, storageCompressionVector)) {
-		t.Errorf("vector mismatch\n got: %x\nwant: %s", one, storageCompressionVector)
-	}
-	two := seal(
-		storageFramePlaintext(0, 65_555, mustHex(t, "0000009e"+storageDeflateFull+"80000013"), []byte("crop storage vector")),
-		storageFramePlaintext(65_555, 18, mustHex(t, "0000000a"+storageDeflateVector)),
-	)
-	if digest := sha256.Sum256(two); !bytes.Equal(digest[:], mustHex(t, storageCompressionTwoChunksVector)) {
-		t.Errorf("two-chunk vector mismatch\n got: %x\nwant: %s", digest, storageCompressionTwoChunksVector)
-	}
-	for _, vector := range []struct {
-		sealed []byte
-		want   string
+	for _, vectors := range []struct {
+		compression CompressionType
+		// The parts' headers are spelled out, so that the vectors pin them.
+		full, repeated, vector string
+		one, twoDigest         string
 	}{
-		{one, strings.Repeat("crop storage ", 20)},
-		{two, strings.Repeat("crop storage ", 6000)[:65_536] + "crop storage vector" + "vectorvectorvector"},
+		{
+			CompressionTypeDeflate,
+			"0000009e" + storageDeflateFull, "00000012" + storageDeflateRepeated, "0000000a" + storageDeflateVector,
+			storageCompressionVector, storageCompressionTwoChunksVector,
+		},
+		{
+			CompressionTypeLZ4,
+			"00000117" + storageLZ4Full, "00000017" + storageLZ4Repeated, "0000000f" + storageLZ4Vector,
+			storageCompressionLZ4Vector, storageCompressionLZ4TwoChunksVector,
+		},
 	} {
-		opened, got, err := openStorageEvery(t, newCipher(), vector.sealed, []byte("key-1"))
-		if err != nil || string(opened) != vector.want || !reflect.DeepEqual(got, info) {
-			t.Errorf("vector opened %d bytes, %+v, %v", len(opened), got, err)
+		info := storageVectorInfo.withCompression(vectors.compression)
+		seal := func(frames ...[]byte) []byte {
+			t.Helper()
+
+			chunks := compressedStorageChunks(encodedStorageInfo(t, info), frames...)
+			return sealStorageChunks(t, fixStorageCipher(newCipher()), []byte("key-1"), chunks...)
+		}
+
+		one := seal(storageFramePlaintext(0, 260, mustHex(t, vectors.repeated)))
+		if !bytes.Equal(one, mustHex(t, vectors.one)) {
+			t.Errorf("%s: vector mismatch\n got: %x\nwant: %s", vectors.compression, one, vectors.one)
+		}
+		two := seal(
+			storageFramePlaintext(0, 65_555, mustHex(t, vectors.full+"80000013"), []byte("crop storage vector")),
+			storageFramePlaintext(65_555, 18, mustHex(t, vectors.vector)),
+		)
+		if digest := sha256.Sum256(two); !bytes.Equal(digest[:], mustHex(t, vectors.twoDigest)) {
+			t.Errorf("%s: two-chunk vector mismatch\n got: %x\nwant: %s", vectors.compression, digest, vectors.twoDigest)
+		}
+		for _, vector := range []struct {
+			sealed []byte
+			want   string
+		}{
+			{one, strings.Repeat("crop storage ", 20)},
+			{two, strings.Repeat("crop storage ", 6000)[:65_536] + "crop storage vector" + "vectorvectorvector"},
+		} {
+			opened, got, err := openStorageEvery(t, newCipher(), vector.sealed, []byte("key-1"))
+			if err != nil || string(opened) != vector.want || !reflect.DeepEqual(got, info) {
+				t.Errorf("%s: vector opened %d bytes, %+v, %v", vectors.compression, len(opened), got, err)
+			}
 		}
 	}
 }

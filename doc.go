@@ -164,7 +164,7 @@
 //   - A [SessionCipher] clears its chain keys and nonce IVs, and drops its
 //     AEADs; a [StorageCipher] clears its key material, and its writers and
 //     readers fail too. crypto/cipher cannot clear an AEAD's key schedule,
-//     nor flate the data that it holds for a compressed stream.
+//     nor flate the data that it holds for a stream compressed with DEFLATE.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop

@@ -191,6 +191,10 @@ func TestTypeStrings(t *testing.T) {
 		{CipherTypeChaCha20Poly1305.String(), "ChaCha20-Poly1305"},
 		{CompressionTypeDeflate.String(), "DEFLATE"},
 		{CompressionTypeAuto.String(), "auto"},
+		{CompressionTypeLZ4.String(), "LZ4"},
+		{CompressionTypeLZ4HC.String(), "LZ4-HC"},
+		{CompressionTypeAutoLZ4.String(), "auto/LZ4"},
+		{CompressionTypeAutoLZ4HC.String(), "auto/LZ4-HC"},
 
 		// Deprecated names.
 		{SHA2_224.String(), "SHA-224"},

@@ -18,6 +18,18 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/pierrec/lz4/v4"
+)
+
+// allCompressionTypes are the types that a caller can ask for, and
+// streamCompressionTypes those that a stream can name.
+var (
+	allCompressionTypes = []CompressionType{
+		CompressionTypeDeflate, CompressionTypeAuto,
+		CompressionTypeLZ4, CompressionTypeLZ4HC, CompressionTypeAutoLZ4, CompressionTypeAutoLZ4HC,
+	}
+	streamCompressionTypes = []CompressionType{CompressionTypeDeflate, CompressionTypeLZ4}
 )
 
 // randomData returns n bytes that do not compress, the same for each seed.
@@ -67,16 +79,17 @@ var compressionData = map[string]func(n int) []byte{
 	"mixed":  mixedData,
 }
 
-// checkCompressed seals the data with DEFLATE, written in pieces of the size,
-// and checks that every opener returns the data, and the metadata with the
-// compression named.
-func checkCompressed(t *testing.T, sc StorageCipher, data []byte, piece int) (sealed []byte) {
+// checkCompressed seals the data with the compression type, which must not
+// leave the decision to the writer, written in pieces of the size, and checks
+// that every opener returns the data, and the metadata with the compression
+// that the stream names.
+func checkCompressed(t *testing.T, sc StorageCipher, compression CompressionType, data []byte, piece int) (sealed []byte) {
 	t.Helper()
 
 	ad := []byte("item-1")
 	created := time.Unix(1, 0).UTC()
 	var buf bytes.Buffer
-	w, err := sc.NewWriter(&buf, ad, &StorageInfo{Created: created, Name: "a.txt", Compression: CompressionTypeDeflate})
+	w, err := sc.NewWriter(&buf, ad, &StorageInfo{Created: created, Name: "a.txt", Compression: compression})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +105,7 @@ func checkCompressed(t *testing.T, sc StorageCipher, data []byte, piece int) (se
 	if err != nil || !bytes.Equal(opened, data) {
 		t.Fatalf("%d bytes in pieces of %d: opened %d bytes, %v", len(data), piece, len(opened), err)
 	}
-	if want := (&StorageInfo{Created: created, Name: "a.txt", Compression: CompressionTypeDeflate}); !reflect.DeepEqual(info, want) {
+	if want := (&StorageInfo{Created: created, Name: "a.txt", Compression: compression.inStream()}); !reflect.DeepEqual(info, want) {
 		t.Fatalf("opened metadata %+v, want %+v", info, want)
 	}
 	return buf.Bytes()
@@ -104,22 +117,31 @@ func checkCompressed(t *testing.T, sc StorageCipher, data []byte, piece int) (se
 func TestStorageCompression_RoundTrip(t *testing.T) {
 	t.Parallel()
 
+	type stream struct {
+		cipher      CipherType
+		compression CompressionType
+	}
+	streams := make([]stream, 0, 2+len(allCipherTypes))
+	streams = append(streams, stream{CipherTypeAES256GCM, CompressionTypeLZ4}, stream{CipherTypeAES256GCM, CompressionTypeLZ4HC})
 	for _, ct := range allCipherTypes {
+		streams = append(streams, stream{ct, CompressionTypeDeflate})
+	}
+	for _, s := range streams {
 		for kind, dataOf := range compressionData {
-			t.Run(fmt.Sprintf("%s/%s", ct, kind), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/%s/%s", s.cipher, s.compression, kind), func(t *testing.T) {
 				t.Parallel()
 
-				sc := newStorageCipher(t, ct)
+				sc := newStorageCipher(t, s.cipher)
 				for _, size := range []int{
 					0, 1, storageFrameHeaderSize, storageFrameMinRoom - 1, storageFrameMinRoom,
 					storageFirstChunkSize - 100, storageFirstChunkSize, storageChunkSize,
 					storagePartSize - 1, storagePartSize, storagePartSize + 1, 3 * storagePartSize,
 					storageFrameMaxData - 1, storageFrameMaxData, storageFrameMaxData + 1, 2 * storageFrameMaxData, 2*storageFrameMaxData + 7,
 				} {
-					checkCompressed(t, sc, dataOf(size), max(size, 1))
+					checkCompressed(t, sc, s.compression, dataOf(size), max(size, 1))
 				}
 				for _, piece := range []int{1, 7, 4096, storageBlockSize} {
-					checkCompressed(t, sc, dataOf(150_000), piece)
+					checkCompressed(t, sc, s.compression, dataOf(150_000), piece)
 				}
 			})
 		}
@@ -166,10 +188,21 @@ func TestStorageCompression_Size(t *testing.T) {
 
 	const size = 3 << 20
 	sc := newStorageCipher(t, CipherTypeAES256GCM)
-	for kind, limit := range map[string]float64{"text": 0.21, "zeros": 0.045, "mixed": 0.46, "random": 1.001} {
-		sealed := checkCompressed(t, sc, compressionData[kind](size), size)
-		if ratio := float64(len(sealed)) / size; ratio > limit {
-			t.Errorf("%s sealed at %.4f of its size, want at most %.4f", kind, ratio, limit)
+	for _, tc := range []struct {
+		compression CompressionType
+		kind        string
+		limit       float64
+	}{
+		{CompressionTypeDeflate, "text", 0.21}, {CompressionTypeDeflate, "zeros", 0.045},
+		{CompressionTypeDeflate, "mixed", 0.46}, {CompressionTypeDeflate, "random", 1.001},
+		{CompressionTypeLZ4, "text", 0.40}, {CompressionTypeLZ4, "zeros", 0.045},
+		{CompressionTypeLZ4, "mixed", 0.51}, {CompressionTypeLZ4, "random", 1.001},
+		{CompressionTypeLZ4HC, "text", 0.245}, {CompressionTypeLZ4HC, "zeros", 0.045},
+		{CompressionTypeLZ4HC, "mixed", 0.47}, {CompressionTypeLZ4HC, "random", 1.001},
+	} {
+		sealed := checkCompressed(t, sc, tc.compression, compressionData[tc.kind](size), size)
+		if ratio := float64(len(sealed)) / size; ratio > tc.limit {
+			t.Errorf("%s: %s sealed at %.4f of its size, want at most %.4f", tc.compression, tc.kind, ratio, tc.limit)
 		}
 		stream, err := sc.(*storageCipher).newStream(sealed[:storageHeaderSize], []byte("item-1"), false)
 		if err != nil {
@@ -178,17 +211,17 @@ func TestStorageCompression_Size(t *testing.T) {
 		for i := storageBlockSize; i < len(sealed); i += storageBlockSize {
 			end := min(i+storageBlockSize, len(sealed))
 			if _, err := stream.open(nil, sealed[i:end], uint64(i/storageBlockSize), end == len(sealed)); err != nil {
-				t.Fatalf("%s: block %d: %v", kind, i/storageBlockSize, err)
+				t.Fatalf("%s: %s: block %d: %v", tc.compression, tc.kind, i/storageBlockSize, err)
 			}
 		}
 	}
 }
 
-// TestStorageCompression_Auto checks what CompressionTypeAuto decides: it
+// TestStorageCompression_Auto checks what the writer decides if it may: it
 // compresses data that shrinks by 5% or more, and leaves alone data that does
 // not, or that is so small that the stream would grow, and the stream's
-// metadata names what it did. Without compression, the stream is the one that
-// a writer without it seals.
+// metadata names what it did. The stream is the one that a writer seals which
+// is asked for that compression, or for none.
 func TestStorageCompression_Auto(t *testing.T) {
 	t.Parallel()
 
@@ -197,49 +230,58 @@ func TestStorageCompression_Auto(t *testing.T) {
 	for name, tc := range map[string]struct {
 		info *StorageInfo
 		data []byte
-		want CompressionType
+		want bool
 	}{
-		"text":                    {data: textData(500_000), want: CompressionTypeDeflate},
-		"small text":              {data: textData(1000), want: CompressionTypeDeflate},
+		"text":                    {data: textData(500_000), want: true},
+		"small text":              {data: textData(1000), want: true},
 		"tiny text":               {data: textData(20)},
 		"empty":                   {},
 		"random":                  {data: randomData("auto", 500_000)},
 		"small random":            {data: randomData("auto", 100)},
-		"zeros":                   {data: make([]byte, 5000), want: CompressionTypeDeflate},
-		"first chunk exactly":     {data: textData(storageFirstChunkSize - 100), want: CompressionTypeDeflate},
-		"random start, then text": {data: append(slices.Clone(start), textData(500_000)...), want: CompressionTypeDeflate},
-		"text start, then random": {data: append(textData(70_000), randomData("rest", 500_000)...), want: CompressionTypeDeflate},
+		"zeros":                   {data: make([]byte, 5000), want: true},
+		"first chunk exactly":     {data: textData(storageFirstChunkSize - 100), want: true},
+		"random start, then text": {data: append(slices.Clone(start), textData(500_000)...), want: true},
+		"text start, then random": {data: append(textData(70_000), randomData("rest", 500_000)...), want: true},
 		"random chunk, then text": {data: append(randomData("chunk", 70_000), textData(500_000)...)},
-		"text, large metadata":    {info: largeInfo, data: textData(500_000), want: CompressionTypeDeflate},
+		"text, large metadata":    {info: largeInfo, data: textData(500_000), want: true},
 		"random, large metadata":  {info: largeInfo, data: randomData("auto", 500_000)},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+		for auto, compression := range map[CompressionType]CompressionType{
+			CompressionTypeAuto:      CompressionTypeDeflate,
+			CompressionTypeAutoLZ4:   CompressionTypeLZ4,
+			CompressionTypeAutoLZ4HC: CompressionTypeLZ4HC,
+		} {
+			t.Run(name+"/"+auto.String(), func(t *testing.T) {
+				t.Parallel()
 
-			sc := fixStorageCipher(newStorageCipher(t, CipherTypeAES256GCM))
-			info := StorageInfo{Name: "a"}
-			if tc.info != nil {
-				info = *tc.info
-			}
-			sealed, err := sc.Seal(tc.data, nil, info.withCompression(CompressionTypeAuto))
-			if err != nil {
-				t.Fatal(err)
-			}
-			opened, got, err := openStorageEvery(t, sc, sealed, nil)
-			if err != nil || !bytes.Equal(opened, tc.data) {
-				t.Fatalf("opened %d bytes, %v", len(opened), err)
-			}
-			if got.Compression != tc.want {
-				t.Fatalf("compressed with %q, want %q", got.Compression, tc.want)
-			}
-			// The metadata without auto, sealed by a cipher with the same random
-			// bytes, gives the same stream.
-			again := fixStorageCipher(newStorageCipher(t, CipherTypeAES256GCM))
-			direct, err := again.Seal(tc.data, nil, got)
-			if err != nil || !bytes.Equal(direct, sealed) {
-				t.Fatalf("sealed %d bytes with the opened metadata, want the same %d bytes: %v", len(direct), len(sealed), err)
-			}
-		})
+				sc := fixStorageCipher(newStorageCipher(t, CipherTypeAES256GCM))
+				info := StorageInfo{Name: "a"}
+				if tc.info != nil {
+					info = *tc.info
+				}
+				sealed, err := sc.Seal(tc.data, nil, info.withCompression(auto))
+				if err != nil {
+					t.Fatal(err)
+				}
+				opened, got, err := openStorageEvery(t, sc, sealed, nil)
+				if err != nil || !bytes.Equal(opened, tc.data) {
+					t.Fatalf("opened %d bytes, %v", len(opened), err)
+				}
+				direct := compression
+				if !tc.want {
+					direct = ""
+				}
+				if got.Compression != direct.inStream() {
+					t.Fatalf("compressed with %q, want %q", got.Compression, direct.inStream())
+				}
+				// A cipher with the same random bytes seals the same stream.
+				again := fixStorageCipher(newStorageCipher(t, CipherTypeAES256GCM))
+				want, err := again.Seal(tc.data, nil, got.withCompression(direct))
+				if err != nil || !bytes.Equal(sealed, want) {
+					t.Fatalf("sealed %d bytes, want the %d bytes that %q gives: %v", len(sealed), len(want), direct, err)
+				}
+			})
+		}
 	}
 }
 
@@ -250,7 +292,7 @@ func TestStorageCompressor_Worthwhile(t *testing.T) {
 	t.Parallel()
 
 	const size = 10_000
-	c := newStorageCompressor(nil, 0, true)
+	c := newStorageCompressor(CompressionTypeAuto, nil, 0)
 	c.data = append(c.data, textData(size)...)
 	c.pack(size)
 	most := size*95/100 - len(c.part) - storageFrameHeaderSize
@@ -272,7 +314,7 @@ func dataWithRoom(tb testing.TB, info *StorageInfo, room int) []byte {
 	first, second := data[:storagePartSize], data[storagePartSize:]
 	copy(first, randomData("first", 40_000))
 	copy(second, randomData("second", 30_000))
-	c := newStorageCompressor(nil, 0, false)
+	c := newStorageCompressor(CompressionTypeDeflate, nil, 0)
 	size := func(part []byte) int {
 		c.data = append(c.data[:0], part...)
 		c.pack(len(part))
@@ -414,13 +456,57 @@ func TestStorageCompressor_Limit(t *testing.T) {
 	t.Parallel()
 
 	const size = 100
-	c := newStorageCompressor(nil, 0, false)
+	c := newStorageCompressor(CompressionTypeDeflate, nil, 0)
 	for written, want := range map[int]error{size - 1: nil, size: errStoragePartLarger} {
 		c.data = append(c.data[:0], randomData("limit", size)...)
 		c.pack(size)
 		c.part = c.part[:storagePartHeaderSize]
 		if _, err := c.Write(make([]byte, written)); !errors.Is(err, want) {
 			t.Errorf("wrote %d bytes for a part of %d: %v, want %v", written, size, err, want)
+		}
+	}
+}
+
+// TestStorageCompressor_LZ4Errors checks that a part whose LZ4 block fails or
+// does not decompress to its data is stored as it is, so that an error of the
+// compressor never loses data, and that the compressor gets no more room than
+// a part that is smaller than its data may take.
+func TestStorageCompressor_LZ4Errors(t *testing.T) {
+	t.Parallel()
+
+	data := textData(1000)
+	valid := lz4Block(t, data)
+	other := lz4Block(t, textData(999))
+	flip := slices.Clone(valid)
+	flip[5] ^= 1 // A literal.
+	for name, tc := range map[string]struct {
+		block  []byte
+		err    error
+		stored bool
+	}{
+		"valid":           {block: valid},
+		"error":           {block: valid, err: errStorageFrame, stored: true},
+		"nothing":         {stored: true},
+		"other literal":   {block: flip, stored: true},
+		"less data":       {block: other, stored: true},
+		"more data":       {block: lz4Block(t, textData(1001)), stored: true},
+		"invalid":         {block: valid[:len(valid)-1], stored: true},
+		"no block at all": {block: bytes.Repeat([]byte{0xff}, 999), stored: true},
+	} {
+		c := newStorageCompressor(CompressionTypeLZ4, nil, 0)
+		c.data = append(c.data, data...)
+		c.lz4 = func(_, dst []byte) (int, error) {
+			if len(dst) != len(data)-1 {
+				t.Errorf("%s: room for %d bytes, want %d", name, len(dst), len(data)-1)
+			}
+			return copy(dst, tc.block), tc.err
+		}
+		want := storagePartOf(uint32(len(valid)), valid) //nolint:gosec // At most 1000.
+		if tc.stored {
+			want = storedPart(data)
+		}
+		if stored := c.pack(len(data)); stored != tc.stored || !bytes.Equal(c.part, want) {
+			t.Errorf("%s: part of %d bytes, stored: %t; want %d, %t", name, len(c.part), stored, len(want), tc.stored)
 		}
 	}
 }
@@ -435,41 +521,46 @@ func TestStorageCompression_LargeInfo(t *testing.T) {
 
 	const limit = 65_204
 	sc := newStorageCipher(t, CipherTypeAES256GCM)
-	infoOf := func(size int) *StorageInfo {
+	infoOf := func(compression CompressionType, size int) *StorageInfo {
 		t.Helper()
 
-		info := &StorageInfo{Created: time.Unix(0, 1), Path: strings.Repeat("p", 60_000), Compression: CompressionTypeDeflate}
+		info := &StorageInfo{Created: time.Unix(0, 1), Path: strings.Repeat("p", 60_000), Compression: compression.inStream()}
 		info.Path += strings.Repeat("p", size-len(encodedStorageInfo(t, info)))
-		return info
+		return info.withCompression(compression)
 	}
-	for _, data := range [][]byte{[]byte("hello"), textData(3000), randomData("room", 3000)} {
-		for size := limit; size > limit-1000; size -= 41 {
-			info := infoOf(size)
-			sealed, err := sc.Seal(data, nil, info)
-			if err != nil {
-				t.Fatalf("Seal with metadata of %d bytes: %v", size, err)
-			}
-			opened, got, err := openStorageEvery(t, sc, sealed, nil)
-			if err != nil || !bytes.Equal(opened, data) || got.Path != info.Path {
-				t.Fatalf("metadata of %d bytes: opened %d bytes, %v", size, len(opened), err)
+	for _, ct := range allCompressionTypes {
+		for _, data := range [][]byte{[]byte("hello"), textData(3000), randomData("room", 3000)} {
+			for size := limit; size > limit-1000; size -= 41 {
+				info := infoOf(ct, size)
+				sealed, err := sc.Seal(data, nil, info)
+				if err != nil {
+					t.Fatalf("%s: Seal with metadata of %d bytes: %v", ct, size, err)
+				}
+				opened, got, err := openStorageEvery(t, sc, sealed, nil)
+				if err != nil || !bytes.Equal(opened, data) || got.Path != info.Path {
+					t.Fatalf("%s: metadata of %d bytes: opened %d bytes, %v", ct, size, len(opened), err)
+				}
 			}
 		}
 	}
 
-	info := infoOf(limit)
-	info.Path += "p"
-	for _, ct := range []CompressionType{CompressionTypeDeflate, CompressionTypeAuto} {
-		if _, err := sc.Seal([]byte("hello"), nil, info.withCompression(ct)); !errors.Is(err, errInvalidStorageInfo) {
+	for _, ct := range allCompressionTypes {
+		info := infoOf(ct, limit)
+		info.Path += "p"
+		if _, err := sc.Seal([]byte("hello"), nil, info); !errors.Is(err, errInvalidStorageInfo) {
 			t.Errorf("%s: Seal with metadata of %d bytes: %v, want errInvalidStorageInfo", ct, limit+1, err)
 		}
 	}
-	encoded, err := storageInfoEncMode.Marshal(&storageInfoWire{Created: unixNano(info.Created), Path: info.Path, Compression: string(info.Compression)})
-	if err != nil || len(encoded) != limit+1 {
-		t.Fatalf("encoded metadata to %d bytes, %v", len(encoded), err)
-	}
-	sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(encoded, storageFramePlaintext(0, 5, storedPart([]byte("hello"))))...)
-	if _, _, err := openStorageEvery(t, sc, sealed, nil); !errors.Is(err, errStorageInfo) {
-		t.Errorf("metadata of %d bytes opened with %v, want errStorageInfo", limit+1, err)
+	for _, ct := range streamCompressionTypes {
+		info := infoOf(ct, limit)
+		encoded, err := storageInfoEncMode.Marshal(&storageInfoWire{Created: unixNano(info.Created), Path: info.Path + "p", Compression: string(ct)})
+		if err != nil || len(encoded) != limit+1 {
+			t.Fatalf("encoded metadata to %d bytes, %v", len(encoded), err)
+		}
+		sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(encoded, storageFramePlaintext(0, 5, storedPart([]byte("hello"))))...)
+		if _, _, err := openStorageEvery(t, sc, sealed, nil); !errors.Is(err, errStorageInfo) {
+			t.Errorf("%s: metadata of %d bytes opened with %v, want errStorageInfo", ct, limit+1, err)
+		}
 	}
 }
 
@@ -495,55 +586,57 @@ func TestStorageCompression_ReadAt(t *testing.T) {
 	t.Parallel()
 
 	for kind, dataOf := range compressionData {
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
+		for _, compression := range streamCompressionTypes {
+			t.Run(kind+"/"+compression.String(), func(t *testing.T) {
+				t.Parallel()
 
-			sc := newStorageCipher(t, CipherTypeAES256GCM)
-			data := dataOf(4<<20 + 11)
-			sealed, err := sc.Seal(data, nil, &StorageInfo{Compression: CompressionTypeDeflate})
-			if err != nil {
-				t.Fatal(err)
-			}
-			source := &countingReaderAt{r: bytes.NewReader(sealed)}
-			ra, err := sc.NewReaderAt(source, int64(len(sealed)), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ra.Size() != int64(len(data)) {
-				t.Fatalf("size %d, want %d", ra.Size(), len(data))
-			}
-			offsets := randomData("offsets", 200*8)
-			for i := 0; i < len(offsets); i += 8 {
-				off := int64(binary.BigEndian.Uint32(offsets[i:])) % ra.Size()
-				size := int64(binary.BigEndian.Uint32(offsets[i+4:])) % 100_000
-				got := make([]byte, size)
-				n, err := ra.ReadAt(got, off)
-				want := data[off:min(off+size, ra.Size())]
-				if !bytes.Equal(got[:n], want) || (err != nil) != (int64(len(want)) < size) || err != nil && !errors.Is(err, io.EOF) {
-					t.Fatalf("ReadAt of %d bytes at %d: %d bytes, %v", size, off, n, err)
-				}
-			}
-
-			// A new reader seeks once, then reads on.
-			ra, err = sc.NewReaderAt(source, int64(len(sealed)), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			buf := make([]byte, 1000)
-			if _, err := ra.ReadAt(buf, ra.Size()/2); err != nil {
-				t.Fatal(err)
-			}
-			for off := ra.Size()/2 + 1000; off < ra.Size()/2+400_000; off += 1000 {
-				source.calls = 0
-				if _, err := ra.ReadAt(buf, off); err != nil {
+				sc := newStorageCipher(t, CipherTypeAES256GCM)
+				data := dataOf(4<<20 + 11)
+				sealed, err := sc.Seal(data, nil, &StorageInfo{Compression: compression})
+				if err != nil {
 					t.Fatal(err)
 				}
-				// 1000 bytes lie in two chunks at most.
-				if source.calls > 2 {
-					t.Fatalf("reading on at %d opened %d chunks, want 2 at most", off, source.calls)
+				source := &countingReaderAt{r: bytes.NewReader(sealed)}
+				ra, err := sc.NewReaderAt(source, int64(len(sealed)), nil)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-		})
+				if ra.Size() != int64(len(data)) {
+					t.Fatalf("size %d, want %d", ra.Size(), len(data))
+				}
+				offsets := randomData("offsets", 200*8)
+				for i := 0; i < len(offsets); i += 8 {
+					off := int64(binary.BigEndian.Uint32(offsets[i:])) % ra.Size()
+					size := int64(binary.BigEndian.Uint32(offsets[i+4:])) % 100_000
+					got := make([]byte, size)
+					n, err := ra.ReadAt(got, off)
+					want := data[off:min(off+size, ra.Size())]
+					if !bytes.Equal(got[:n], want) || (err != nil) != (int64(len(want)) < size) || err != nil && !errors.Is(err, io.EOF) {
+						t.Fatalf("ReadAt of %d bytes at %d: %d bytes, %v", size, off, n, err)
+					}
+				}
+
+				// A new reader seeks once, then reads on.
+				ra, err = sc.NewReaderAt(source, int64(len(sealed)), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				buf := make([]byte, 1000)
+				if _, err := ra.ReadAt(buf, ra.Size()/2); err != nil {
+					t.Fatal(err)
+				}
+				for off := ra.Size()/2 + 1000; off < ra.Size()/2+400_000; off += 1000 {
+					source.calls = 0
+					if _, err := ra.ReadAt(buf, off); err != nil {
+						t.Fatal(err)
+					}
+					// 1000 bytes lie in two chunks at most.
+					if source.calls > 2 {
+						t.Fatalf("reading on at %d opened %d chunks, want 2 at most", off, source.calls)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -576,12 +669,42 @@ func deflate(tb testing.TB, data []byte) []byte {
 	return b.Bytes()
 }
 
-// deflatedPart returns a part that holds the data compressed.
+// lz4Block returns the data compressed to an LZ4 block, of any size.
+func lz4Block(tb testing.TB, data []byte) []byte {
+	tb.Helper()
+
+	block := make([]byte, lz4.CompressBlockBound(len(data)))
+	n, err := lz4.CompressBlock(data, block, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return block[:n]
+}
+
+// compressedBody returns the data compressed as a stream that names the
+// compression type holds it.
+func compressedBody(tb testing.TB, compression CompressionType, data []byte) []byte {
+	tb.Helper()
+
+	if compression == CompressionTypeLZ4 {
+		return lz4Block(tb, data)
+	}
+	return deflate(tb, data)
+}
+
+// compressedPart returns a part that holds the data compressed.
+func compressedPart(tb testing.TB, compression CompressionType, data []byte) []byte {
+	tb.Helper()
+
+	body := compressedBody(tb, compression, data)
+	return storagePartOf(uint32(len(body)), body) //nolint:gosec // At most storagePartSize.
+}
+
+// deflatedPart returns a part that holds the data compressed with DEFLATE.
 func deflatedPart(tb testing.TB, data []byte) []byte {
 	tb.Helper()
 
-	body := deflate(tb, data)
-	return storagePartOf(uint32(len(body)), body) //nolint:gosec // At most storagePartSize.
+	return compressedPart(tb, CompressionTypeDeflate, data)
 }
 
 // storageFramePlaintext returns a frame with the offset, length and parts as
@@ -704,7 +827,7 @@ func TestStorageCompression_InvalidFrames(t *testing.T) {
 	}
 
 	// The metadata of a stream names an algorithm, spelled as crop does.
-	for _, ct := range []CompressionType{CompressionTypeAuto, "deflate", "zstd"} {
+	for _, ct := range []CompressionType{CompressionTypeAuto, CompressionTypeLZ4HC, CompressionTypeAutoLZ4, CompressionTypeAutoLZ4HC, "deflate", "lz4", "zstd"} {
 		wire := storageInfoWire{Created: unixNano(time.Unix(0, 1)), Compression: string(ct)}
 		encoded, err := storageInfoEncMode.Marshal(&wire)
 		if err != nil {
@@ -714,6 +837,48 @@ func TestStorageCompression_InvalidFrames(t *testing.T) {
 		sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(encoded, frame(0, 120, helloPart))...)
 		if _, _, err := openStorageEvery(t, sc, sealed, nil); !errors.Is(err, errStorageInfo) {
 			t.Errorf("compression %q: opened with %v, want errStorageInfo", ct, err)
+		}
+	}
+}
+
+// TestStorageCompression_InvalidLZ4 checks that every opener rejects a part
+// that holds no LZ4 block of exactly the part's data: a match that starts
+// before the data, or data past the end of the part, would else show or
+// overwrite memory of the program.
+func TestStorageCompression_InvalidLZ4(t *testing.T) {
+	t.Parallel()
+
+	info := encodedStorageInfo(t, &StorageInfo{Created: time.Unix(0, 1), Compression: CompressionTypeLZ4})
+	// The blocks of 260 bytes of text, by the C library, and of 100 bytes: a
+	// literal, matches of 94 with offset 1, and 5 literals.
+	text, zeros := mustHex(t, storageLZ4Repeated), mustHex(t, "1f0001004b500000000000")
+	for name, tc := range map[string]struct {
+		length uint32
+		body   []byte
+		want   string
+	}{
+		"valid text":             {length: 260, body: text, want: strings.Repeat("crop storage ", 20)},
+		"valid zeros":            {length: 100, body: zeros, want: string(make([]byte, 100))},
+		"empty":                  {length: 260},
+		"cut":                    {length: 260, body: text[:len(text)-1]},
+		"cut to the match":       {length: 260, body: text[:len(text)-6]},
+		"only a token":           {length: 260, body: text[:1]},
+		"bytes after the block":  {length: 260, body: append(slices.Clone(text), 0, 0)},
+		"shorter than the data":  {length: 259, body: text},
+		"longer than the data":   {length: 261, body: text},
+		"much more data":         {length: 1000, body: lz4Block(t, make([]byte, 5_000_000))[:900]},
+		"offset 0":               {length: 100, body: mustHex(t, "1f0000004b500000000000")},
+		"offset before the data": {length: 100, body: mustHex(t, "1f0002004b500000000000")},
+		"largest offset":         {length: 100, body: mustHex(t, "1f00ffff4b500000000000")},
+		"endless match length":   {length: 1000, body: append(mustHex(t, "1f000100"), bytes.Repeat([]byte{0xff}, 900)...)},
+		"endless literal length": {length: 1000, body: bytes.Repeat([]byte{0xff}, 900)},
+		"a DEFLATE stream":       {length: 260, body: mustHex(t, storageDeflateRepeated)},
+	} {
+		sc := newStorageCipher(t, CipherTypeAES256GCM)
+		frame := storageFramePlaintext(0, tc.length, storagePartOf(uint32(len(tc.body)), tc.body)) //nolint:gosec // At most 1000.
+		opened, _, err := openStorageEvery(t, sc, sealStorageChunks(t, sc, nil, compressedStorageChunks(info, frame)...), nil)
+		if tc.want != "" && (err != nil || string(opened) != tc.want) || tc.want == "" && !errors.Is(err, errStorageFrame) {
+			t.Errorf("%s: opened %d bytes, %v, want %d", name, len(opened), err, len(tc.want))
 		}
 	}
 }
@@ -879,30 +1044,34 @@ func TestStorageCompression_ReadInvalid(t *testing.T) {
 
 // TestStorageDecompressor checks that a decompressor opens one part after the
 // other, also after one that fails, and never writes past the size of a part,
-// whatever its DEFLATE stream holds.
+// whatever it holds.
 func TestStorageDecompressor(t *testing.T) {
 	t.Parallel()
 
-	var d storageDecompressor
-	buf := make([]byte, storagePartSize)
-	for _, tc := range []struct {
+	type step struct {
 		data  []byte
 		size  int
 		valid bool
-	}{
+	}
+	steps := []step{
 		{data: textData(1000), size: 1000, valid: true},
 		{data: make([]byte, storagePartSize), size: storagePartSize, valid: true},
 		{data: bytes.Repeat([]byte{0xff}, 100_000), size: 10},
 		{data: textData(1000), size: 1001},
 		{data: textData(1000), size: 1000, valid: true},
-	} {
-		clear(buf)
-		got, err := d.open(storagePart{body: deflate(t, tc.data), size: tc.size}, buf)
-		if tc.valid && (err != nil || !bytes.Equal(got, tc.data)) || !tc.valid && !errors.Is(err, errStorageFrame) {
-			t.Errorf("opened a part of %d bytes that holds %d to %d, %v", tc.size, len(tc.data), len(got), err)
-		}
-		if !allZero(buf[min(tc.size, len(buf)):]) {
-			t.Errorf("wrote past the %d bytes of a part", tc.size)
+	}
+	for _, ct := range streamCompressionTypes {
+		d := storageDecompressor{compression: ct}
+		buf := make([]byte, storagePartSize)
+		for _, tc := range steps {
+			clear(buf)
+			got, err := d.open(storagePart{body: compressedBody(t, ct, tc.data), size: tc.size}, buf)
+			if tc.valid && (err != nil || !bytes.Equal(got, tc.data)) || !tc.valid && !errors.Is(err, errStorageFrame) {
+				t.Errorf("%s: opened a part of %d bytes that holds %d to %d, %v", ct, tc.size, len(tc.data), len(got), err)
+			}
+			if !allZero(buf[min(tc.size, len(buf)):]) {
+				t.Errorf("%s: wrote past the %d bytes of a part", ct, tc.size)
+			}
 		}
 	}
 }
@@ -993,7 +1162,15 @@ func TestStorageOffsets(t *testing.T) {
 // it had, and neither holds plaintext.
 func storageWriterCleared(sw *storageWriter, c *storageCompressor) bool {
 	return sw.compressor == nil && allZero(sw.chunk[:cap(sw.chunk)]) &&
-		allZero(c.data[:cap(c.data)]) && allZero(c.part[:cap(c.part)])
+		storageCompressorCleared(c)
+}
+
+// storageCompressorCleared returns whether the compressor holds nothing that
+// tells of its data, but for what flate holds.
+func storageCompressorCleared(c *storageCompressor) bool {
+	return allZero(c.data[:cap(c.data)]) && allZero(c.part[:cap(c.part)]) && allZero(c.check) &&
+		(c.lz4Fast == nil || reflect.ValueOf(*c.lz4Fast).IsZero()) &&
+		(c.lz4HC == nil || reflect.ValueOf(*c.lz4HC).IsZero())
 }
 
 // storageReaderCleared returns whether the reader of a compressed stream holds
@@ -1010,7 +1187,7 @@ func TestStorageCompression_Burn(t *testing.T) {
 	t.Parallel()
 
 	data := textData(1_000_000)
-	for _, compression := range []CompressionType{CompressionTypeDeflate, CompressionTypeAuto} {
+	for _, compression := range allCompressionTypes {
 		sc := newStorageCipher(t, CipherTypeAES256GCM)
 		sealed, err := sc.Seal(data, nil, &StorageInfo{Compression: compression})
 		if err != nil {
@@ -1072,34 +1249,36 @@ func TestStorageCompression_Burn(t *testing.T) {
 func TestStorageCompression_Clears(t *testing.T) {
 	t.Parallel()
 
-	sc := newStorageCipher(t, CipherTypeAES256GCM)
-	var buf bytes.Buffer
-	w, err := sc.NewWriter(&buf, nil, &StorageInfo{Compression: CompressionTypeAuto})
-	if err != nil {
-		t.Fatal(err)
-	}
-	compressor := w.(*storageWriter).compressor
-	if _, err = w.Write(textData(200_000)); err == nil {
-		err = w.Close()
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !storageWriterCleared(w.(*storageWriter), compressor) {
-		t.Error("writer keeps plaintext after Close")
-	}
-	r, err := sc.NewReader(&buf, nil)
-	if err == nil {
-		_, err = io.Copy(io.Discard, r)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !storageReaderCleared(r.(*storageReader)) {
-		t.Error("reader keeps plaintext after io.EOF")
-	}
-	if n, err := r.Read(make([]byte, 1)); n != 0 || err != io.EOF { //nolint:errorlint // Read returns io.EOF itself.
-		t.Errorf("Read after io.EOF: %d, %v", n, err)
+	for _, ct := range allCompressionTypes {
+		sc := newStorageCipher(t, CipherTypeAES256GCM)
+		var buf bytes.Buffer
+		w, err := sc.NewWriter(&buf, nil, &StorageInfo{Compression: ct})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compressor := w.(*storageWriter).compressor
+		if _, err = w.Write(textData(200_000)); err == nil {
+			err = w.Close()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !storageWriterCleared(w.(*storageWriter), compressor) {
+			t.Errorf("%s: writer keeps plaintext after Close", ct)
+		}
+		r, err := sc.NewReader(&buf, nil)
+		if err == nil {
+			_, err = io.Copy(io.Discard, r)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !storageReaderCleared(r.(*storageReader)) {
+			t.Errorf("%s: reader keeps plaintext after io.EOF", ct)
+		}
+		if n, err := r.Read(make([]byte, 1)); n != 0 || err != io.EOF { //nolint:errorlint // Read returns io.EOF itself.
+			t.Errorf("Read after io.EOF: %d, %v", n, err)
+		}
 	}
 }
 
@@ -1108,17 +1287,22 @@ func TestStorageCompression_Clears(t *testing.T) {
 func TestStorageCompression_AutoClears(t *testing.T) {
 	t.Parallel()
 
-	w, err := newStorageCipher(t, CipherTypeAES256GCM).NewWriter(io.Discard, nil, &StorageInfo{Compression: CompressionTypeAuto})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sw := w.(*storageWriter)
-	c := sw.compressor
-	if _, err := w.Write(randomData("clears", storagePartSize)); err != nil {
-		t.Fatal(err)
-	}
-	if sw.compressor != nil || !allZero(c.data[:cap(c.data)]) || !allZero(c.part[:cap(c.part)]) {
-		t.Error("writer keeps the data it judged by")
+	for _, ct := range allCompressionTypes {
+		if !ct.isAuto() {
+			continue
+		}
+		w, err := newStorageCipher(t, CipherTypeAES256GCM).NewWriter(io.Discard, nil, &StorageInfo{Compression: ct})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sw := w.(*storageWriter)
+		c := sw.compressor
+		if _, err := w.Write(randomData("clears", storagePartSize)); err != nil {
+			t.Fatal(err)
+		}
+		if sw.compressor != nil || !storageCompressorCleared(c) {
+			t.Errorf("%s: writer keeps the data it judged by", ct)
+		}
 	}
 }
 
@@ -1128,68 +1312,70 @@ func TestStorageCompression_AutoClears(t *testing.T) {
 func TestStorageCompression_OpenClears(t *testing.T) {
 	t.Parallel()
 
-	sc := newStorageCipher(t, CipherTypeAES256GCM)
-	info := encodedStorageInfo(t, &StorageInfo{Created: time.Unix(0, 1), Compression: CompressionTypeDeflate})
-	hello := storedPart([]byte("hello"))
-	full, broken := deflatedPart(t, textData(storagePartSize)), storagePartOf(2, []byte{0xff, 0xff})
-	for name, tc := range map[string]struct {
-		info   []byte
-		frames [][]byte
-		// start is the error of NewReader, all the one of Open after that, and
-		// at the one of NewReaderAt.
-		start, all, at error
-	}{
-		"valid":              {info: info, frames: [][]byte{storageFramePlaintext(0, 5, hello), storageFramePlaintext(5, 5, hello)}},
-		"invalid metadata":   {info: []byte{0xff}, frames: [][]byte{storageFramePlaintext(0, 5, hello)}, start: errStorageInfo, at: errStorageInfo},
-		"invalid frame":      {info: info, frames: [][]byte{storageFramePlaintext(1, 5, hello)}, start: errStorageFrame, at: errStorageFrame},
-		"invalid last frame": {info: info, frames: [][]byte{storageFramePlaintext(0, 5, hello), storageFramePlaintext(4, 5, hello)}, all: errStorageFrame, at: errStorageFrame},
-		"more data than the last frame says": {
-			info:   info,
-			frames: [][]byte{storageFramePlaintext(0, 5, hello), storageFramePlaintext(5, 5, hello), storageFramePlaintext(6, 1, storedPart([]byte("h")))},
-			all:    errStorageFrame,
-		},
-		"invalid part": {info: info, frames: [][]byte{storageFramePlaintext(0, storagePartSize+5, full, broken)}, all: errStorageFrame},
-	} {
-		sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(tc.info, tc.frames...)...)
-		stream, err := sc.(*storageCipher).newStream(sealed[:storageHeaderSize], nil, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		aead := stream.aead
-		opened := &recordingAEAD{AEAD: aead}
-		stream.aead = opened
-		sr := &storageReader{
-			r:         bytes.NewReader(sealed[storageHeaderSize:]),
-			cipher:    sc.(*storageCipher),
-			stream:    stream,
-			sealed:    make([]byte, storageBlockSize+1),
-			plaintext: make([]byte, 0, storageChunkSize),
-		}
-		if err := sr.start(); !errors.Is(err, tc.start) {
-			t.Fatalf("%s: start: %v, want %v", name, err, tc.start)
-		}
-		if tc.start == nil {
-			data, err := sr.readAll(sealed, nil)
-			if !errors.Is(err, tc.all) {
-				t.Fatalf("%s: readAll: %v, want %v", name, err, tc.all)
+	for _, ct := range streamCompressionTypes {
+		sc := newStorageCipher(t, CipherTypeAES256GCM)
+		info := encodedStorageInfo(t, &StorageInfo{Created: time.Unix(0, 1), Compression: ct})
+		hello := storedPart([]byte("hello"))
+		full, broken := compressedPart(t, ct, textData(storagePartSize)), storagePartOf(2, []byte{0xff, 0xff})
+		for name, tc := range map[string]struct {
+			info   []byte
+			frames [][]byte
+			// start is the error of NewReader, all the one of Open after that, and
+			// at the one of NewReaderAt.
+			start, all, at error
+		}{
+			"valid":              {info: info, frames: [][]byte{storageFramePlaintext(0, 5, hello), storageFramePlaintext(5, 5, hello)}},
+			"invalid metadata":   {info: []byte{0xff}, frames: [][]byte{storageFramePlaintext(0, 5, hello)}, start: errStorageInfo, at: errStorageInfo},
+			"invalid frame":      {info: info, frames: [][]byte{storageFramePlaintext(1, 5, hello)}, start: errStorageFrame, at: errStorageFrame},
+			"invalid last frame": {info: info, frames: [][]byte{storageFramePlaintext(0, 5, hello), storageFramePlaintext(4, 5, hello)}, all: errStorageFrame, at: errStorageFrame},
+			"more data than the last frame says": {
+				info:   info,
+				frames: [][]byte{storageFramePlaintext(0, 5, hello), storageFramePlaintext(5, 5, hello), storageFramePlaintext(6, 1, storedPart([]byte("h")))},
+				all:    errStorageFrame,
+			},
+			"invalid part": {info: info, frames: [][]byte{storageFramePlaintext(0, storagePartSize+5, full, broken)}, all: errStorageFrame},
+		} {
+			sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(tc.info, tc.frames...)...)
+			stream, err := sc.(*storageCipher).newStream(sealed[:storageHeaderSize], nil, false)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if err != nil && !allZero(data[:cap(data)]) {
-				t.Errorf("%s: Open keeps the data that it opened", name)
+			aead := stream.aead
+			opened := &recordingAEAD{AEAD: aead}
+			stream.aead = opened
+			sr := &storageReader{
+				r:         bytes.NewReader(sealed[storageHeaderSize:]),
+				cipher:    sc.(*storageCipher),
+				stream:    stream,
+				sealed:    make([]byte, storageBlockSize+1),
+				plaintext: make([]byte, 0, storageChunkSize),
 			}
-		}
-		if !storageReaderCleared(sr) || !opened.cleared(t) {
-			t.Errorf("%s: the reader keeps plaintext", name)
-		}
+			if err := sr.start(); !errors.Is(err, tc.start) {
+				t.Fatalf("%s: start: %v, want %v", name, err, tc.start)
+			}
+			if tc.start == nil {
+				data, err := sr.readAll(sealed, nil)
+				if !errors.Is(err, tc.all) {
+					t.Fatalf("%s: readAll: %v, want %v", name, err, tc.all)
+				}
+				if err != nil && !allZero(data[:cap(data)]) {
+					t.Errorf("%s: Open keeps the data that it opened", name)
+				}
+			}
+			if !storageReaderCleared(sr) || !opened.cleared(t) {
+				t.Errorf("%s: the reader keeps plaintext", name)
+			}
 
-		chunks, plaintextSize, _ := storageLayout(int64(len(sealed)))
-		opened = &recordingAEAD{AEAD: aead}
-		stream.aead = opened
-		ra := &storageReaderAt{r: bytes.NewReader(sealed), stream: stream, size: int64(len(sealed)), chunks: chunks}
-		if err := ra.start(plaintextSize); !errors.Is(err, tc.at) {
-			t.Fatalf("%s: ReaderAt: %v, want %v", name, err, tc.at)
-		}
-		if !opened.cleared(t) {
-			t.Errorf("%s: NewReaderAt keeps plaintext", name)
+			chunks, plaintextSize, _ := storageLayout(int64(len(sealed)))
+			opened = &recordingAEAD{AEAD: aead}
+			stream.aead = opened
+			ra := &storageReaderAt{r: bytes.NewReader(sealed), stream: stream, size: int64(len(sealed)), chunks: chunks}
+			if err := ra.start(plaintextSize); !errors.Is(err, tc.at) {
+				t.Fatalf("%s: ReaderAt: %v, want %v", name, err, tc.at)
+			}
+			if !opened.cleared(t) {
+				t.Errorf("%s: NewReaderAt keeps plaintext", name)
+			}
 		}
 	}
 }
@@ -1200,38 +1386,40 @@ func TestStorageCompression_OpenClears(t *testing.T) {
 func TestStorageCompression_ReadAtClears(t *testing.T) {
 	t.Parallel()
 
-	sc := newStorageCipher(t, CipherTypeAES256GCM)
-	info := encodedStorageInfo(t, &StorageInfo{Created: time.Unix(0, 1), Compression: CompressionTypeDeflate})
-	full, broken := deflatedPart(t, textData(storagePartSize)), storagePartOf(2, []byte{0xff, 0xff})
-	for name, tc := range map[string]struct {
-		frame []byte
-		size  int
-		want  error
-	}{
-		"valid":        {frame: storageFramePlaintext(0, storagePartSize, full), size: storagePartSize},
-		"invalid part": {frame: storageFramePlaintext(0, storagePartSize+5, full, broken), size: storagePartSize + 5, want: errStorageFrame},
-	} {
-		sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(info, tc.frame)...)
-		source := &recordingReaderAt{r: bytes.NewReader(sealed)}
-		ra, err := sc.NewReaderAt(source, int64(len(sealed)), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		stream := ra.(*storageReaderAt).stream
-		opened := &recordingAEAD{AEAD: stream.aead}
-		stream.aead, source.bufs = opened, nil
-		if _, err := ra.ReadAt(make([]byte, tc.size), 0); !errors.Is(err, tc.want) {
-			t.Fatalf("%s: ReadAt: %v, want %v", name, err, tc.want)
-		}
-		if !opened.cleared(t) {
-			t.Errorf("%s: ReadAt keeps the plaintext of a chunk", name)
-		}
-		if len(source.bufs) == 0 {
-			t.Fatalf("%s: ReadAt read nothing", name)
-		}
-		for _, buf := range source.bufs {
-			if !allZero(buf[:cap(buf)]) {
-				t.Errorf("%s: ReadAt keeps decompressed data", name)
+	for _, ct := range streamCompressionTypes {
+		sc := newStorageCipher(t, CipherTypeAES256GCM)
+		info := encodedStorageInfo(t, &StorageInfo{Created: time.Unix(0, 1), Compression: ct})
+		full, broken := compressedPart(t, ct, textData(storagePartSize)), storagePartOf(2, []byte{0xff, 0xff})
+		for name, tc := range map[string]struct {
+			frame []byte
+			size  int
+			want  error
+		}{
+			"valid":        {frame: storageFramePlaintext(0, storagePartSize, full), size: storagePartSize},
+			"invalid part": {frame: storageFramePlaintext(0, storagePartSize+5, full, broken), size: storagePartSize + 5, want: errStorageFrame},
+		} {
+			sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(info, tc.frame)...)
+			source := &recordingReaderAt{r: bytes.NewReader(sealed)}
+			ra, err := sc.NewReaderAt(source, int64(len(sealed)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream := ra.(*storageReaderAt).stream
+			opened := &recordingAEAD{AEAD: stream.aead}
+			stream.aead, source.bufs = opened, nil
+			if _, err := ra.ReadAt(make([]byte, tc.size), 0); !errors.Is(err, tc.want) {
+				t.Fatalf("%s: ReadAt: %v, want %v", name, err, tc.want)
+			}
+			if !opened.cleared(t) {
+				t.Errorf("%s: ReadAt keeps the plaintext of a chunk", name)
+			}
+			if len(source.bufs) == 0 {
+				t.Fatalf("%s: ReadAt read nothing", name)
+			}
+			for _, buf := range source.bufs {
+				if !allZero(buf[:cap(buf)]) {
+					t.Errorf("%s: ReadAt keeps decompressed data", name)
+				}
 			}
 		}
 	}
@@ -1304,26 +1492,31 @@ func TestStorageCompression_WriteErrors(t *testing.T) {
 		}
 	}
 
-	info := &StorageInfo{Created: time.Unix(0, 1), Compression: CompressionTypeDeflate}
 	random := randomData("errors", 400_000)
-	for _, tc := range []struct {
-		after int
-		data  []byte
-	}{
-		{after: storageHeaderSize, data: random},
-		{after: storageBlockSize, data: random},
-		{after: 3 * storageBlockSize, data: random},
-		{after: storageHeaderSize, data: random[:10]},
-		// The writer ends the chunk before it adds the next part: as there is
-		// too little room for one, and as the frame is full.
-		{after: storageHeaderSize, data: append(dataWithRoom(t, info, 100), random...)},
-		{after: storageHeaderSize, data: make([]byte, 2*storageFrameMaxData)},
-	} {
-		w, err := sc.NewWriter(&failingWriter{after: tc.after}, nil, info)
-		if err != nil {
-			t.Fatal(err)
+	for _, ct := range allCompressionTypes {
+		if ct.isAuto() {
+			continue
 		}
-		check(w, tc.data, errFailingWriter)
+		info := &StorageInfo{Created: time.Unix(0, 1), Compression: ct}
+		for _, tc := range []struct {
+			after int
+			data  []byte
+		}{
+			{after: storageHeaderSize, data: random},
+			{after: storageBlockSize, data: random},
+			{after: 3 * storageBlockSize, data: random},
+			{after: storageHeaderSize, data: random[:10]},
+			// The writer ends the chunk before it adds the next part: as there is
+			// too little room for one, and as the frame is full.
+			{after: storageHeaderSize, data: append(dataWithRoom(t, info, 100), random...)},
+			{after: storageHeaderSize, data: make([]byte, 2*storageFrameMaxData)},
+		} {
+			w, err := sc.NewWriter(&failingWriter{after: tc.after}, nil, info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(w, tc.data, errFailingWriter)
+		}
 	}
 }
 
@@ -1365,7 +1558,7 @@ func TestStorageCompression_KeyPeriods(t *testing.T) {
 	for _, ct := range allCipherTypes {
 		sc := newStorageCipher(t, ct)
 		sc.(*storageCipher).periodBits = 1
-		sealed := checkCompressed(t, sc, randomData("periods", 5*storageBlockSize), storageBlockSize)
+		sealed := checkCompressed(t, sc, CompressionTypeDeflate, randomData("periods", 5*storageBlockSize), storageBlockSize)
 		if chunks, _, _ := storageLayout(int64(len(sealed))); chunks < 5 {
 			t.Fatalf("%s: sealed %d chunks, want 5 at least", ct, chunks)
 		}
@@ -1408,42 +1601,64 @@ func TestStorageCompression_Concurrent(t *testing.T) {
 
 // TestStorageCompression_Reseal checks that sealing with the metadata that a
 // stream opened with compresses again, as the comment of
-// StorageInfo.Compression says, and that emptying the field stops that.
+// StorageInfo.Compression says, with the fast LZ4 also if the stream was sealed
+// with the other, and that emptying the field stops that.
 func TestStorageCompression_Reseal(t *testing.T) {
 	t.Parallel()
 
 	sc := newStorageCipher(t, CipherTypeAES256GCM)
 	data := textData(10_000)
-	sealed, err := sc.Seal(data, nil, &StorageInfo{Compression: CompressionTypeAuto})
-	if err != nil {
-		t.Fatal(err)
+	seal := func(info *StorageInfo) []byte {
+		t.Helper()
+
+		sealed, err := sc.Seal(data, nil, info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sealed
 	}
-	_, info, err := sc.Open(sealed, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	again, err := sc.Seal(data, nil, info)
-	if err != nil || len(again) != len(sealed) {
-		t.Errorf("sealed again to %d bytes, want %d: %v", len(again), len(sealed), err)
-	}
-	info.Compression = ""
-	if plain, err := sc.Seal(data, nil, info); err != nil || len(plain) <= len(data) {
-		t.Errorf("sealed without compression to %d bytes, %v", len(plain), err)
+	for _, ct := range allCompressionTypes {
+		sealed := seal(&StorageInfo{Compression: ct})
+		_, info, err := sc.Open(sealed, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again := len(seal(info))
+		if fast := ct != CompressionTypeLZ4HC && ct != CompressionTypeAutoLZ4HC; fast && again != len(sealed) || !fast && again <= len(sealed) {
+			t.Errorf("%s: sealed %d bytes, and again %d", ct, len(sealed), again)
+		}
+		if again := len(seal(info.withCompression(ct))); again != len(sealed) {
+			t.Errorf("%s: sealed %d bytes, and again as before %d", ct, len(sealed), again)
+		}
+		if plain := len(seal(info.withCompression(""))); plain <= len(data) {
+			t.Errorf("%s: sealed without compression to %d bytes", ct, plain)
+		}
 	}
 }
 
-// TestCompressionType checks which names are compression types.
+// TestCompressionType checks which names are compression types, which one a
+// stream names for each, and which leave the decision to the writer.
 func TestCompressionType(t *testing.T) {
 	t.Parallel()
 
-	for ct, want := range map[CompressionType]bool{
-		CompressionTypeDeflate: true,
-		CompressionTypeAuto:    true,
-		"":                     false,
-		"deflate":              false,
+	for ct, want := range map[CompressionType]struct {
+		valid    bool
+		inStream CompressionType
+		auto     bool
+	}{
+		CompressionTypeDeflate:   {valid: true, inStream: "DEFLATE"},
+		CompressionTypeAuto:      {valid: true, inStream: "DEFLATE", auto: true},
+		CompressionTypeLZ4:       {valid: true, inStream: "LZ4"},
+		CompressionTypeLZ4HC:     {valid: true, inStream: "LZ4"},
+		CompressionTypeAutoLZ4:   {valid: true, inStream: "LZ4", auto: true},
+		CompressionTypeAutoLZ4HC: {valid: true, inStream: "LZ4", auto: true},
+		"":                       {},
+		"deflate":                {inStream: "deflate"},
+		"lz4":                    {inStream: "lz4"},
+		"auto/DEFLATE":           {inStream: "auto/DEFLATE"},
 	} {
-		if ct.IsValid() != want {
-			t.Errorf("%q: IsValid %t, want %t", ct, !want, want)
+		if ct.IsValid() != want.valid || ct.inStream() != want.inStream || ct.isAuto() != want.auto {
+			t.Errorf("%q: valid %t, in a stream %q, auto %t, want %+v", ct, ct.IsValid(), ct.inStream(), ct.isAuto(), want)
 		}
 	}
 }
@@ -1456,7 +1671,7 @@ func BenchmarkStorageCompression(b *testing.B) {
 	const size, part = 4 << 20, 4096
 	for _, kind := range []string{"text", "random"} {
 		data := compressionData[kind](size)
-		for _, compression := range []CompressionType{"", CompressionTypeDeflate, CompressionTypeAuto} {
+		for _, compression := range append([]CompressionType{""}, allCompressionTypes...) {
 			name := kind + "/none"
 			if compression != "" {
 				name = kind + "/" + compression.String()

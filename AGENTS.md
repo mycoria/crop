@@ -32,7 +32,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
 | `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
 | `cipher.go` | `CipherType`: authenticated encryption (AES-256-GCM, ChaCha20-Poly1305); `SessionCipher` (numbered messages, key periods) and `StorageCipher` (data at rest: streams of chunks with metadata) |
-| `compression.go` | `CompressionType`: how a `StorageCipher` compresses the data of a stream on request (DEFLATE), in frames of parts that keep random access |
+| `compression.go` | `CompressionType`: how a `StorageCipher` compresses the data of a stream on request (DEFLATE, LZ4), in frames of parts that keep random access |
 | `sequence.go` | `SequenceChecker`: strict and windowed replay checks |
 | `allow.go` | the process-wide allow list: `SetAllowedSuites`, `AddAllowedSuites`, `SetAllowedAlgorithms`, `AddAllowedAlgorithms`, `DefaultAllowedSuites`; `checkAllowed` |
 | `storage.go` | `StoredKey`: text, CBOR and JSON key encodings |
@@ -55,7 +55,7 @@ published vectors that the tests read, such as RFC 10073's.
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
 | `just lint` | golangci-lint, in the version pinned in `tools/go.mod` |
-| `just cover` | Tests with the race detector; fails below the coverage floor in `scripts/coverage.sh` |
+| `just cover` | Tests with the race detector, and without assembly; fails below the coverage floor in `scripts/coverage.sh` |
 | `just fuzz` | Every fuzz target for 10s (`FUZZTIME=1m just fuzz` for longer) |
 | `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod` |
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
@@ -174,12 +174,14 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   - add its constant to the family's type, `IsValid` and `New` — for key pairs also to
     `AllKeyPairTypes` and `LoadKeyPair`, for hybrid KEMs also to `NewResponder` and
     `newHybridKEMKeyExchange`, for ciphers to `newAEAD`, `nonceInMessage` and
-    `sessionPeriodBits` instead of `New`; implement the interface, including `Burn`, and
-    `Format` through `formatSecretHolder`;
+    `sessionPeriodBits` instead of `New`, for compression types to `inStream`, `isAuto`,
+    `newStorageCompressor` and `storageDecompressor.open`; implement the interface, including
+    `Burn`, and `Format` through `formatSecretHolder`;
   - add it to the lists that drive the shared tests and fuzz targets, or it silently skips
     them: `AllKeyPairTypes` for key pairs, and in the tests `allKeyExchangeTypes`,
     `hybridKEMTypes` for hybrid KEMs, `allKeyMakers`, `allChallengeTypes`, `allCipherTypes`,
-    `compositeKeyPairTypes` for composite key pairs, and `allAuthCodeTypes` and
+    `compositeKeyPairTypes` for composite key pairs, `allCompressionTypes` and, if a stream
+    names it, `streamCompressionTypes` for compression types, and `allAuthCodeTypes` and
     `typedParties` for MACs — whose keys must also fit `macDerivedKeySize`. The fuzz
     targets loop over these lists; a new one does too, rather than naming a type. The
     tests' `TestMain` allows every algorithm in these lists, and the allow list tests

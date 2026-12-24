@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/flate"
+	"github.com/pierrec/lz4/v4"
 )
 
 // CompressionType identifies how a StorageCipher compresses the data of a
@@ -37,9 +38,16 @@ import (
 //	DEFLATE  source code      28%      170 MB/s    440 MB/s   150 µs
 //	DEFLATE  JSON             10%      490 MB/s   1200 MB/s
 //	DEFLATE  programs         42%      120 MB/s    360 MB/s
-//	DEFLATE  random          100%     2000 MB/s   as empty
-//	auto     compressible    as DEFLATE
-//	auto     random          as empty
+//	LZ4      source code      43%      360 MB/s   as empty     25 µs
+//	LZ4      JSON             16%     1300 MB/s   as empty
+//	LZ4      programs         57%      310 MB/s   as empty
+//	LZ4-HC   source code      36%      120 MB/s   as empty     25 µs
+//	LZ4-HC   JSON             13%      200 MB/s   as empty
+//	LZ4-HC   programs         51%       55 MB/s   as empty
+//	each     random          100%     2000 MB/s   as empty
+//
+// The auto types seal and open data that compresses as the type that they
+// choose does, and random data as without compression.
 //
 // The numbers are from an ARM processor, and vary with the processor and the
 // data. BenchmarkStorageCompression measures made-up text and random data.
@@ -59,15 +67,16 @@ const (
 	//     compression, a reader 100 KiB, and a call of ReadAt 40 KiB.
 	//   - On amd64, arm64, ppc64le and riscv64, the compressor accesses memory
 	//     without bounds checks, through unsafe, unless the program is built
-	//     with the tag nounsafe or purego. The decompressor of the version in
-	//     go.mod does not.
+	//     with the tag nounsafe, or with purego, which the FIPS 140-3 mode of
+	//     Go refuses. The decompressor of the version in go.mod does not.
 	CompressionTypeDeflate CompressionType = "DEFLATE"
 	// CompressionTypeAuto compresses the data with DEFLATE, but only if that
 	// pays: it compresses the first 64 KiB of the data, or all of it if it is
-	// shorter, and goes on if they shrink by 5% or more. The 20 bytes that the
-	// compression adds to the metadata and the 16 of the headers count too, so
-	// that short data has to shrink by more. A stream names what became of it,
-	// DEFLATE or no compression, and never this type.
+	// shorter, and goes on if they shrink by 5% or more. The bytes that naming
+	// the compression adds to the metadata, 20 for DEFLATE and 16 for LZ4, and
+	// the 16 of the headers count too, so that short data has to shrink by
+	// more. A stream names what became of it, DEFLATE or no compression, and
+	// never this type.
 	//
 	//   - It suits data of unknown kind, such as the files of a backup: what
 	//     does not compress is sealed and opened at about the speed of a
@@ -75,12 +84,55 @@ const (
 	//   - It misjudges data whose start is unlike the rest, such as an archive
 	//     that starts with a long table of contents.
 	CompressionTypeAuto CompressionType = "auto"
+	// CompressionTypeLZ4 compresses the data with LZ4, in its block format, by
+	// the fast compressor of github.com/pierrec/lz4.
+	//
+	//   - It suits data that is read often, or in small pieces, and data that
+	//     is written faster than DEFLATE compresses.
+	//   - It opens at about the speed of a stream without compression, but
+	//     compresses less than DEFLATE: it shortens only what repeats, and so
+	//     gains nothing on keys in hex or base64, which DEFLATE makes a quarter
+	//     smaller.
+	//   - It gains nothing on data that is compressed already, either, which it
+	//     stores as DEFLATE does.
+	//   - A writer takes about 300 KiB of memory more than without
+	//     compression, a reader 64 KiB, and a call of ReadAt nothing.
+	//   - The writer decompresses what it compressed, and stores the data as it
+	//     is if that is not what came out, so that an error of the compressor
+	//     loses no data.
+	//   - On amd64, arm64 and arm, the decompressor is written in assembly,
+	//     without the bounds checks of Go, and on amd64 and arm64, the fast
+	//     compressor reads the data without them, through unsafe, unless the
+	//     program is built with the tag noasm, or with purego, which the FIPS
+	//     140-3 mode of Go refuses.
+	CompressionTypeLZ4 CompressionType = "LZ4"
+	// CompressionTypeLZ4HC compresses the data with LZ4 too, but by the
+	// high-compression compressor of github.com/pierrec/lz4, at level 9.
+	//
+	//   - It suits data that is written once and read often: it takes less
+	//     room than with CompressionTypeLZ4 and opens as fast, but it seals
+	//     slower than with DEFLATE.
+	//   - A stream names CompressionTypeLZ4, as readers need not know which
+	//     compressor made it. Sealing with the metadata of an opened stream
+	//     therefore compresses with the fast one: set this type again.
+	//   - A writer takes about 450 KiB of memory more than without compression.
+	//   - The other attributes are those of CompressionTypeLZ4.
+	CompressionTypeLZ4HC CompressionType = "LZ4-HC"
+	// CompressionTypeAutoLZ4 compresses the data as CompressionTypeLZ4 does,
+	// but only if that pays, which it decides as CompressionTypeAuto does. A
+	// stream names CompressionTypeLZ4 or no compression.
+	CompressionTypeAutoLZ4 CompressionType = "auto/LZ4"
+	// CompressionTypeAutoLZ4HC compresses the data as CompressionTypeLZ4HC
+	// does, but only if that pays, which it decides as CompressionTypeAuto
+	// does. A stream names CompressionTypeLZ4 or no compression.
+	CompressionTypeAutoLZ4HC CompressionType = "auto/LZ4-HC"
 )
 
 // IsValid returns whether this compression type is supported.
 func (ct CompressionType) IsValid() bool {
 	switch ct {
-	case CompressionTypeDeflate, CompressionTypeAuto:
+	case CompressionTypeDeflate, CompressionTypeAuto,
+		CompressionTypeLZ4, CompressionTypeLZ4HC, CompressionTypeAutoLZ4, CompressionTypeAutoLZ4HC:
 		return true
 	}
 	return false
@@ -88,6 +140,23 @@ func (ct CompressionType) IsValid() bool {
 
 func (ct CompressionType) String() string {
 	return string(ct)
+}
+
+// inStream returns the type that a stream names whose data was compressed as
+// this type asks for: the one that tells readers how to decompress it.
+func (ct CompressionType) inStream() CompressionType {
+	switch ct {
+	case CompressionTypeDeflate, CompressionTypeAuto:
+		return CompressionTypeDeflate
+	case CompressionTypeLZ4, CompressionTypeLZ4HC, CompressionTypeAutoLZ4, CompressionTypeAutoLZ4HC:
+		return CompressionTypeLZ4
+	}
+	return ct
+}
+
+// isAuto returns whether the writer decides on compression by the data.
+func (ct CompressionType) isAuto() bool {
+	return ct == CompressionTypeAuto || ct == CompressionTypeAutoLZ4 || ct == CompressionTypeAutoLZ4HC
 }
 
 const (
@@ -113,9 +182,9 @@ const (
 	// as should fit into what is left of a chunk, before it takes only as much
 	// as is sure to fit.
 	storageFitTries = 4
-	// storageFlateLevel is the level that the writer compresses with. It is
-	// not part of the format: a reader decompresses the output of every level
-	// alike.
+	// storageFlateLevel is the level that the writer compresses with DEFLATE.
+	// It is not part of the format: a reader decompresses the output of every
+	// level alike.
 	storageFlateLevel = 6
 	// storageGuesses is how many chunks ReadAt opens at a guess to find an
 	// offset before it halves what is left, so that very uneven data cannot
@@ -215,7 +284,15 @@ func splitStorageFrame(plaintext []byte, index int64, last bool) (storageFrame, 
 // storageCompressor compresses the data of a storage writer into the parts of
 // frames.
 type storageCompressor struct {
-	w *flate.Writer
+	// flate compresses with DEFLATE. For LZ4, it is nil, lz4 compresses a
+	// block with either lz4Fast or lz4HC, and check holds what that
+	// decompresses to. Their tables hold a hash of the data at almost every
+	// position, from which most of the last part can be reconstructed.
+	flate   *flate.Writer
+	lz4     func(src, dst []byte) (int, error)
+	lz4Fast *lz4.Compressor
+	lz4HC   *lz4.CompressorHC
+	check   []byte
 	// info is the encoded metadata that names the compression, and infoGrowth
 	// how much longer that makes it. judging is whether the writer has yet to
 	// decide on compression: until then, its chunk holds the shorter metadata.
@@ -235,17 +312,29 @@ type storageCompressor struct {
 }
 
 // newStorageCompressor returns the compressor of a writer that compresses its
-// stream, or with judging, that decides on it by the first part.
-func newStorageCompressor(info []byte, infoGrowth int, judging bool) *storageCompressor {
-	w, _ := flate.NewWriter(io.Discard, storageFlateLevel) // Fails only for an invalid level.
-	return &storageCompressor{
-		w:          w,
+// stream as the type asks for.
+func newStorageCompressor(ct CompressionType, info []byte, infoGrowth int) *storageCompressor {
+	c := &storageCompressor{
 		info:       info,
 		infoGrowth: infoGrowth,
-		judging:    judging,
+		judging:    ct.isAuto(),
 		data:       make([]byte, 0, storagePartSize),
 		part:       make([]byte, 0, storagePartHeaderSize+storagePartSize),
 	}
+	switch ct {
+	case CompressionTypeLZ4, CompressionTypeAutoLZ4:
+		c.lz4Fast = new(lz4.Compressor)
+		c.lz4 = c.lz4Fast.CompressBlock
+	case CompressionTypeLZ4HC, CompressionTypeAutoLZ4HC:
+		c.lz4HC = &lz4.CompressorHC{Level: lz4.Level9}
+		c.lz4 = c.lz4HC.CompressBlock
+	default:
+		c.flate, _ = flate.NewWriter(io.Discard, storageFlateLevel) // Fails only for an invalid level.
+	}
+	if c.lz4 != nil {
+		c.check = make([]byte, storagePartSize)
+	}
+	return c
 }
 
 // Write appends what flate writes to the part, and fails once the part is not
@@ -263,18 +352,45 @@ func (c *storageCompressor) Write(p []byte) (int, error) {
 func (c *storageCompressor) pack(n int) bool {
 	c.part = append(c.part[:0], make([]byte, storagePartHeaderSize)...)
 	c.limit = storagePartHeaderSize + n - 1
-	c.w.Reset(c)
-	_, err := c.w.Write(c.data[:n])
-	if err == nil {
-		err = c.w.Close()
+	var smaller bool
+	if c.lz4 != nil {
+		smaller = c.packLZ4(c.data[:n])
+	} else {
+		smaller = c.packFlate(c.data[:n])
 	}
-	if err != nil {
-		// flate fails only if Write does.
+	if !smaller {
 		c.store(n)
 		return true
 	}
 	binary.BigEndian.PutUint32(c.part, uint32(len(c.part)-storagePartHeaderSize)) //nolint:gosec // At most storagePartSize.
 	return false
+}
+
+// packFlate appends the data to the part, compressed with DEFLATE, or returns
+// false if that is not smaller.
+func (c *storageCompressor) packFlate(data []byte) bool {
+	c.flate.Reset(c)
+	_, err := c.flate.Write(data)
+	if err == nil {
+		err = c.flate.Close()
+	}
+	return err == nil // flate fails only if Write does.
+}
+
+// packLZ4 appends the data to the part, compressed with LZ4, or returns false
+// if that is not smaller. It also returns false if the block does not
+// decompress to the data, as the data would be lost otherwise.
+func (c *storageCompressor) packLZ4(data []byte) bool {
+	if len(data) == 0 {
+		return false // Only a writer that judges an empty stream packs nothing.
+	}
+	size, err := c.lz4(data, c.part[len(c.part):c.limit])
+	if err != nil {
+		return false // The block does not fit. The compressor may also return 0.
+	}
+	c.part = c.part[:len(c.part)+size]
+	n, err := lz4.UncompressBlock(c.part[storagePartHeaderSize:], c.check[:len(data)])
+	return err == nil && bytes.Equal(c.check[:n], data)
 }
 
 // store makes a part that holds the first n bytes of the data as they are.
@@ -291,10 +407,18 @@ func (c *storageCompressor) worthwhile() bool {
 	return size*100 <= len(c.data)*95
 }
 
-// clear clears the data that the compressor holds, but for what flate does.
+// clear clears the data that the compressor holds, but for what flate does. It
+// ends the compressor.
 func (c *storageCompressor) clear() {
 	clear(c.data[:cap(c.data)])
 	clear(c.part[:cap(c.part)])
+	clear(c.check)
+	if c.lz4Fast != nil {
+		*c.lz4Fast = lz4.Compressor{}
+	}
+	if c.lz4HC != nil {
+		*c.lz4HC = lz4.CompressorHC{}
+	}
 }
 
 // compress takes data for the next part, at most as much as that holds, and
@@ -404,6 +528,8 @@ func (sw *storageWriter) dropCompressor() {
 
 // storageDecompressor decompresses one part after the other.
 type storageDecompressor struct {
+	// compression is the type that the stream names.
+	compression CompressionType
 	// r decompresses what body reads. Reusing the one keeps no more than its
 	// window of the data in memory.
 	r    io.ReadCloser
@@ -416,6 +542,14 @@ func (d *storageDecompressor) open(part storagePart, buf []byte) ([]byte, error)
 	if part.stored {
 		return part.body, nil
 	}
+	data := buf[:part.size]
+	if d.compression == CompressionTypeLZ4 {
+		// The block must hold the part's data exactly.
+		if n, err := lz4.UncompressBlock(part.body, data); err != nil || n != part.size {
+			return nil, errStorageFrame
+		}
+		return data, nil
+	}
 	d.body.Reset(part.body)
 	if d.r == nil {
 		// flate reads nothing past the end of the DEFLATE stream from a
@@ -426,7 +560,6 @@ func (d *storageDecompressor) open(part storagePart, buf []byte) ([]byte, error)
 	}
 	// The DEFLATE stream must hold the part's data exactly, and fill the part.
 	// Never decompress past that, whatever it holds.
-	data := buf[:part.size]
 	if _, err := io.ReadFull(d.r, data); err != nil {
 		return nil, errStorageFrame
 	}
@@ -601,7 +734,7 @@ func (ra *storageReaderAt) readCompressedAt(p []byte, off int64) (int, error) {
 	defer clear(sealedBuf)
 
 	// Each call has its own decompressor, as calls may be concurrent.
-	var d storageDecompressor
+	d := storageDecompressor{compression: ra.info.compression()}
 	n := 0
 	for pos := off; n < len(p) && pos < ra.dataSize; {
 		frame, err := ra.findFrame(pos, sealedBuf, plaintextBuf)

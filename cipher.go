@@ -947,11 +947,12 @@ func (s *sessionCipher) Burn() {
 // the frame of a stream without data holds none, and no part. Every part holds
 // 64 KiB of the data, but the frame's last, which holds the rest of it. Each is
 // compressed on its own, so that a reader decompresses only the parts it needs:
-// body is a DEFLATE stream that is smaller than the data, or the data as it is,
-// and size is the size of body, plus 2³¹ if it is the data as it is. All
-// numbers are big-endian. The writer puts as many parts into a frame as fit,
-// and zero bytes fill the block, so that every block but the last is still
-// 64 KiB; the last chunk has no padding.
+// body is a DEFLATE stream or an LZ4 block, as the metadata's Compression says,
+// that is smaller than the data, or the data as it is, and size is the size of
+// body, plus 2³¹ if it is the data as it is. All numbers are big-endian. The
+// writer puts as many parts into a frame as fit, and zero bytes fill the block,
+// so that every block but the last is still 64 KiB; the last chunk has no
+// padding.
 //
 // Its methods are safe for concurrent use. The writers and readers that it
 // makes are not, but for the StorageReaderAt.
@@ -985,10 +986,11 @@ type StorageCipher interface {
 	// chunk of it, which is only released for garbage collection. Don't Close
 	// a writer to abandon its stream: that completes a stream of the data
 	// written so far. If the metadata's Compression asks for it, the writer
-	// compresses the data, and holds up to 128 KiB more of it, as it is or
-	// compressed, which it clears likewise; but the compressor holds hundreds
-	// of KiB of the data, also after Close, which crop cannot clear, and which
-	// are only released for garbage collection. It fails for metadata that
+	// compresses the data, and holds up to 192 KiB more of it, as it is or
+	// compressed, which it clears likewise, with what the compressor of LZ4
+	// remembers of it; but that of DEFLATE holds hundreds of KiB of the data,
+	// also after Close, which crop cannot clear, and which are only released
+	// for garbage collection. It fails for metadata that
 	// StorageInfo does not allow, and with ErrBurned after Burn, and so does
 	// every later call of the writer, whatever it returned before, but Close of
 	// a closed writer, as Burn cannot undo a complete stream.
@@ -1006,8 +1008,8 @@ type StorageCipher interface {
 	// are only released for garbage collection. The reader decompresses the
 	// data of a compressed stream, once it authenticated the chunk that holds
 	// it, and returns none of a part before all of the part decompressed; the
-	// decompressor then holds up to 32 KiB of the data, which crop cannot
-	// clear, and which is only released likewise. Every stream it rejects
+	// decompressor of DEFLATE then holds up to 32 KiB of the data, which crop
+	// cannot clear, and which is only released likewise. Every stream it rejects
 	// returns ErrDecryptionFailed, also from Read, whose errors are final but
 	// for Burn: it fails with ErrBurned after Burn, and so does every later
 	// Read, whatever error it returned before.
@@ -1028,8 +1030,8 @@ type StorageCipher interface {
 	// follows one it read. The reader remembers where the chunks it opened
 	// start, in up to 64 KiB. ReadAt decompresses all of each part that holds
 	// some of the range, 64 KiB for one byte: read a whole stream with
-	// NewReader instead. The decompressor holds up to 32 KiB of what each call
-	// read, which crop cannot clear.
+	// NewReader instead. The decompressor of DEFLATE holds up to 32 KiB of what
+	// each call read, which crop cannot clear.
 	//
 	// ReadAt sees only what it reads: whoever has the key could seal a
 	// compressed stream whose chunks contradict each other or its Size, or do
@@ -1042,8 +1044,8 @@ type StorageCipher interface {
 	// methods, and every later call of the writers and readers it made, fail
 	// with ErrBurned, but Close of a closed writer, which cannot fail. Go
 	// cannot wipe the key schedules of the AEADs of the streams it made, nor
-	// the data that the compressors and decompressors of its streams hold,
-	// which are only released for garbage collection.
+	// the data that the compressors and decompressors of DEFLATE hold, which
+	// are only released for garbage collection.
 	Burn()
 }
 
@@ -1101,12 +1103,13 @@ type StorageInfo struct {
 	// Compression is how Seal and NewWriter compress the data; empty is not
 	// at all. Read at CompressionType what the size of a compressed stream
 	// reveals before you set it. In the metadata of a stream it is
-	// CompressionTypeDeflate or empty, also if its sealer left the choice to
-	// CompressionTypeAuto; the readers decompress the data by it. Sealing with
-	// the metadata that a stream opened with compresses again as that stream:
-	// empty the field first if the size of the new one must not show how well
-	// its data compresses. With compression, the metadata's encoding takes at
-	// most 65 204 bytes.
+	// CompressionTypeDeflate, CompressionTypeLZ4 or empty, whichever type its
+	// sealer asked for; the readers decompress the data by it. Sealing with
+	// the metadata that a stream opened with compresses again: empty the field
+	// first if the size of the new one must not show how well its data
+	// compresses, and set it for CompressionTypeLZ4HC, which streams do not
+	// name. With compression, the metadata's encoding takes at most 65 204
+	// bytes.
 	Compression CompressionType
 }
 
@@ -1121,7 +1124,7 @@ type storageInfoWire struct {
 	Digest   []byte            `cbor:"digest,omitempty"`
 	Custom   map[string]string `cbor:"custom,omitempty"`
 	// Compression is the CompressionType that a stream's data is compressed
-	// with, never CompressionTypeAuto.
+	// with, as inStream returns it.
 	Compression string `cbor:"compression,omitempty"`
 }
 
@@ -1298,7 +1301,7 @@ func decodeStorageInfo(encoded []byte) (*StorageInfo, error) {
 	if wire.Modified != nil {
 		info.Modified = time.Unix(0, *wire.Modified).UTC()
 	}
-	if info.check() != nil || info.Compression == CompressionTypeAuto || len(encoded) > info.maxSize() {
+	if info.check() != nil || info.Compression != info.Compression.inStream() || len(encoded) > info.maxSize() {
 		return nil, errStorageInfo
 	}
 	// Refuse other encodings of the same metadata, so that each has one.
@@ -1771,7 +1774,7 @@ func (s *storageCipher) NewWriter(w io.Writer, additionalData []byte, info *Stor
 	if err != nil {
 		return nil, err
 	}
-	encoded, err := encodeStorageInfo(info.withCompression(CompressionTypeDeflate), now)
+	encoded, err := encodeStorageInfo(info.withCompression(info.Compression.inStream()), now)
 	if err != nil {
 		return nil, err
 	}
@@ -1779,7 +1782,7 @@ func (s *storageCipher) NewWriter(w io.Writer, additionalData []byte, info *Stor
 	if err != nil {
 		return nil, err
 	}
-	sw.compressor = newStorageCompressor(encoded, len(encoded)-len(plain), info.Compression == CompressionTypeAuto)
+	sw.compressor = newStorageCompressor(info.Compression, encoded, len(encoded)-len(plain))
 	if !sw.compressor.judging {
 		sw.startCompressing()
 	}
@@ -2003,6 +2006,7 @@ func (sr *storageReader) start() error {
 	}
 	if sr.info.compression() != "" {
 		sr.part = make([]byte, storagePartSize)
+		sr.decompressor.compression = sr.info.compression()
 		sr.startFrame()
 		if sr.err != nil && sr.err != io.EOF { //nolint:errorlint // next sets io.EOF itself.
 			return sr.err
