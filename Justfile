@@ -8,11 +8,12 @@ export GOWORK := "off"
 default:
     @just --list
 
-# Check the golangci-lint config, as CI does, then lint with the version pinned in tools/go.mod
+# Check the golangci-lint config, as CI does, then lint with the version pinned in tools/go.mod, also the build with Go's runtime/secret experiment
 lint:
     @echo "Running golangci-lint..."
     @go tool -modfile=tools/go.mod golangci-lint config verify
     @go tool -modfile=tools/go.mod golangci-lint run --timeout=5m
+    @GOEXPERIMENT=runtimesecret go tool -modfile=tools/go.mod golangci-lint run --timeout=5m
 
 # Run tests
 test:
@@ -28,6 +29,10 @@ test-coverage:
     @COVERAGE_MIN=0 sh scripts/coverage.sh
     @go tool cover -html=coverage.out -o coverage.html
     @echo "Coverage report generated: coverage.html"
+
+# Run the tests with Go's runtime/secret experiment, with which crop erases what making keys leaves in memory
+test-secret:
+    @GOEXPERIMENT=runtimesecret go test ./...
 
 # Run every fuzz target briefly (override the time per target with FUZZTIME=30s)
 fuzz:
@@ -61,6 +66,6 @@ clean:
     @echo "Cleaning..."
     @rm -f coverage.out coverage.html
 
-# Run everything CI runs, without changing files: lint (with the format check), tests, fuzzing, vulnerability scan and module checks
-check: lint cover fuzz vuln modules
+# Run everything CI runs, without changing files: lint (with the format check), tests, tests with the runtime/secret experiment, fuzzing, vulnerability scan and module checks
+check: lint cover test-secret fuzz vuln modules
     @echo "All checks passed!"

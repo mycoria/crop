@@ -38,6 +38,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `allow.go` | the process-wide allow list: `SetAllowedSuites`, `AddAllowedSuites`, `SetAllowedAlgorithms`, `AddAllowedAlgorithms`, `DefaultAllowedSuites`; `checkAllowed` |
 | `storage.go` | `StoredKey`: text, CBOR and JSON key encodings |
 | `secret.go`, `errors.go` | random secrets and helpers; sentinel errors |
+| `secret_do.go`, `secret_do_off.go` | `secretDo`, in which crop makes keys: runtime/secret's `Do` when built with `GOEXPERIMENT=runtimesecret`, else a plain call |
 | `doc.go` | package documentation: what CROP guarantees, what callers must do, what `Burn` wipes |
 
 Tests beyond the per-file ones: `helpers_test.go` (shared helpers), `vectors_test.go`
@@ -53,11 +54,12 @@ published vectors that the tests read, such as RFC 10073's.
 
 | Command | What it does |
 |---|---|
-| `just check` | Everything CI runs: lint (including the format check), tests with race detector and coverage floor, fuzz smoke test, vulnerability scan, module checks |
+| `just check` | Everything CI runs: lint (including the format check), tests with race detector and coverage floor, tests with the runtime/secret experiment, fuzz smoke test, vulnerability scan, module checks |
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
-| `just lint` | golangci-lint, in the version pinned in `tools/go.mod` |
+| `just lint` | golangci-lint, in the version pinned in `tools/go.mod`, also on the build with `GOEXPERIMENT=runtimesecret` |
 | `just cover` | Tests with the race detector, and without assembly; fails below the coverage floor in `scripts/coverage.sh` |
+| `just test-secret` | Tests with `GOEXPERIMENT=runtimesecret`, the only run of `TestSecretDoErases` |
 | `just fuzz` | Every fuzz target for 10s (`FUZZTIME=1m just fuzz` for longer) |
 | `just vuln` | govulncheck, in the version pinned in `tools/govulncheck/go.mod` |
 | `just modules` | Every `go.mod`/`go.sum` is tidy and the module cache matches `go.sum` |
@@ -140,10 +142,21 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   `ErrBurned` — and its doc comment says exactly what it can wipe, as Go cannot guarantee
   wiping every copy. Guard burnable state with the type's mutex, so that `Burn` never races a
   use.
+- **Make keys inside `secretDo`**, so that a build with `GOEXPERIMENT=runtimesecret` erases what
+  making them leaves in memory: a new function that generates, loads, agrees on or derives
+  keys, or keys a MAC handler or a cipher's key period, runs its body in `secretDo` and gets a
+  case in `TestSecretDoErases`. Per-message work, such as signing, MACs and sealing, stays
+  outside.
 - **Never put secrets into errors, logs or `String` methods.** Every type that holds secrets
   has a `Format` method that writes only its type and algorithm, through
   `formatSecretHolder`, as fmt would otherwise print its fields; `TestTypesFormat` fails
   for a new type without one or a reason in `formatExempt`.
+- **Hold secrets behind pointers.** In an unexported field of another struct, fmt calls no
+  `Format` method: it prints the fields, and with a verb such as `%s` it follows one pointer,
+  but prints the next as an address. So a type that callers hold through a pointer keeps its
+  keys, key material, nonces and plaintext behind one more pointer of its own, and a type
+  that callers hold by value, such as `StoredKey`, `CompositeKeyPair` or `ValueHasher`,
+  behind two. `TestFormatHidesSecrets` prints every type in `secretHolders` in such a field.
 
 ### Compatibility and wire formats
 

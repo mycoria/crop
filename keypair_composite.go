@@ -151,18 +151,31 @@ type compositeKeys struct {
 
 	mldsaPriv *mldsa.PrivateKey
 	mldsaPub  *mldsa.PublicKey
-	edPriv    ed25519.PrivateKey
 	edPub     ed25519.PublicKey
 	ecPriv    *ecdsa.PrivateKey
 	ecPub     *ecdsa.PublicKey
+	// secrets holds the private keys that are not behind a pointer already,
+	// behind one, so that fmt prints only its address where it calls no
+	// Format method, also for a copy of a CompositeKeyPair (see the package
+	// documentation). It is nil for a public key and after Burn.
+	secrets *compositeSecrets
 
-	// privKey and pubKey are the RFC 10073 encodings of the keys, owned by
-	// the key pair. privKey is nil for a public key.
-	privKey []byte
-	pubKey  []byte
+	// pubKey is the RFC 10073 encoding of the public key, owned by the key
+	// pair.
+	pubKey []byte
 
 	// burned makes Sign, Verify and Export fail with ErrBurned after Burn.
 	burned bool
+}
+
+// compositeSecrets holds the private keys of a composite key pair that are
+// slices.
+type compositeSecrets struct {
+	// edPriv is the Ed25519 private key, nil for the ECDSA type.
+	edPriv ed25519.PrivateKey
+	// privKey is the RFC 10073 encoding of the private key, owned by the key
+	// pair.
+	privKey []byte
 }
 
 // newCompositeKeyPair generates a composite key pair of the type: random
@@ -218,6 +231,7 @@ func loadCompositePrivateKey(kpType KeyPairType, privKey []byte) (KeyPair, error
 	// rejected key leaves an expanded ML-DSA private key behind, which cannot
 	// be cleared.
 	keys := &compositeKeys{kpType: kpType}
+	var edPriv ed25519.PrivateKey
 	var err error
 	switch kpType {
 	case KeyPairTypeMLDSA87ECDSAP521:
@@ -250,8 +264,8 @@ func loadCompositePrivateKey(kpType KeyPairType, privKey []byte) (KeyPair, error
 		}
 		// The size check above makes classical a 32-byte seed, for which
 		// NewKeyFromSeed does not panic; Public copies the derived public key.
-		keys.edPriv = ed25519.NewKeyFromSeed(classical)
-		keys.edPub = keys.edPriv.Public().(ed25519.PublicKey)
+		edPriv = ed25519.NewKeyFromSeed(classical)
+		keys.edPub = edPriv.Public().(ed25519.PublicKey)
 	}
 
 	// The seed has the right size, which is all NewPrivateKey checks, so it
@@ -260,7 +274,7 @@ func loadCompositePrivateKey(kpType KeyPairType, privKey []byte) (KeyPair, error
 	// PublicKey derives the public key from it.
 	keys.mldsaPriv, err = mldsa.NewPrivateKey(params.mldsa, seed)
 	if err != nil {
-		clear(keys.edPriv)
+		clear(edPriv)
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
 	keys.mldsaPub = keys.mldsaPriv.PublicKey()
@@ -268,7 +282,7 @@ func loadCompositePrivateKey(kpType KeyPairType, privKey []byte) (KeyPair, error
 	// Copy the encoded key only once it is valid, so that no error path leaves
 	// an uncleared copy of it behind. The ML-DSA and ECDSA keys cannot be
 	// cleared on any path.
-	keys.privKey = bytes.Clone(privKey)
+	keys.secrets = &compositeSecrets{edPriv: edPriv, privKey: bytes.Clone(privKey)}
 	keys.pubKey = keys.encodePublicKey()
 	return &CompositeKeyPair{keys: keys}, nil
 }
@@ -449,7 +463,7 @@ func (ckp *CompositeKeyPair) HasPrivate() bool {
 	keys.lock.RLock()
 	defer keys.lock.RUnlock()
 
-	return keys.privKey != nil
+	return keys.secrets != nil
 }
 
 // ToPublic returns a key pair that holds only the public key. It does not
@@ -495,7 +509,7 @@ func (ckp *CompositeKeyPair) Sign(data []byte) ([]byte, error) {
 	switch {
 	case keys.burned:
 		return nil, ErrBurned
-	case keys.privKey == nil:
+	case keys.secrets == nil:
 		return nil, ErrNoPrivateKey
 	}
 
@@ -523,7 +537,7 @@ func (ckp *CompositeKeyPair) Sign(data []byte) ([]byte, error) {
 	default:
 		// edPriv is NewKeyFromSeed's 64-byte key, consistent by construction,
 		// for which Sign does not panic.
-		classicalSig = ed25519.Sign(keys.edPriv, msg)
+		classicalSig = ed25519.Sign(keys.secrets.edPriv, msg)
 	}
 	return slices.Concat(mldsaSig, classicalSig), nil
 }
@@ -646,10 +660,10 @@ func (ckp *CompositeKeyPair) Export() (*StoredKey, error) {
 		return nil, ErrBurned
 	}
 	// Copy the key, so that the stored key does not change with the key pair.
-	if keys.privKey != nil {
-		return &StoredKey{Type: string(keys.kpType), IsPrivate: true, Key: bytes.Clone(keys.privKey)}, nil
+	if keys.secrets != nil {
+		return newStoredKey(string(keys.kpType), true, bytes.Clone(keys.secrets.privKey)), nil
 	}
-	return &StoredKey{Type: string(keys.kpType), Key: bytes.Clone(keys.pubKey)}, nil
+	return newStoredKey(string(keys.kpType), false, bytes.Clone(keys.pubKey)), nil
 }
 
 // Burn makes the key pair unusable: Sign, Verify and Export fail with
@@ -668,11 +682,13 @@ func (ckp *CompositeKeyPair) Burn() {
 	keys.lock.Lock()
 	defer keys.lock.Unlock()
 
-	clear(keys.privKey)
-	clear(keys.edPriv)
-	keys.privKey, keys.pubKey = nil, nil
+	if keys.secrets != nil {
+		clear(keys.secrets.privKey)
+		clear(keys.secrets.edPriv)
+	}
+	keys.secrets, keys.pubKey = nil, nil
 	keys.mldsaPriv, keys.mldsaPub = nil, nil
-	keys.edPriv, keys.edPub = nil, nil
+	keys.edPub = nil
 	keys.ecPriv, keys.ecPub = nil, nil
 	keys.burned = true
 }

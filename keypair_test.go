@@ -158,12 +158,12 @@ func TestLoadKeyPair_RejectsInvalidKeys(t *testing.T) {
 		wantErr error
 	}{
 		{name: "nil", stored: nil, wantErr: ErrInvalidFormat},
-		{name: "unknown type", stored: &StoredKey{Type: "RSA", Key: priv}, wantErr: ErrInvalidKeyPairType},
-		{name: "short private", stored: &StoredKey{Type: string(KeyPairTypeEd25519), IsPrivate: true, Key: priv[:1]}, wantErr: ErrInvalidFormat},
-		{name: "seed only", stored: &StoredKey{Type: string(KeyPairTypeEd25519), IsPrivate: true, Key: priv.Seed()}, wantErr: ErrInvalidFormat},
-		{name: "mismatched public part", stored: &StoredKey{Type: string(KeyPairTypeEd25519), IsPrivate: true, Key: mismatched}, wantErr: ErrInvalidFormat},
-		{name: "short public", stored: &StoredKey{Type: string(KeyPairTypeEd25519), Key: priv[:31]}, wantErr: ErrInvalidFormat},
-		{name: "long public", stored: &StoredKey{Type: string(KeyPairTypeEd25519), Key: priv}, wantErr: ErrInvalidFormat},
+		{name: "unknown type", stored: NewStoredKey("RSA", false, priv), wantErr: ErrInvalidKeyPairType},
+		{name: "short private", stored: NewStoredKey(string(KeyPairTypeEd25519), true, priv[:1]), wantErr: ErrInvalidFormat},
+		{name: "seed only", stored: NewStoredKey(string(KeyPairTypeEd25519), true, priv.Seed()), wantErr: ErrInvalidFormat},
+		{name: "mismatched public part", stored: NewStoredKey(string(KeyPairTypeEd25519), true, mismatched), wantErr: ErrInvalidFormat},
+		{name: "short public", stored: NewStoredKey(string(KeyPairTypeEd25519), false, priv[:31]), wantErr: ErrInvalidFormat},
+		{name: "long public", stored: NewStoredKey(string(KeyPairTypeEd25519), false, priv), wantErr: ErrInvalidFormat},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,14 +184,14 @@ func TestLoadKeyPair_CopiesKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored := &StoredKey{Type: "ed25519", IsPrivate: true, Key: bytes.Clone(priv)}
+	stored := NewStoredKey("ed25519", true, priv)
 	kp, err := LoadKeyPair(stored)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Clearing the stored key does not change the loaded key pair.
-	clear(stored.Key)
+	stored.Burn()
 	edkp := kp.(*Ed25519KeyPair)
 	if !bytes.Equal(edkp.PrivateKeyData(), priv) || !bytes.Equal(edkp.PublicKeyData(), priv.Public().(ed25519.PublicKey)) {
 		t.Fatalf("loaded key pair changed with the stored key")
@@ -199,12 +199,12 @@ func TestLoadKeyPair_CopiesKey(t *testing.T) {
 
 	// The same holds for public keys.
 	pub := priv.Public().(ed25519.PublicKey)
-	stored = &StoredKey{Type: string(KeyPairTypeEd25519), Key: bytes.Clone(pub)}
+	stored = NewStoredKey(string(KeyPairTypeEd25519), false, pub)
 	kp, err = LoadKeyPair(stored)
 	if err != nil {
 		t.Fatal(err)
 	}
-	clear(stored.Key)
+	stored.Burn()
 	if !bytes.Equal(kp.(*Ed25519KeyPair).PublicKeyData(), pub) {
 		t.Fatalf("loaded public key changed with the stored key")
 	}
@@ -351,7 +351,7 @@ func TestEd25519KeyPair_Burn(t *testing.T) {
 	if err := pub.Verify(signTestData, sig); err != nil {
 		t.Fatalf("public copy does not verify after Burn: %v", err)
 	}
-	if allZero(exported.Key) {
+	if allZero(exported.Key()) {
 		t.Fatalf("exported key cleared by Burn")
 	}
 	if _, err := LoadKeyPair(exported); err != nil {
@@ -429,7 +429,7 @@ func TestLoadKeyPair_RejectsInvalidPoints(t *testing.T) {
 		return key
 	}
 	load := func(key []byte) error {
-		_, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), Key: key})
+		_, err := LoadKeyPair(NewStoredKey(string(KeyPairTypeEd25519), false, key))
 		return err
 	}
 
@@ -594,7 +594,7 @@ func TestEd25519_SmallOrderPublicKeysAreRejected(t *testing.T) {
 			if msg == nil && signBit == 0 {
 				t.Fatalf("small order key %x does not accept a forged signature", key)
 			}
-			if kp, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), Key: key}); !errors.Is(err, ErrInvalidFormat) || kp != nil {
+			if kp, err := LoadKeyPair(NewStoredKey(string(KeyPairTypeEd25519), false, key)); !errors.Is(err, ErrInvalidFormat) || kp != nil {
 				t.Fatalf("LoadKeyPair(%x) = %v, %v; want nil, ErrInvalidFormat", key, kp, err)
 			}
 			if err := mustMakeEd25519KeyPair(t, nil, key).Verify(msg, forged); !errors.Is(err, ErrInvalidFormat) {
@@ -718,7 +718,7 @@ func TestEd25519KeyPair_CopiesPublicKeys(t *testing.T) {
 
 	// Clearing the exported key leaves the public key pair intact, and clearing
 	// the public key pair leaves the original intact.
-	clear(exported.Key)
+	exported.Burn()
 	if err := pub.Verify(signTestData, sig); err != nil {
 		t.Fatalf("public key pair changed with its export: %v", err)
 	}
@@ -772,7 +772,7 @@ func TestWithSignatureOptions_Ed25519AndOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, err := configured.Export(); err != nil || !configured.HasPrivate() ||
-		!bytes.Equal(got.Key, stored.Key) ||
+		!bytes.Equal(got.Key(), stored.Key()) ||
 		!bytes.Equal(configured.(*Ed25519KeyPair).PublicKeyData(), kp.(*Ed25519KeyPair).PublicKeyData()) ||
 		!bytes.Equal(configured.(*Ed25519KeyPair).PrivateKeyData(), kp.(*Ed25519KeyPair).PrivateKeyData()) {
 		t.Fatalf("configured key pair does not expose the keys it shares (Export: %v)", err)

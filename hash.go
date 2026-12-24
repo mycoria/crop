@@ -197,7 +197,7 @@ func (h Hash) Verify(data, checksum []byte) error {
 // do: check a hash name from a peer or from storage with [Hash.IsValid] first.
 func NewValueHasher(h hash.Hash) *ValueHasher {
 	return &ValueHasher{
-		hasher: h,
+		hasher: &h,
 	}
 }
 
@@ -205,7 +205,10 @@ func NewValueHasher(h hash.Hash) *ValueHasher {
 // written with its position, type and length, so that different field lists
 // never produce the same hash input.
 type ValueHasher struct {
-	hasher   hash.Hash
+	// hasher is behind a pointer, so that fmt prints only its address where
+	// it calls no Format method, also for a copy of a ValueHasher (see the
+	// package documentation): fmt follows no pointer to an interface.
+	hasher   *hash.Hash
 	fieldCnt uint64
 }
 
@@ -216,7 +219,12 @@ type ValueHasher struct {
 // by value too. It copies the hasher, so do not print a ValueHasher while
 // another goroutine adds fields to it.
 func (vh ValueHasher) Format(f fmt.State, _ rune) {
-	formatSecretHolder(f, "ValueHasher", fmt.Sprintf("%T", vh.hasher))
+	// A zero ValueHasher has no hash, which %T prints as <nil>.
+	var h hash.Hash
+	if vh.hasher != nil {
+		h = *vh.hasher
+	}
+	formatSecretHolder(f, "ValueHasher", fmt.Sprintf("%T", h))
 }
 
 // Field types written into the hash stream. 0xFF is reserved: the finisher
@@ -261,14 +269,14 @@ func (vh *ValueHasher) addField(fieldType byte, data []byte) {
 	binary.BigEndian.PutUint64(header[:8], vh.fieldCnt)
 	header[8] = fieldType
 	binary.BigEndian.PutUint64(header[9:], uint64(len(data)))
-	_, err := vh.hasher.Write(header[:])
+	_, err := (*vh.hasher).Write(header[:])
 	if err != nil {
 		panic(err)
 	}
 
 	// Write field data.
 	if len(data) > 0 {
-		_, err = vh.hasher.Write(data)
+		_, err = (*vh.hasher).Write(data)
 		if err != nil {
 			panic(err)
 		}
@@ -281,7 +289,7 @@ func (vh *ValueHasher) addField(fieldType byte, data []byte) {
 func (vh *ValueHasher) Sum(dst []byte) []byte {
 	vh.finish()
 	// hash.Hash.Sum appends the digest without changing the hash's state.
-	return vh.hasher.Sum(dst)
+	return (*vh.hasher).Sum(dst)
 }
 
 // finish writes the end of the field list to the hash. It exists for callers
@@ -300,7 +308,7 @@ func (vh *ValueHasher) finish() {
 	binary.BigEndian.PutUint64(finisher[:8], vh.fieldCnt)
 
 	// Write finisher. Write never fails; see addField.
-	_, err := vh.hasher.Write(finisher[:])
+	_, err := (*vh.hasher).Write(finisher[:])
 	if err != nil {
 		panic(err)
 	}

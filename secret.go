@@ -9,19 +9,21 @@ import (
 const minSecretLength = 32 // 256 bits
 
 // NewSecret returns a new random secret with the given length (minimum 32 bytes).
-func NewSecret(length int) []byte {
-	// Enforce minimum of 32 bytes.
-	if length < minSecretLength {
-		length = minSecretLength
-	}
+func NewSecret(length int) (secret []byte) {
+	secretDo(func() {
+		// Enforce minimum of 32 bytes.
+		if length < minSecretLength {
+			length = minSecretLength
+		}
 
-	// Read random data into secret.
-	secret := make([]byte, length)
-	// crypto/rand.Read always fills secret and never returns an error: if the
-	// operating system, or a crypto/rand.Reader that the program set, fails
-	// to deliver randomness, it crashes the program rather than return
-	// predictable bytes.
-	rand.Read(secret)
+		// Read random data into secret.
+		secret = make([]byte, length)
+		// crypto/rand.Read always fills secret and never returns an error:
+		// if the operating system, or a crypto/rand.Reader that the program
+		// set, fails to deliver randomness, it crashes the program rather
+		// than return predictable bytes.
+		rand.Read(secret)
+	})
 	return secret
 }
 

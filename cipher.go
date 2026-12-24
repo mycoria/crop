@@ -436,19 +436,19 @@ func (ct CipherType) newSession(km KeyMaker, keyContext, localParty, remoteParty
 		return nil, fmt.Errorf("derive open chain key: %w", err)
 	}
 
-	s := &sessionCipher{cipherType: ct, kmt: kmt, gcmCounter: gcmCounter && ct.nonceInMessage()}
+	s := &sessionCipher{cipherType: ct, kmt: kmt, gcmCounter: gcmCounter && ct.nonceInMessage(), secrets: &sessionSecrets{}}
 	if strict {
 		s.seqChecker = NewStrictSequenceChecker()
 	} else {
 		s.seqChecker = NewLooseSequenceChecker()
 		s.openPrevWindow = looseSequenceWindow
 	}
-	s.sealKey, s.sealChain, err = s.periodKey(sealChain, 0, true)
+	s.sealKey, s.secrets.sealChain, err = s.periodKey(sealChain, 0, true)
 	if err != nil {
 		clear(openChain)
 		return nil, fmt.Errorf("derive seal key: %w", err)
 	}
-	s.openKey, s.openChain, err = s.periodKey(openChain, 0, false)
+	s.openKey, s.secrets.openChain, err = s.periodKey(openChain, 0, false)
 	if err != nil {
 		s.Burn()
 		return nil, fmt.Errorf("derive open key: %w", err)
@@ -564,7 +564,14 @@ func (k *sessionKey) burn() {
 // is Go's GCM with random nonces, and ChaCha20-Poly1305 gets its derived IV.
 // It clears chain, so that a period's key cannot be derived again once the
 // next period's chain key is all that is left.
-func (s *sessionCipher) periodKey(chain []byte, period uint64, seal bool) (*sessionKey, []byte, error) {
+func (s *sessionCipher) periodKey(chain []byte, period uint64, seal bool) (key *sessionKey, next []byte, err error) {
+	secretDo(func() { key, next, err = s.derivePeriodKey(chain, period, seal) })
+	return key, next, err
+}
+
+// derivePeriodKey derives the keys as periodKey describes, which calls it in
+// secretDo.
+func (s *sessionCipher) derivePeriodKey(chain []byte, period uint64, seal bool) (*sessionKey, []byte, error) {
 	ct := s.cipherType
 	km, err := newKeyMaker(s.kmt, chain)
 	if err != nil {
@@ -626,24 +633,24 @@ type sessionCipher struct {
 	// messages rather than through Go's GCM with random nonces.
 	gcmCounter bool
 
+	// secrets holds the chain keys and nonces, behind a pointer, so that fmt
+	// prints only its address where it calls no Format method (see the
+	// package documentation). It is never nil; sealLock guards its seal
+	// fields, and openLock its open fields.
+	secrets *sessionSecrets
+
 	sealLock sync.Mutex
 	sealKey  *sessionKey
-	// sealChain is the chain key of the period after sealKey's.
-	sealChain []byte
 	// sealDone is set once the last sequence number is sealed, so that the
 	// counter is never asked again and never wraps.
 	sealDone bool
 	// sealAD and openAD hold AES-256-GCM's additional data, if it fits:
 	// larger additional data is allocated per message, so that the cipher
 	// never keeps a buffer that one large message grew.
-	sealAD    [gcmADBufferSize]byte
-	sealNonce [cipherNonceSize]byte
+	sealAD [gcmADBufferSize]byte
 
 	openLock sync.Mutex
 	openKey  *sessionKey
-	// openChain is the chain key of the period after the newest key held:
-	// openNext's once it is derived, else openKey's.
-	openChain []byte
 	// openPrev is the key of the period before openKey's, for messages that
 	// arrive late across the change of keys.
 	openPrev *sessionKey
@@ -658,7 +665,21 @@ type sessionCipher struct {
 	// Open restores the sequence numbers of received messages.
 	openHighest uint64
 	openAD      [gcmADBufferSize]byte
-	openNonce   [cipherNonceSize]byte
+}
+
+// sessionSecrets holds the secrets of a sessionCipher that are not in its
+// keys.
+type sessionSecrets struct {
+	// sealChain is the chain key of the period after sealKey's.
+	sealChain []byte
+	// openChain is the chain key of the period after the newest key held:
+	// openNext's once it is derived, else openKey's.
+	openChain []byte
+	// sealNonce and openNonce hold the nonce of the last message sealed and
+	// opened. A nonce that the message does not carry is the nonce IV of its
+	// key XORed with the sequence number, so it reveals the IV.
+	sealNonce [cipherNonceSize]byte
+	openNonce [cipherNonceSize]byte
 }
 
 func (s *sessionCipher) Type() CipherType {
@@ -726,13 +747,13 @@ func (s *sessionCipher) Seal(dst, plaintext, additionalData []byte) ([]byte, uin
 			return nil, 0, fmt.Errorf("%w: sequence number %d skips a key period", ErrNewKeyNeeded, seq)
 		}
 		// Without its chain key, every later Seal fails here too.
-		key, chain, err := s.periodKey(s.sealChain, period, true)
-		s.sealChain = nil
+		key, chain, err := s.periodKey(s.secrets.sealChain, period, true)
+		s.secrets.sealChain = nil
 		if err != nil {
 			return nil, 0, fmt.Errorf("%w: derive next key: %w", ErrNewKeyNeeded, err)
 		}
 		s.sealKey.burn()
-		s.sealKey, s.sealChain = key, chain
+		s.sealKey, s.secrets.sealChain = key, chain
 	}
 
 	// Reserve the sequence number and seal after it, then write it: if the
@@ -748,20 +769,20 @@ func (s *sessionCipher) Seal(dst, plaintext, additionalData []byte) ([]byte, uin
 	// additional data next to a random nonce.
 	switch {
 	case !s.cipherType.nonceInMessage():
-		sealed = s.sealKey.aead.Seal(sealed, s.sealKey.nonce(&s.sealNonce, seq), plaintext, additionalData)
+		sealed = s.sealKey.aead.Seal(sealed, s.sealKey.nonce(&s.secrets.sealNonce, seq), plaintext, additionalData)
 	case s.gcmCounter:
 		// The nonce goes last, so that a plaintext sealed in place stays
 		// where the AEAD seals it in place.
-		nonce := s.sealKey.nonce(&s.sealNonce, seq)
+		nonce := s.sealKey.nonce(&s.secrets.sealNonce, seq)
 		sealed = s.sealKey.aead.Seal(sealed, nonce, plaintext, gcmAdditionalData(s.sealAD[:], seq, additionalData))
 		sealed = append(sealed, nonce...)
 	default:
 		sealed = s.sealKey.aead.Seal(sealed, nil, plaintext, gcmAdditionalData(s.sealAD[:], seq, additionalData)) //nolint:gosec // GCM with random nonces draws the nonce itself.
 		// Go's GCM with random nonces puts the nonce first: move it last.
 		body := sealed[start+SessionSeqSize:]
-		copy(s.sealNonce[:], body)
+		copy(s.secrets.sealNonce[:], body)
 		copy(body, body[cipherNonceSize:])
-		copy(body[len(body)-cipherNonceSize:], s.sealNonce[:])
+		copy(body[len(body)-cipherNonceSize:], s.secrets.sealNonce[:])
 	}
 	binary.BigEndian.PutUint32(sealed[start:], uint32(seq)) //nolint:gosec // The low 32 bits go on the wire.
 	return sealed, seq, nil
@@ -821,7 +842,7 @@ func (s *sessionCipher) Open(dst, sealed, additionalData []byte) ([]byte, uint64
 	body := sealed[SessionSeqSize:]
 	switch {
 	case !s.cipherType.nonceInMessage():
-		plaintext, err = key.aead.Open(dst, key.nonce(&s.openNonce, seq), body, additionalData)
+		plaintext, err = key.aead.Open(dst, key.nonce(&s.secrets.openNonce, seq), body, additionalData)
 	case s.gcmCounter:
 		split := len(body) - cipherNonceSize
 		plaintext, err = key.aead.Open(dst, body[split:], body[:split], gcmAdditionalData(s.openAD[:], seq, additionalData))
@@ -836,9 +857,9 @@ func (s *sessionCipher) Open(dst, sealed, additionalData []byte) ([]byte, uint64
 		out := slices.Grow(dst, len(body))
 		in := out[len(dst) : len(dst)+len(body)]
 		split := len(body) - cipherNonceSize
-		copy(s.openNonce[:], body[split:])
+		copy(s.secrets.openNonce[:], body[split:])
 		copy(in[cipherNonceSize:], body[:split])
-		copy(in, s.openNonce[:])
+		copy(in, s.secrets.openNonce[:])
 		plaintext, err = key.aead.Open(out, nil, in, ad)
 	}
 	if err != nil {
@@ -885,8 +906,8 @@ func (s *sessionCipher) openKeyOf(period uint64) (*sessionKey, error) {
 		if s.openNext == nil {
 			// Without its chain key, every later message of the period fails
 			// here too.
-			key, chain, err := s.periodKey(s.openChain, period, false)
-			s.openChain = chain
+			key, chain, err := s.periodKey(s.secrets.openChain, period, false)
+			s.secrets.openChain = chain
 			if err != nil {
 				return nil, fmt.Errorf("%w: derive next key: %w", ErrDecryptionFailed, err)
 			}
@@ -907,12 +928,12 @@ func (s *sessionCipher) Burn() {
 	for _, key := range []*sessionKey{s.sealKey, s.openKey, s.openPrev, s.openNext} {
 		key.burn()
 	}
-	clear(s.sealChain)
-	clear(s.openChain)
-	clear(s.sealNonce[:])
-	clear(s.openNonce[:])
+	clear(s.secrets.sealChain)
+	clear(s.secrets.openChain)
+	clear(s.secrets.sealNonce[:])
+	clear(s.secrets.openNonce[:])
 	s.sealKey, s.openKey, s.openPrev, s.openNext = nil, nil, nil, nil
-	s.sealChain, s.openChain = nil, nil
+	s.secrets.sealChain, s.secrets.openChain = nil, nil
 }
 
 // StorageCipher encrypts data at rest, such as private keys or backups, as a
@@ -1551,6 +1572,19 @@ func (st *storageStream) periodAEAD(index uint64) (cipher.AEAD, error) {
 	if st.aead != nil && st.period == period {
 		return st.aead, nil
 	}
+	var aead cipher.AEAD
+	var err error
+	secretDo(func() { aead, err = st.keyPeriod(period) })
+	if err != nil {
+		return nil, err
+	}
+	st.aead, st.period = aead, period
+	return aead, nil
+}
+
+// keyPeriod derives the key of the period and returns its AEAD; periodAEAD
+// calls it in secretDo, under the stream's lock.
+func (st *storageStream) keyPeriod(period uint64) (cipher.AEAD, error) {
 	keyContext := st.header
 	if period > 0 {
 		keyContext = binary.BigEndian.AppendUint32(slices.Clip(st.header), uint32(period)) //nolint:gosec // Periods are below storageMaxChunks.
@@ -1561,17 +1595,10 @@ func (st *storageStream) periodAEAD(index uint64) (cipher.AEAD, error) {
 	}
 	defer clear(key)
 
-	var aead cipher.AEAD
 	if st.counterGCM {
-		aead, err = newCounterGCM(key)
-	} else {
-		aead, err = st.cipher.cipherType.newAEAD(key)
+		return newCounterGCM(key)
 	}
-	if err != nil {
-		return nil, err
-	}
-	st.aead, st.period = aead, period
-	return aead, nil
+	return st.cipher.cipherType.newAEAD(key)
 }
 
 // deriveStreamKey derives a key of a stream from the key context and the
@@ -1743,7 +1770,7 @@ func (sr *storageReader) readAll(sealed, additionalData []byte) ([]byte, error) 
 	// data is shorter than its stream. The buffer is never reallocated, which
 	// would leave a copy of the data.
 	size := int64(len(sealed))
-	if sr.part != nil {
+	if sr.secrets.part != nil {
 		// The last chunk tells the size of compressed data, at most
 		// storageFrameMaxData for each chunk of the stream.
 		ra, err := sr.cipher.NewReaderAt(bytes.NewReader(sealed), size, additionalData)
@@ -1779,9 +1806,11 @@ type storageWriter struct {
 	// seals its chunks, until it is closed.
 	cipher *storageCipher
 	stream *storageStream
-	// chunk holds the plaintext of the chunk being filled, and sealed the
-	// chunk being written; both are reused.
-	chunk  []byte
+	// secrets holds the plaintext of the chunk being filled, behind a
+	// pointer, so that fmt prints only its address where it calls no Format
+	// method (see the package documentation). It is never nil.
+	secrets *storageWriterSecrets
+	// sealed holds the chunk being written; it is reused.
 	sealed []byte
 	index  uint64
 	// compressor compresses the data for chunk, or decides whether to, for a
@@ -1794,6 +1823,12 @@ type storageWriter struct {
 	// one of another storage writer that w is.
 	err    error
 	closed bool
+}
+
+// storageWriterSecrets holds the plaintext of a storageWriter.
+type storageWriterSecrets struct {
+	// chunk holds the plaintext of the chunk being filled; it is reused.
+	chunk []byte
 }
 
 func (s *storageCipher) NewWriter(w io.Writer, additionalData []byte, info *StorageInfo) (io.WriteCloser, error) {
@@ -1852,7 +1887,7 @@ func (s *storageCipher) newWriter(w io.Writer, additionalData, encodedInfo []byt
 	}
 
 	chunk := appendStorageInfo(make([]byte, 0, storageChunkSize), encodedInfo)
-	return &storageWriter{w: w, cipher: s, stream: stream, chunk: chunk}, nil
+	return &storageWriter{w: w, cipher: s, stream: stream, secrets: &storageWriterSecrets{chunk: chunk}}, nil
 }
 
 // appendStorageInfo appends the encoded metadata, which starts the first
@@ -1885,13 +1920,13 @@ func (sw *storageWriter) fill(p []byte) int {
 	var n int
 	for n < len(p) && sw.err == nil {
 		full := storageChunkCap(sw.index)
-		if len(sw.chunk) == full {
+		if len(sw.secrets.chunk) == full {
 			// More plaintext follows, so the full chunk is not the last.
 			sw.flush(false)
 			continue
 		}
-		k := copy(sw.chunk[len(sw.chunk):full], p[n:])
-		sw.chunk = sw.chunk[:len(sw.chunk)+k]
+		k := copy(sw.secrets.chunk[len(sw.secrets.chunk):full], p[n:])
+		sw.secrets.chunk = sw.secrets.chunk[:len(sw.secrets.chunk)+k]
 		n += k
 	}
 	return n
@@ -1906,14 +1941,14 @@ func (sw *storageWriter) flush(last bool) {
 		// Another chunk follows, past the last index.
 		sw.err = fmt.Errorf("%w: a stream holds at most 256 TiB", errMessageTooLarge)
 	default:
-		sealed, err := sw.stream.seal(sw.sealed[:0], sw.chunk, sw.index, last)
+		sealed, err := sw.stream.seal(sw.sealed[:0], sw.secrets.chunk, sw.index, last)
 		if err != nil {
 			sw.err = err
 			break
 		}
 		sw.sealed = sealed
-		clear(sw.chunk)
-		sw.chunk = sw.chunk[:0]
+		clear(sw.secrets.chunk)
+		sw.secrets.chunk = sw.secrets.chunk[:0]
 		sw.index++
 		if _, err := sw.w.Write(sw.sealed); err != nil {
 			sw.err = fmt.Errorf("write chunk: %w", err)
@@ -1927,7 +1962,7 @@ func (sw *storageWriter) flush(last bool) {
 // fail ends the writer with err, and clears the plaintext it holds.
 func (sw *storageWriter) fail(err error) {
 	sw.err = err
-	clear(sw.chunk)
+	clear(sw.secrets.chunk)
 	sw.stream = nil
 	sw.dropCompressor()
 }
@@ -1982,21 +2017,31 @@ type storageReader struct {
 	// with the chunk before, is at the start of sealed.
 	sealed  []byte
 	carried bool
+	// secrets holds the plaintext, behind a pointer, so that fmt prints only
+	// its address where it calls no Format method (see the package
+	// documentation). It is never nil.
+	secrets *storageReaderSecrets
+	index   uint64
+	// offset is where the next chunk's data starts in the data of a
+	// compressed stream.
+	offset int64
+	// err is the reader's final error, io.EOF after the last chunk.
+	err error
+}
+
+// storageReaderSecrets holds the plaintext of a storageReader.
+type storageReaderSecrets struct {
 	// plaintext holds the opened chunk, and unread what of its data Read has
 	// not returned yet.
 	plaintext []byte
 	unread    []byte
-	index     uint64
 	// For a compressed stream, parts are the parts of the opened chunk's data
-	// that decompressor has yet to open, part is the buffer it does so into,
-	// which is nil for any other stream, and offset is where the next chunk's
-	// data starts in the data of the stream.
+	// that decompressor has yet to open, and part is the buffer it does so
+	// into, which is nil for any other stream. The parts share the memory of
+	// plaintext, and decompressor holds the part it opens last.
 	parts        []storagePart
 	part         []byte
 	decompressor storageDecompressor
-	offset       int64
-	// err is the reader's final error, io.EOF after the last chunk.
-	err error
 }
 
 func (s *storageCipher) NewReader(r io.Reader, additionalData []byte) (StorageReader, error) {
@@ -2022,11 +2067,11 @@ func (s *storageCipher) NewReader(r io.Reader, additionalData []byte) (StorageRe
 	}
 
 	sr := &storageReader{
-		r:         r,
-		cipher:    s,
-		stream:    stream,
-		sealed:    make([]byte, storageBlockSize+1),
-		plaintext: make([]byte, 0, storageChunkSize),
+		r:       r,
+		cipher:  s,
+		stream:  stream,
+		sealed:  make([]byte, storageBlockSize+1),
+		secrets: &storageReaderSecrets{plaintext: make([]byte, 0, storageChunkSize)},
 	}
 	if err := sr.start(); err != nil {
 		return nil, err
@@ -2043,14 +2088,14 @@ func (sr *storageReader) start() error {
 		return sr.err
 	}
 	var err error
-	sr.info, sr.unread, err = splitStorageInfo(sr.unread)
+	sr.info, sr.secrets.unread, err = splitStorageInfo(sr.secrets.unread)
 	if err != nil {
 		sr.fail(err)
 		return err
 	}
 	if sr.info.compression() != "" {
-		sr.part = make([]byte, storagePartSize)
-		sr.decompressor.compression = sr.info.compression()
+		sr.secrets.part = make([]byte, storagePartSize)
+		sr.secrets.decompressor.compression = sr.info.compression()
 		sr.startFrame()
 		if sr.err != nil && sr.err != io.EOF { //nolint:errorlint // next sets io.EOF itself.
 			return sr.err
@@ -2073,8 +2118,8 @@ func (sr *storageReader) Read(p []byte) (int, error) {
 	if !errors.Is(sr.err, ErrBurned) && sr.cipher.burned() {
 		sr.fail(ErrBurned)
 	}
-	for len(sr.unread) == 0 {
-		if len(sr.parts) > 0 {
+	for len(sr.secrets.unread) == 0 {
+		if len(sr.secrets.parts) > 0 {
 			sr.openPart()
 			continue
 		}
@@ -2085,8 +2130,8 @@ func (sr *storageReader) Read(p []byte) (int, error) {
 		}
 		sr.next()
 	}
-	n := copy(p, sr.unread)
-	sr.unread = sr.unread[n:]
+	n := copy(p, sr.secrets.unread)
+	sr.secrets.unread = sr.secrets.unread[n:]
 	return n, nil
 }
 
@@ -2117,12 +2162,12 @@ func (sr *storageReader) next() {
 		return
 	}
 
-	plaintext, err := sr.stream.open(sr.plaintext[:0], sr.sealed[:n], sr.index, last)
+	plaintext, err := sr.stream.open(sr.secrets.plaintext[:0], sr.sealed[:n], sr.index, last)
 	if err != nil {
 		sr.fail(err)
 		return
 	}
-	sr.unread = plaintext
+	sr.secrets.unread = plaintext
 	sr.index++
 	if last {
 		sr.err = io.EOF
@@ -2131,7 +2176,7 @@ func (sr *storageReader) next() {
 		sr.sealed[0] = sr.sealed[full]
 		sr.carried = true
 	}
-	if sr.part != nil {
+	if sr.secrets.part != nil {
 		sr.startFrame()
 	}
 }
@@ -2146,11 +2191,11 @@ func (sr *storageReader) fail(err error) {
 // clear clears the plaintext that the reader holds, and drops what it cannot
 // clear.
 func (sr *storageReader) clear() {
-	clear(sr.plaintext[:cap(sr.plaintext)])
-	clear(sr.part)
-	sr.unread = nil
-	sr.parts = nil
-	sr.decompressor = storageDecompressor{}
+	clear(sr.secrets.plaintext[:cap(sr.secrets.plaintext)])
+	clear(sr.secrets.part)
+	sr.secrets.unread = nil
+	sr.secrets.parts = nil
+	sr.secrets.decompressor = storageDecompressor{}
 }
 
 // storageReaderAt opens the chunks of a stream that ReadAt reads.

@@ -114,12 +114,12 @@ func newKeyMaker(kmt KeyMakerType, keyMaterial []byte) (KeyMaker, error) {
 	switch kmt {
 	case KeyMakerTypeBLAKE3:
 		return &BLAKE3KeyMaker{
-			material: keyMaterial,
+			material: &keyMaterial,
 		}, nil
 
 	case KeyMakerTypeHKDFSHA512:
 		return &HKDFSHA512KeyMaker{
-			material: keyMaterial,
+			material: &keyMaterial,
 		}, nil
 
 	default:
@@ -161,8 +161,11 @@ type BLAKE3KeyMaker struct {
 	sessionChains
 
 	// lock keeps Burn from changing the material while deriving keys.
-	lock     sync.RWMutex
-	material []byte
+	lock sync.RWMutex
+	// material is behind a pointer, so that fmt prints only its address
+	// where it calls no Format method (see the package documentation). It is
+	// nil after Burn.
+	material *[]byte
 }
 
 func (b3km *BLAKE3KeyMaker) Type() KeyMakerType {
@@ -179,19 +182,29 @@ func (b3km *BLAKE3KeyMaker) Format(f fmt.State, _ rune) {
 	formatSecretHolder(f, "BLAKE3KeyMaker", b3km.Type().String())
 }
 
-func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	// Clamp negative lengths, on which make panics, and allocate at most one
-	// byte more than the maximum, so that a huge length cannot crash the
-	// process. DeriveKeyInto checks for Burn first, then rejects lengths that
-	// are too short or too long.
-	dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
-	if err := b3km.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
+func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) (key []byte, err error) {
+	// Allocate the key in secretDo too, so that it is erased once dropped.
+	secretDo(func() {
+		// Clamp negative lengths, on which make panics, and allocate at most
+		// one byte more than the maximum, so that a huge length cannot crash
+		// the process. deriveKeyInto checks for Burn first, then rejects
+		// lengths that are too short or too long.
+		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
+		if err = b3km.deriveKeyInto(keyContext, keyParty, dst); err == nil {
+			key = dst
+		}
+	})
+	return key, err
 }
 
-func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
+func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) (err error) {
+	secretDo(func() { err = b3km.deriveKeyInto(keyContext, keyParty, dst) })
+	return err
+}
+
+// deriveKeyInto derives a key as DeriveKeyInto describes; DeriveKey and
+// DeriveKeyInto call it in secretDo.
+func (b3km *BLAKE3KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []byte) error {
 	b3km.lock.RLock()
 	defer b3km.lock.RUnlock()
 
@@ -217,7 +230,7 @@ func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byt
 	vh.AddString(keyContext)
 	vh.AddString(keyParty)
 	vh.AddUint(uint64(len(dst)))
-	vh.Add(b3km.material)
+	vh.Add(*b3km.material)
 	vh.finish()
 	// Digest reads the hash as an XOF of any length: it always fills dst and
 	// never returns an error.
@@ -229,7 +242,9 @@ func (b3km *BLAKE3KeyMaker) Burn() {
 	b3km.lock.Lock()
 	defer b3km.lock.Unlock()
 
-	clear(b3km.material)
+	if b3km.material != nil {
+		clear(*b3km.material)
+	}
 	b3km.material = nil
 }
 
@@ -240,8 +255,11 @@ type HKDFSHA512KeyMaker struct {
 	sessionChains
 
 	// lock keeps Burn from changing the material while deriving keys.
-	lock     sync.RWMutex
-	material []byte
+	lock sync.RWMutex
+	// material is behind a pointer, so that fmt prints only its address
+	// where it calls no Format method (see the package documentation). It is
+	// nil after Burn.
+	material *[]byte
 }
 
 func (hkm *HKDFSHA512KeyMaker) Type() KeyMakerType {
@@ -258,17 +276,26 @@ func (hkm *HKDFSHA512KeyMaker) Format(f fmt.State, _ rune) {
 	formatSecretHolder(f, "HKDFSHA512KeyMaker", hkm.Type().String())
 }
 
-func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
-	// Allocate as BLAKE3KeyMaker.DeriveKey does, so that a huge length cannot
-	// crash the process; DeriveKeyInto decides the error.
-	dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
-	if err := hkm.DeriveKeyInto(keyContext, keyParty, dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
+func (hkm *HKDFSHA512KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) (key []byte, err error) {
+	// Allocate as BLAKE3KeyMaker.DeriveKey does, in secretDo and so that a
+	// huge length cannot crash the process; deriveKeyInto decides the error.
+	secretDo(func() {
+		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
+		if err = hkm.deriveKeyInto(keyContext, keyParty, dst); err == nil {
+			key = dst
+		}
+	})
+	return key, err
 }
 
-func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) error {
+func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byte) (err error) {
+	secretDo(func() { err = hkm.deriveKeyInto(keyContext, keyParty, dst) })
+	return err
+}
+
+// deriveKeyInto derives a key as DeriveKeyInto describes; DeriveKey and
+// DeriveKeyInto call it in secretDo.
+func (hkm *HKDFSHA512KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []byte) error {
 	hkm.lock.RLock()
 	defer hkm.lock.RUnlock()
 
@@ -294,7 +321,7 @@ func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []
 	vh.AddUint(uint64(len(dst)))
 	info := vh.Sum(nil)
 
-	return hkdfSHA512Into(dst, hkm.material, []byte(hkdfSHA512Salt), string(info))
+	return hkdfSHA512Into(dst, *hkm.material, []byte(hkdfSHA512Salt), string(info))
 }
 
 // Burn clears the key material where it can; Go cannot guarantee wiping
@@ -303,7 +330,9 @@ func (hkm *HKDFSHA512KeyMaker) Burn() {
 	hkm.lock.Lock()
 	defer hkm.lock.Unlock()
 
-	clear(hkm.material)
+	if hkm.material != nil {
+		clear(*hkm.material)
+	}
 	hkm.material = nil
 }
 

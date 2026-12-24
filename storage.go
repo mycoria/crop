@@ -1,24 +1,96 @@
 package crop
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/mr-tron/base58"
 )
 
-// StoredKey is an intermediary format used for exporting and importing keys.
-// Key holds a private key if IsPrivate is set: fmt prints a StoredKey without
-// its key, but not in an unexported field of another struct (see the package
-// documentation), and Text, Bytes and JSON encode it, as do encoding/json and
-// CBOR.
+// StoredKey is an intermediary format used for exporting and importing keys:
+// a key of a type, which is a private key if IsPrivate is set. Make one with
+// NewStoredKey, a loader or Export, and burn it once its key is loaded or
+// encoded. Copies of a StoredKey share its key and its Burn. Its methods are
+// safe for concurrent use, except those that change its fields: the
+// unmarshalers, and Burn of a StoredKey without a key.
+//
+// fmt prints a StoredKey without its key. Text, Bytes and JSON encode it with
+// its key, as do encoding/json and CBOR, which always use CBOR's default
+// modes for it, also inside a value that the caller encodes with other
+// modes. An encoder that reads only exported fields, such as encoding/gob or
+// a YAML package, leaves the key out: encode the result of Text, Bytes or
+// JSON with one. Hold a StoredKey in a named field, not embedded: a struct
+// that embeds one, or a pointer to one, gets its marshalers, so that
+// encoding/json and CBOR encode and decode the struct as the stored key
+// alone, decoding into a nil embedded pointer fails, and encoding one panics.
 type StoredKey struct {
+	Type      string
+	IsPrivate bool
+
+	// secret holds the key two pointers away, so that fmt prints only
+	// addresses where it calls no Format method, also for a StoredKey held by
+	// value (see the package documentation). It is nil for a StoredKey
+	// without a key, such as the zero value, until Burn.
+	secret *storedKeySecret
+}
+
+// storedKeySecret holds the key of a StoredKey.
+type storedKeySecret struct {
+	// lock keeps Burn from clearing the key while it is in use.
+	lock sync.RWMutex
+	// key is nil after Burn.
+	key *[]byte
+}
+
+// storedKeyEncoding is the CBOR and JSON encoding of a StoredKey.
+type storedKeyEncoding struct {
 	Type      string `cbor:"t,omitzero" json:"t,omitzero"`
 	IsPrivate bool   `cbor:"p,omitzero" json:"p,omitzero"`
 	Key       []byte `cbor:"k,omitzero" json:"k,omitzero"`
+}
+
+// NewStoredKey returns a stored key of the type that holds a copy of the key,
+// a private key if private is set. It checks neither: LoadKeyPair does.
+func NewStoredKey(keyType string, private bool, key []byte) *StoredKey {
+	return newStoredKey(keyType, private, bytes.Clone(key))
+}
+
+// newStoredKey returns a stored key that takes the key.
+func newStoredKey(keyType string, private bool, key []byte) *StoredKey {
+	return &StoredKey{Type: keyType, IsPrivate: private, secret: &storedKeySecret{key: &key}}
+}
+
+// Key returns a copy of the key: clear it once it is used. It returns nil
+// after Burn and for a StoredKey without a key.
+func (sk *StoredKey) Key() []byte {
+	var key []byte
+	_ = sk.useKey(func(k []byte) error { // Fails only after Burn.
+		key = bytes.Clone(k)
+		return nil
+	})
+	return key
+}
+
+// useKey calls f with the key, which f must not keep, and returns its error,
+// under the lock that keeps Burn from clearing the key meanwhile. It returns
+// ErrBurned after Burn, and calls f with nil for a StoredKey without a key.
+func (sk *StoredKey) useKey(f func(key []byte) error) error {
+	s := sk.secret
+	if s == nil {
+		return f(nil)
+	}
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	if s.key == nil {
+		return ErrBurned
+	}
+	return f(*s.key)
 }
 
 // Format writes the stored key as "crop.StoredKey("<type>", private)", or
@@ -28,6 +100,29 @@ type StoredKey struct {
 // StoredKey held by value too.
 func (sk StoredKey) Format(f fmt.State, _ rune) {
 	formatSecretHolder(f, "StoredKey", strconv.QuoteToASCII(sk.Type)+", "+sk.kind())
+}
+
+// Burn clears the key, so that a private key does not stay in memory once it
+// is loaded or encoded, and makes the stored key and its copies unusable:
+// Bytes, JSON, the CBOR and JSON marshalers and unmarshalers and LoadKeyPair
+// fail with ErrBurned afterwards, and Text encodes no key. Go cannot guarantee wiping
+// every copy, such as the encodings that the stored key made or the copies
+// that Key returned. A StoredKey without a key, such as the zero value, holds
+// no secret, and Burn changes its fields to make it unusable: burn one only
+// where no other goroutine uses it.
+func (sk *StoredKey) Burn() {
+	s := sk.secret
+	if s == nil {
+		sk.secret = &storedKeySecret{} // Holds no key, as after Burn.
+		return
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.key != nil {
+		clear(*s.key)
+	}
+	s.key = nil
 }
 
 // kind returns "private" for a private key and "public" for a public one, as
@@ -57,16 +152,22 @@ func FindStoredKeyType[T ~string](sk *StoredKey, acceptable []T) (found T, ok bo
 	return zero, false
 }
 
-// Text returns the stored key formatted in text format.
+// Text returns the stored key formatted in text format. After Burn, it
+// encodes no key.
 func (sk *StoredKey) Text() string {
-	// base58.Encode is not constant time: its arithmetic and table lookups
-	// depend on the key's bytes, also those of a private key. The result is a
-	// string, which Go cannot clear.
+	var encoded string
+	_ = sk.useKey(func(key []byte) error { // Fails only after Burn.
+		// base58.Encode is not constant time: its arithmetic and table
+		// lookups depend on the key's bytes, also those of a private key.
+		// The result is a string, which Go cannot clear.
+		encoded = base58.Encode(key)
+		return nil
+	})
 	return fmt.Sprintf(
 		"%s:%s:%s",
 		sk.Type,
 		sk.kind(),
-		base58.Encode(sk.Key),
+		encoded,
 	)
 }
 
@@ -114,56 +215,147 @@ func LoadKeyFromText(text string) (*StoredKey, error) {
 	if err != nil {
 		return nil, ErrInvalidFormat
 	}
-	key.Key = keyData
+	key.secret = &storedKeySecret{key: &keyData}
 
 	return key, nil
 }
 
-// Bytes returns the stored key formatted in binary format.
+// Bytes returns the stored key formatted in binary format. It fails with
+// ErrBurned after Burn.
 func (sk *StoredKey) Bytes() ([]byte, error) {
-	// Marshal writes the fields in their order, without the zero ones; the
-	// result holds a private key as it is, in a new slice.
-	return cbor.Marshal(sk)
+	return sk.MarshalCBOR()
 }
 
 // LoadKeyFromBytes loads a stored key from the binary format.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
-	key := &StoredKey{}
+	var encoded storedKeyEncoding
 	// Unmarshal uses CBOR's default options: it bounds nesting and the
 	// number of elements, but accepts many encodings of a key, such as
 	// unknown and duplicate keys, field names in any case, indefinite
 	// lengths, tags, null fields, and an array of integers for the key's
 	// bytes. LoadKeyPair validates the key itself.
-	err := cbor.Unmarshal(data, key)
+	err := cbor.Unmarshal(data, &encoded)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	if len(key.Type) == 0 || len(key.Key) == 0 {
-		return nil, ErrInvalidFormat
-	}
-	return key, nil
+	return loadStoredKeyEncoding(&encoded)
 }
 
-// JSON returns the stored key as json.
+// JSON returns the stored key as json. It fails with ErrBurned after Burn.
 func (sk *StoredKey) JSON() ([]byte, error) {
-	// Marshal writes Key in base64; the result holds a private key as it is,
-	// in a new slice.
-	return json.Marshal(sk)
+	return sk.MarshalJSON()
 }
 
 // LoadKeyFromJSON loads a stored key from json.
 func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
-	key := &StoredKey{}
+	var encoded storedKeyEncoding
 	// Unmarshal accepts many encodings of a key. For example, it matches keys
 	// without regard to case, lets a repeated key win, ignores unknown keys,
 	// and decodes Key from base64 with any padding bits and line breaks, or
 	// from an array of integers. LoadKeyPair validates the key itself.
-	err := json.Unmarshal(data, key)
+	err := json.Unmarshal(data, &encoded)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	if len(key.Type) == 0 || len(key.Key) == 0 {
+	return loadStoredKeyEncoding(&encoded)
+}
+
+// loadStoredKeyEncoding returns the stored key of a decoded encoding, which
+// must have a type and a key.
+func loadStoredKeyEncoding(encoded *storedKeyEncoding) (*StoredKey, error) {
+	if len(encoded.Type) == 0 || len(encoded.Key) == 0 {
 		return nil, ErrInvalidFormat
 	}
-	return key, nil
+	return newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key), nil
+}
+
+// encoding returns the encoding of the stored key, its key included, to f,
+// which must not keep it. It fails with ErrBurned after Burn.
+func (sk *StoredKey) encoding(f func(encoded *storedKeyEncoding) error) error {
+	return sk.useKey(func(key []byte) error {
+		return f(&storedKeyEncoding{Type: sk.Type, IsPrivate: sk.IsPrivate, Key: key})
+	})
+}
+
+// checkDecodeInto returns an error if the stored key cannot take a decoded
+// one: for nil, so that the unmarshalers of a caller's struct that embeds a
+// nil *StoredKey fail rather than panic on any input, and ErrBurned after
+// Burn, so that decoding does not make a burned stored key usable again.
+func (sk *StoredKey) checkDecodeInto() error {
+	if sk == nil {
+		return fmt.Errorf("%w: decoding into a nil StoredKey", ErrInvalidFormat)
+	}
+	return sk.useKey(func([]byte) error { return nil }) // Fails only after Burn.
+}
+
+// MarshalCBOR encodes the stored key, its key included, as Bytes does, also
+// where CBOR encodes a StoredKey inside a value of the caller's, in CBOR's
+// default mode. It fails with ErrBurned after Burn.
+func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
+	err = sk.encoding(func(encoded *storedKeyEncoding) (err error) {
+		// Marshal writes the fields in their order, without the zero ones;
+		// the result holds a private key as it is, in a new slice.
+		data, err = cbor.Marshal(encoded)
+		return err
+	})
+	return data, err
+}
+
+// UnmarshalCBOR decodes a stored key that MarshalCBOR encoded into the stored
+// key, which it replaces as a whole, so that copies made before keep the
+// previous key. It leaves the stored key as it is for CBOR null and
+// undefined, as CBOR does for a struct. It checks neither the type nor the
+// key: LoadKeyPair does. It fails with ErrBurned after Burn, and for a nil
+// stored key, such as the nil pointer that a caller's struct embeds.
+func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
+	if err := sk.checkDecodeInto(); err != nil {
+		return err
+	}
+	var encoded *storedKeyEncoding // Stays nil for null and undefined.
+	// Unmarshal accepts the encodings that LoadKeyFromBytes accepts, as it
+	// uses CBOR's default options too. Decoding into a new encoding, rather
+	// than into sk, leaves sk as it is if decoding fails.
+	if err := cbor.Unmarshal(data, &encoded); err != nil {
+		return err
+	}
+	if encoded != nil {
+		*sk = *newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key)
+	}
+	return nil
+}
+
+// MarshalJSON encodes the stored key, its key included, as JSON does, also
+// where encoding/json encodes a StoredKey inside a value of the caller's. It
+// fails with ErrBurned after Burn.
+func (sk StoredKey) MarshalJSON() (data []byte, err error) {
+	err = sk.encoding(func(encoded *storedKeyEncoding) (err error) {
+		// Marshal writes Key in base64; the result holds a private key as
+		// it is, in a new slice.
+		data, err = json.Marshal(encoded)
+		return err
+	})
+	return data, err
+}
+
+// UnmarshalJSON decodes a stored key that MarshalJSON encoded into the stored
+// key, which it replaces as a whole, so that copies made before keep the
+// previous key. It leaves the stored key as it is for null, as encoding/json
+// expects. It checks neither the type nor the key: LoadKeyPair does. It fails
+// with ErrBurned after Burn, and for a nil stored key, such as the nil pointer
+// that a caller's struct embeds.
+func (sk *StoredKey) UnmarshalJSON(data []byte) error {
+	if err := sk.checkDecodeInto(); err != nil {
+		return err
+	}
+	var encoded *storedKeyEncoding // Stays nil for null.
+	// Unmarshal accepts the encodings that LoadKeyFromJSON accepts. Decoding
+	// into a new encoding, rather than into sk, leaves sk as it is if
+	// decoding fails.
+	if err := json.Unmarshal(data, &encoded); err != nil {
+		return err
+	}
+	if encoded != nil {
+		*sk = *newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key)
+	}
+	return nil
 }

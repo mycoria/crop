@@ -3,7 +3,7 @@ name: build
 description: Build a feature or fix in crop end to end — clarify, plan, review the plan, implement, review and simplify the code, then stage the commits and write the PR description.
 argument-hint: "<what to build>"
 disable-model-invocation: true
-allowed-tools: AskUserQuestion, Agent, Read, Edit, Write, Grep, Glob, ToolSearch, Skill(review-loop), Skill(simplify), Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(gofmt -l .), Bash(GOWORK=off go build ./...), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test ./...), Bash(just lint), Bash(just cover), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short), Bash(git remote -v), Bash(git diff --cached --stat)
+allowed-tools: AskUserQuestion, Agent, Read, Edit, Write, Grep, Glob, ToolSearch, Skill(review-loop), Skill(simplify), Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(gofmt -l .), Bash(GOWORK=off go build ./...), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test ./...), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short), Bash(git remote -v), Bash(git diff --cached --stat)
 ---
 
 # Build

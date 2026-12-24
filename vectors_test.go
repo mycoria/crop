@@ -308,14 +308,14 @@ func TestVectors_StoredKey(t *testing.T) {
 	}{
 		{
 			name: "public",
-			key:  &StoredKey{Type: "Ed25519", Key: counting(32)},
+			key:  NewStoredKey("Ed25519", false, counting(32)),
 			text: "Ed25519:public:1thX6LZfHDZZKUs92febYZhYRcXddmzfzF2NvTkPNE",
 			cbor: "a261746745643235353139616b5820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
 			json: `{"t":"Ed25519","k":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}`,
 		},
 		{
 			name: "private",
-			key:  &StoredKey{Type: "Ed25519", IsPrivate: true, Key: counting(64)},
+			key:  NewStoredKey("Ed25519", true, counting(64)),
 			text: "Ed25519:private:1GMkH3brNXiNNs1tiFZHu4yZSRrzJwxi5wB9bHFtMinfCXNnR1adh8Vo8NTheK4evneedH4qmvjeqcBBNAefgS",
 			cbor: "a3617467456432353531396170f5616b5840000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
 			json: `{"t":"Ed25519","p":true,"k":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=="}`,
@@ -709,7 +709,7 @@ func TestVectors_HybridKEMKeyExchange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: MakeKeys: %v", v.kxt, err)
 		}
-		if material := km.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, mustHex(t, v.secret)) {
+		if material := *km.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, mustHex(t, v.secret)) {
 			t.Fatalf("%s: crop vector mismatch\n got: %x\nwant: %s", v.kxt, material, v.secret)
 		}
 
@@ -731,7 +731,7 @@ func TestVectors_HybridKEMKeyExchange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: Export for the responder's reply: %v", v.kxt, err)
 		}
-		if material := responderKeys.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, secret) {
+		if material := *responderKeys.(*HKDFSHA512KeyMaker).material; !bytes.Equal(material, secret) {
 			t.Fatalf("%s: crop's responder and crypto/hpke disagree\n crop: %x\n hpke: %x", v.kxt, material, secret)
 		}
 	}
@@ -797,19 +797,19 @@ func TestVectors_CompositeSignatures(t *testing.T) {
 	for _, tc := range vectors.Tests {
 		kpt := KeyPairType(strings.TrimPrefix(tc.TcID, "id-"))
 
-		priv, err := LoadKeyPair(&StoredKey{Type: string(kpt), IsPrivate: true, Key: tc.SK})
+		priv, err := LoadKeyPair(NewStoredKey(string(kpt), true, tc.SK))
 		if err != nil {
 			t.Fatalf("%s: private key does not load: %v", kpt, err)
 		}
 		exported, err := priv.Export()
-		if err != nil || !bytes.Equal(exported.Key, tc.SK) {
-			t.Fatalf("%s: private key exports as %x, %v; want the vector", kpt, exported.Key, err)
+		if err != nil || !bytes.Equal(exported.Key(), tc.SK) {
+			t.Fatalf("%s: private key exports as %x, %v; want the vector", kpt, exported.Key(), err)
 		}
 		if got := priv.PublicKey().(CompositePublicKey); !bytes.Equal(got, tc.PK) {
 			t.Fatalf("%s: private key gives public key %x, want the vector's", kpt, got)
 		}
 
-		pub, err := LoadKeyPair(&StoredKey{Type: string(kpt), Key: tc.PK})
+		pub, err := LoadKeyPair(NewStoredKey(string(kpt), false, tc.PK))
 		if err != nil {
 			t.Fatalf("%s: public key does not load: %v", kpt, err)
 		}
@@ -1286,7 +1286,7 @@ func TestVectors_Ed25519ctx(t *testing.T) {
 				"e9b86a7b6005ea868337ff2d20a7f5fbd4cd10b0be49a68da2b2e0dc0ad8960f"},
 	} {
 		opts := SignatureOptions{Context: mustHex(t, v.ctx)}
-		kp, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), IsPrivate: true, Key: mustHex(t, v.seed+v.public)})
+		kp, err := LoadKeyPair(NewStoredKey(string(KeyPairTypeEd25519), true, mustHex(t, v.seed+v.public)))
 		if err != nil {
 			t.Fatalf("%s: load private key: %v", v.name, err)
 		}
@@ -1295,7 +1295,7 @@ func TestVectors_Ed25519ctx(t *testing.T) {
 			t.Errorf("%s: signature %x, want %s", v.name, sig, v.sig)
 		}
 
-		pub, err := LoadKeyPair(&StoredKey{Type: string(KeyPairTypeEd25519), Key: mustHex(t, v.public)})
+		pub, err := LoadKeyPair(NewStoredKey(string(KeyPairTypeEd25519), false, mustHex(t, v.public)))
 		if err != nil {
 			t.Fatalf("%s: load public key: %v", v.name, err)
 		}

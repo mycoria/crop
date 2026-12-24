@@ -7,12 +7,15 @@ package crop
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fxamacker/cbor/v2"
 )
 
 // FuzzMACVerify checks that Verify never panics on malformed MACs. The
@@ -97,10 +100,28 @@ func checkKeyRoundTrip(t *testing.T, data []byte, load func([]byte) (*StoredKey,
 	}
 }
 
-// FuzzLoadKeyFromBytes checks that the binary loader never panics and that
-// every accepted key re-exports and reloads.
+// checkUnmarshalerAgrees checks that decoding into a StoredKey through its
+// unmarshaler, as encoding/json and CBOR do for one inside a caller's value,
+// never panics, and that it gives the loader's key wherever the loader accepts
+// the data, so that both decode one format.
+func checkUnmarshalerAgrees(t *testing.T, data []byte, load func([]byte) (*StoredKey, error), unmarshal func([]byte, any) error) {
+	t.Helper()
+	var decoded StoredKey
+	err := unmarshal(data, &decoded)
+	loaded, loadErr := load(data)
+	if loadErr != nil {
+		return
+	}
+	if err != nil || decoded.Type != loaded.Type || decoded.IsPrivate != loaded.IsPrivate || !bytes.Equal(decoded.Key(), loaded.Key()) {
+		t.Fatalf("unmarshaler decodes %x as %q, %v; want the loader's %q", data, decoded.Text(), err, loaded.Text())
+	}
+}
+
+// FuzzLoadKeyFromBytes checks that the binary loader and the CBOR unmarshaler
+// never panic, that they agree, and that every accepted key re-exports and
+// reloads.
 func FuzzLoadKeyFromBytes(f *testing.F) {
-	valid, err := (&StoredKey{Type: "Ed25519", Key: []byte{1}}).Bytes()
+	valid, err := (NewStoredKey("Ed25519", false, []byte{1})).Bytes()
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -109,17 +130,20 @@ func FuzzLoadKeyFromBytes(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkKeyRoundTrip(t, data, LoadKeyFromBytes, (*StoredKey).Bytes)
+		checkUnmarshalerAgrees(t, data, LoadKeyFromBytes, cbor.Unmarshal)
 	})
 }
 
-// FuzzLoadKeyFromJSON checks that the JSON loader never panics and that every
-// accepted key re-exports and reloads.
+// FuzzLoadKeyFromJSON checks that the JSON loader and the JSON unmarshaler
+// never panic, that they agree, and that every accepted key re-exports and
+// reloads.
 func FuzzLoadKeyFromJSON(f *testing.F) {
 	f.Add([]byte(`{"t":"Ed25519","k":"AQ=="}`))
 	f.Add([]byte(`{`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkKeyRoundTrip(t, data, LoadKeyFromJSON, (*StoredKey).JSON)
+		checkUnmarshalerAgrees(t, data, LoadKeyFromJSON, json.Unmarshal)
 	})
 }
 
@@ -136,7 +160,7 @@ func FuzzLoadKeyPair(f *testing.F) {
 			if err != nil {
 				f.Fatal(err)
 			}
-			f.Add(stored.IsPrivate, stored.Key)
+			f.Add(stored.IsPrivate, stored.Key())
 		}
 	}
 	// Composite public keys with a weak ML-DSA half: a t1 of every
@@ -157,7 +181,7 @@ func FuzzLoadKeyPair(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, isPrivate bool, key []byte) {
 		for _, kpt := range AllKeyPairTypes() {
-			kp, err := LoadKeyPair(&StoredKey{Type: string(kpt), IsPrivate: isPrivate, Key: key})
+			kp, err := LoadKeyPair(NewStoredKey(string(kpt), isPrivate, key))
 			if err != nil {
 				continue
 			}
@@ -165,7 +189,7 @@ func FuzzLoadKeyPair(f *testing.F) {
 			if err != nil {
 				t.Fatalf("%s: accepted key pair does not export: %v", kpt, err)
 			}
-			if !bytes.Equal(exported.Key, key) {
+			if !bytes.Equal(exported.Key(), key) {
 				t.Fatalf("%s: accepted key exports as other bytes", kpt)
 			}
 			if isPrivate {

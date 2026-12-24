@@ -84,7 +84,13 @@ func NewKeyPair(kpType KeyPairType) (KeyPair, error) {
 	return kpType.New()
 }
 
-func (kpType KeyPairType) New() (KeyPair, error) {
+func (kpType KeyPairType) New() (kp KeyPair, err error) {
+	secretDo(func() { kp, err = kpType.generate() })
+	return kp, err
+}
+
+// generate generates a key pair of the type; New calls it in secretDo.
+func (kpType KeyPairType) generate() (KeyPair, error) {
 	if !kpType.IsValid() {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidKeyPairType, kpType)
 	}
@@ -104,7 +110,7 @@ func (kpType KeyPairType) New() (KeyPair, error) {
 		}
 		return &Ed25519KeyPair{
 			pubKey:      pub,
-			privKey:     priv,
+			privKey:     &priv,
 			pubKeyValid: true,
 		}, nil
 
@@ -234,12 +240,31 @@ func WithSignatureOptions(kp KeyPair, opts SignatureOptions) (KeyPair, error) {
 // the RFC 10073 encodings, more strictly than the RFC (see [CompositeKeyPair]),
 // rejects all-zero seeds and scalars, which a cleared buffer holds, and rejects
 // public keys whose ML-DSA half is degenerate (see [CompositeKeyPair]), for
-// which signatures can be forged too.
-func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
+// which signatures can be forged too. It fails with [ErrBurned] for a burned
+// stored key.
+func LoadKeyPair(stored *StoredKey) (kp KeyPair, err error) {
+	secretDo(func() { kp, err = loadKeyPair(stored) })
+	return kp, err
+}
+
+// loadKeyPair loads a key pair as LoadKeyPair describes, which calls it in
+// secretDo.
+func loadKeyPair(stored *StoredKey) (kp KeyPair, err error) {
 	if stored == nil {
 		return nil, ErrInvalidFormat
 	}
+	// Load the key under the stored key's lock, so that Burn cannot clear it
+	// meanwhile; useKey fails with ErrBurned first.
+	err = stored.useKey(func(key []byte) (err error) {
+		kp, err = loadStoredKey(stored, key)
+		return err
+	})
+	return kp, err
+}
 
+// loadStoredKey loads a key pair from the stored key and its key, as
+// LoadKeyPair describes.
+func loadStoredKey(stored *StoredKey, key []byte) (KeyPair, error) {
 	// Get and check key type.
 	kpType, ok := FindStoredKeyType(stored, AllKeyPairTypes())
 	if !ok {
@@ -252,25 +277,26 @@ func LoadKeyPair(stored *StoredKey) (KeyPair, error) {
 	// Load key.
 	switch kpType {
 	case KeyPairTypeEd25519:
-		return loadEd25519KeyPair(stored)
+		return loadEd25519KeyPair(stored.IsPrivate, key)
 
 	case KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521:
 		if stored.IsPrivate {
-			return loadCompositePrivateKey(kpType, stored.Key)
+			return loadCompositePrivateKey(kpType, key)
 		}
-		return loadCompositePublicKey(kpType, stored.Key)
+		return loadCompositePublicKey(kpType, key)
 
 	default:
 		return nil, fmt.Errorf("key pair type %s not yet implemented", kpType)
 	}
 }
 
-// loadEd25519KeyPair loads an Ed25519 key pair from a copy of the stored key.
-func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
-	if !stored.IsPrivate {
+// loadEd25519KeyPair loads an Ed25519 key pair from a copy of the key of a
+// stored key, a private key if private is set.
+func loadEd25519KeyPair(private bool, key []byte) (KeyPair, error) {
+	if !private {
 		// Validate the copy, not the stored key, so that pubKeyValid always
 		// holds for the exact bytes the key pair verifies with.
-		pubKey := ed25519.PublicKey(bytes.Clone(stored.Key))
+		pubKey := ed25519.PublicKey(bytes.Clone(key))
 		if err := validateEd25519PublicKey(pubKey); err != nil {
 			return nil, err
 		}
@@ -280,10 +306,10 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 		}, nil
 	}
 
-	if len(stored.Key) != ed25519.PrivateKeySize {
+	if len(key) != ed25519.PrivateKeySize {
 		return nil, errEd25519PrivateKeySize
 	}
-	privKey, err := ed25519ConsistentKey(stored.Key)
+	privKey, err := ed25519ConsistentKey(key)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +317,7 @@ func loadEd25519KeyPair(stored *StoredKey) (KeyPair, error) {
 	// point of prime order.
 	return &Ed25519KeyPair{
 		pubKey:      privKey.Public().(ed25519.PublicKey),
-		privKey:     privKey,
+		privKey:     &privKey,
 		pubKeyValid: true,
 	}, nil
 }
@@ -390,9 +416,12 @@ type Ed25519KeyPair struct {
 
 	// lock keeps Burn from changing the keys while they are in use: a private
 	// key cleared during signing leaks the private key.
-	lock    sync.RWMutex
-	pubKey  ed25519.PublicKey
-	privKey ed25519.PrivateKey
+	lock   sync.RWMutex
+	pubKey ed25519.PublicKey
+	// privKey is behind a pointer, so that fmt prints only its address where
+	// it calls no Format method (see the package documentation). It is nil
+	// for a key pair without a private key; use private to read it.
+	privKey *ed25519.PrivateKey
 	// pubKeyValid is true when the public key was validated and is an
 	// unaliased copy owned by this key pair, so Verify can skip validating it
 	// again. Only constructors set it, before the key pair is shared: a key
@@ -421,10 +450,13 @@ func MakeEd25519KeyPair(privKey ed25519.PrivateKey, pubKey ed25519.PublicKey) (*
 	if len(pubKey) == 0 && len(privKey) == ed25519.PrivateKeySize {
 		pubKey = privKey.Public().(ed25519.PublicKey)
 	}
-	return &Ed25519KeyPair{
-		pubKey:  pubKey,
-		privKey: privKey,
-	}, nil
+	kp := &Ed25519KeyPair{pubKey: pubKey}
+	// Point to the private key only if there is one: HasPrivate and Export
+	// tell a key pair without one by its nil pointer.
+	if privKey != nil {
+		kp.privKey = &privKey
+	}
+	return kp, nil
 }
 
 // errEd25519ctxFIPS140Only refuses Ed25519ctx in Go's FIPS 140-only mode,
@@ -449,6 +481,15 @@ func (edkp *Ed25519KeyPair) keys() *Ed25519KeyPair {
 		return edkp.shared
 	}
 	return edkp
+}
+
+// private returns the private key, or nil for a key pair without one. Call it
+// on the holder of the keys, under its lock.
+func (edkp *Ed25519KeyPair) private() ed25519.PrivateKey {
+	if edkp.privKey == nil {
+		return nil
+	}
+	return *edkp.privKey
 }
 
 // options returns the options for crypto/ed25519 that sign and verify with
@@ -521,14 +562,15 @@ func (edkp *Ed25519KeyPair) Sign(data []byte) (signature []byte, err error) {
 		return nil, err
 	}
 
-	switch len(keys.privKey) {
+	privKey := keys.private()
+	switch len(privKey) {
 	case 0:
 		return nil, ErrNoPrivateKey
 	case ed25519.PrivateKeySize:
 		// A key made without LoadKeyPair, or corrupted through an aliased
 		// slice (e.g. from MakeEd25519KeyPair or PrivateKeyData), may be
 		// inconsistent, so check it and sign with the seed-derived key.
-		derived, err := ed25519ConsistentKey(keys.privKey)
+		derived, err := ed25519ConsistentKey(privKey)
 		if err != nil {
 			return nil, err
 		}
@@ -600,7 +642,7 @@ func (edkp *Ed25519KeyPair) PrivateKeyData() []byte {
 	keys.lock.RLock()
 	defer keys.lock.RUnlock()
 
-	return keys.privKey
+	return keys.private()
 }
 
 // Export serializes the key pair to a StoredKey, without its signature
@@ -614,20 +656,14 @@ func (edkp *Ed25519KeyPair) Export() (*StoredKey, error) {
 		return nil, ErrBurned
 	}
 
-	stored := &StoredKey{
-		Type:      string(edkp.Type()),
-		IsPrivate: keys.privKey != nil,
-	}
 	// Copy the key, so that the stored key does not change with the key pair.
-	if stored.IsPrivate {
-		stored.Key = bytes.Clone(keys.privKey)
-	} else {
-		if keys.pubKey == nil {
-			return nil, ErrNoPublicKey
-		}
-		stored.Key = bytes.Clone(keys.pubKey)
+	if keys.privKey != nil {
+		return newStoredKey(string(edkp.Type()), true, bytes.Clone(keys.private())), nil
 	}
-	return stored, nil
+	if keys.pubKey == nil {
+		return nil, ErrNoPublicKey
+	}
+	return newStoredKey(string(edkp.Type()), false, bytes.Clone(keys.pubKey)), nil
 }
 
 // Burn makes the key pair and every key pair that shares its keys unusable;
@@ -641,19 +677,15 @@ func (edkp *Ed25519KeyPair) burn() {
 	edkp.lock.Lock()
 	defer edkp.lock.Unlock()
 
-	// TODO: Use guaranteed memory wiping as soon as Go supports it.
-	// runtime/secret (secret.Do) erases memory, but as of Go 1.27 it is still
-	// experimental (only built with GOEXPERIMENT=runtimesecret, no Go 1
-	// compatibility promise) and only erases on Linux (amd64 and arm64).
-	//
 	// Clear only the secret seed of the private key. The rest is the public
 	// key, which callers may share (e.g. MakeEd25519KeyPair(priv, priv[32:])),
 	// and an all-zero public key accepts forged signatures. A private key of
 	// another size has no known layout, so clear all of it.
-	if len(edkp.privKey) == ed25519.PrivateKeySize {
-		clear(edkp.privKey[:ed25519.SeedSize])
+	privKey := edkp.private()
+	if len(privKey) == ed25519.PrivateKeySize {
+		clear(privKey[:ed25519.SeedSize])
 	} else {
-		clear(edkp.privKey)
+		clear(privKey)
 	}
 	edkp.privKey = nil
 	// Do not clear the public key either: it is not secret, and may be shared

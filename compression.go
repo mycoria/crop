@@ -472,13 +472,13 @@ func (sw *storageWriter) endPart() {
 		sw.startCompressing()
 	}
 
-	room := storageChunkCap(sw.index) - len(sw.chunk)
+	room := storageChunkCap(sw.index) - len(sw.secrets.chunk)
 	if c.frame.length == storageFrameMaxData || c.frame.length > 0 && len(c.part) > room && room < storageFrameMinRoom {
 		sw.endFrame(false)
 		if sw.err != nil {
 			return
 		}
-		room = storageChunkCap(sw.index) - len(sw.chunk)
+		room = storageChunkCap(sw.index) - len(sw.secrets.chunk)
 	}
 	for tries := 0; len(c.part) > room; tries++ {
 		// This much fits as it is.
@@ -497,7 +497,7 @@ func (sw *storageWriter) endPart() {
 		n = fits
 		stored = c.pack(n)
 	}
-	sw.chunk = append(sw.chunk, c.part...)
+	sw.secrets.chunk = append(sw.secrets.chunk, c.part...)
 	c.frame.length += int64(n)
 	left := copy(c.data, c.data[n:])
 	c.data = c.data[:left]
@@ -512,7 +512,7 @@ func (sw *storageWriter) endPart() {
 func (sw *storageWriter) startCompressing() {
 	c := sw.compressor
 	c.judging = false
-	sw.chunk = appendStorageInfo(sw.chunk[:0], c.info)
+	sw.secrets.chunk = appendStorageInfo(sw.secrets.chunk[:0], c.info)
 	sw.startFrame()
 }
 
@@ -520,17 +520,17 @@ func (sw *storageWriter) startCompressing() {
 func (sw *storageWriter) startFrame() {
 	c := sw.compressor
 	c.frame = storageFrame{offset: c.frame.end()}
-	c.start = len(sw.chunk)
-	sw.chunk = append(sw.chunk, make([]byte, storageFrameHeaderSize)...)
+	c.start = len(sw.secrets.chunk)
+	sw.secrets.chunk = append(sw.secrets.chunk, make([]byte, storageFrameHeaderSize)...)
 }
 
 // endFrame writes the header of the frame being filled, and seals and writes
 // its chunk; after a chunk that is not the last, it starts the next frame.
 func (sw *storageWriter) endFrame(last bool) {
-	sw.compressor.frame.put(sw.chunk[sw.compressor.start:])
+	sw.compressor.frame.put(sw.secrets.chunk[sw.compressor.start:])
 	if !last {
 		// Every chunk but the last fills its block.
-		sw.chunk = append(sw.chunk, make([]byte, storageChunkCap(sw.index)-len(sw.chunk))...)
+		sw.secrets.chunk = append(sw.secrets.chunk, make([]byte, storageChunkCap(sw.index)-len(sw.secrets.chunk))...)
 	}
 	sw.flush(last)
 	if !last && sw.err == nil {
@@ -603,7 +603,7 @@ func (d *storageDecompressor) open(part storagePart, buf []byte) ([]byte, error)
 // last, or ends the reader if the frame is invalid.
 func (sr *storageReader) startFrame() {
 	// next drops the stream after its last chunk.
-	frame, err := splitStorageFrame(sr.unread, int64(sr.index)-1, sr.stream == nil) //nolint:gosec // Indexes are at most storageMaxChunks.
+	frame, err := splitStorageFrame(sr.secrets.unread, int64(sr.index)-1, sr.stream == nil) //nolint:gosec // Indexes are at most storageMaxChunks.
 	if err == nil && frame.offset != sr.offset {
 		err = errStorageFrame
 	}
@@ -612,20 +612,20 @@ func (sr *storageReader) startFrame() {
 		return
 	}
 	sr.offset = frame.end()
-	sr.parts = frame.parts
-	sr.unread = nil
+	sr.secrets.parts = frame.parts
+	sr.secrets.unread = nil
 }
 
 // openPart decompresses the next part into unread, or ends the reader if that
 // fails.
 func (sr *storageReader) openPart() {
-	data, err := sr.decompressor.open(sr.parts[0], sr.part)
+	data, err := sr.secrets.decompressor.open(sr.secrets.parts[0], sr.secrets.part)
 	if err != nil {
 		sr.fail(err)
 		return
 	}
-	sr.parts = sr.parts[1:]
-	sr.unread = data
+	sr.secrets.parts = sr.secrets.parts[1:]
+	sr.secrets.unread = data
 }
 
 // storageBoundary is where the data of a chunk of a compressed stream starts;

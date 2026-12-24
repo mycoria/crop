@@ -159,7 +159,7 @@ func TestCompositeKeyPair_ToPublicHoldsNoPrivateKey(t *testing.T) {
 	for _, kpt := range compositeKeyPairTypes {
 		keys := compositeKeysOf(t, mustNewKeyPair(t, kpt))
 		pub := compositeKeysOf(t, (&CompositeKeyPair{keys: keys}).ToPublic())
-		if pub.privKey != nil || pub.mldsaPriv != nil || pub.edPriv != nil || pub.ecPriv != nil {
+		if pub.secrets != nil || pub.mldsaPriv != nil || pub.ecPriv != nil {
 			t.Errorf("%s: public copy holds a private key", kpt)
 		}
 		if keys.ecPriv != nil && pub.ecPub == &keys.ecPriv.PublicKey {
@@ -182,10 +182,10 @@ func TestCompositeKeyPair_LoadRejectsInvalidKeys(t *testing.T) {
 	t.Parallel()
 
 	edKey := mustNewKeyPair(t, KeyPairTypeMLDSA65Ed25519)
-	edPriv := compositeKeysOf(t, edKey).privKey
+	edPriv := compositeKeysOf(t, edKey).secrets.privKey
 	edPub := compositeKeysOf(t, edKey).pubKey
 	ecKey := mustNewKeyPair(t, KeyPairTypeMLDSA87ECDSAP521)
-	ecPriv := compositeKeysOf(t, ecKey).privKey
+	ecPriv := compositeKeysOf(t, ecKey).secrets.privKey
 	ecPub := compositeKeysOf(t, ecKey).pubKey
 	ecSeed, ecClassical := ecPriv[:mldsa.PrivateKeySize], ecPriv[mldsa.PrivateKeySize:]
 	ecScalar := ecClassical[len(ecPrivateKeyPrefix) : len(ecPrivateKeyPrefix)+p521ScalarSize]
@@ -255,7 +255,7 @@ func TestCompositeKeyPair_LoadRejectsInvalidKeys(t *testing.T) {
 		{"P-521: long public", KeyPairTypeMLDSA87ECDSAP521, false, append(bytes.Clone(ecPub), 0), ErrInvalidFormat},
 		{"P-521: off-curve public", KeyPairTypeMLDSA87ECDSAP521, false, slices.Concat(ecMLDSAPub, offCurve), ErrInvalidFormat},
 	} {
-		kp, err := LoadKeyPair(&StoredKey{Type: string(tc.kpt), IsPrivate: tc.private, Key: tc.key})
+		kp, err := LoadKeyPair(NewStoredKey(string(tc.kpt), tc.private, tc.key))
 		if !errors.Is(err, tc.wantErr) || kp != nil {
 			t.Errorf("%s: LoadKeyPair = %v, %v; want nil, %v", tc.name, kp, err, tc.wantErr)
 		}
@@ -263,10 +263,10 @@ func TestCompositeKeyPair_LoadRejectsInvalidKeys(t *testing.T) {
 
 	// The valid keys load, so the cases above fail for their change alone.
 	for _, stored := range []*StoredKey{
-		{Type: string(KeyPairTypeMLDSA65Ed25519), IsPrivate: true, Key: edPriv},
-		{Type: string(KeyPairTypeMLDSA65Ed25519), Key: edPub},
-		{Type: string(KeyPairTypeMLDSA87ECDSAP521), IsPrivate: true, Key: ecPriv},
-		{Type: string(KeyPairTypeMLDSA87ECDSAP521), Key: ecPub},
+		NewStoredKey(string(KeyPairTypeMLDSA65Ed25519), true, edPriv),
+		NewStoredKey(string(KeyPairTypeMLDSA65Ed25519), false, edPub),
+		NewStoredKey(string(KeyPairTypeMLDSA87ECDSAP521), true, ecPriv),
+		NewStoredKey(string(KeyPairTypeMLDSA87ECDSAP521), false, ecPub),
 	} {
 		if _, err := LoadKeyPair(stored); err != nil {
 			t.Errorf("%s: valid key does not load: %v", stored.Type, err)
@@ -389,7 +389,7 @@ func TestMLDSAWeakPublicKeys(t *testing.T) {
 				if !mldsaWeakPublicKey(weak, params.mldsaPolys) {
 					t.Errorf("%s: not detected as weak", tc.name)
 				}
-				kp, err := LoadKeyPair(&StoredKey{Type: string(kpt), Key: slices.Concat(weak, classical)})
+				kp, err := LoadKeyPair(NewStoredKey(string(kpt), false, slices.Concat(weak, classical)))
 				if !errors.Is(err, ErrInvalidFormat) || kp != nil {
 					t.Errorf("%s: LoadKeyPair = %v, %v; want nil, ErrInvalidFormat", tc.name, kp, err)
 				}
@@ -513,14 +513,15 @@ func TestCompositeKeyPair_ZeroValue(t *testing.T) {
 
 // TestCompositeKeyPair_Burn checks that Burn clears the private key, which
 // holds both seeds, and the Ed25519 private key, makes every later call that
-// can fail fail with ErrBurned, and leaves copies made before intact.
+// can fail fail with ErrBurned, and leaves copies made before intact; and that
+// a public key pair and a burned one burn without panicking.
 func TestCompositeKeyPair_Burn(t *testing.T) {
 	t.Parallel()
 
 	for _, kpt := range compositeKeyPairTypes {
 		kp := mustNewKeyPair(t, kpt)
 		keys := compositeKeysOf(t, kp)
-		privKey, edPriv := keys.privKey, keys.edPriv
+		privKey, edPriv := keys.secrets.privKey, keys.secrets.edPriv
 		pubKey := kp.PublicKey().(CompositePublicKey)
 		pub := kp.ToPublic()
 		exported, err := kp.Export()
@@ -557,6 +558,14 @@ func TestCompositeKeyPair_Burn(t *testing.T) {
 		}
 		if loaded, err := LoadKeyPair(exported); err != nil || !loaded.PublicKey().(CompositePublicKey).Equal(pubKey) {
 			t.Errorf("%s: exported key does not load after Burn: %v", kpt, err)
+		}
+
+		// A key pair without private keys burns too, and so does one that is
+		// burned already.
+		kp.Burn()
+		pub.Burn()
+		if err := pub.Verify(signTestData, sig); !errors.Is(err, ErrBurned) {
+			t.Errorf("%s: Verify after Burn of the public copy = %v, want ErrBurned", kpt, err)
 		}
 	}
 }
@@ -639,9 +648,9 @@ func TestCompositeKeyPair_CopiesKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		clear(exported.Key)
-		clear(pubExported.Key)
-		clear(reexported.Key)
+		exported.Burn()
+		pubExported.Burn()
+		reexported.Burn()
 		clear(kp.PublicKey().(CompositePublicKey))
 		clear(pub.PublicKey().(CompositePublicKey))
 
@@ -649,7 +658,7 @@ func TestCompositeKeyPair_CopiesKeys(t *testing.T) {
 		if err := pub.Verify(signTestData, sig); err != nil {
 			t.Errorf("%s: key pairs changed with their copies: %v", kpt, err)
 		}
-		if again, err := kp.Export(); err != nil || allZero(again.Key) {
+		if again, err := kp.Export(); err != nil || allZero(again.Key()) {
 			t.Errorf("%s: private key changed with a copy: %v", kpt, err)
 		}
 	}
@@ -712,7 +721,7 @@ func TestCompositeKeyPair_StoredKeyFormats(t *testing.T) {
 		if kp.Type() != KeyPairTypeMLDSA87ECDSAP521 {
 			t.Fatalf("%s: round trip gives type %q", name, kp.Type())
 		}
-		if !bytes.Equal(kp.PublicKey().(CompositePublicKey), exported.Key) {
+		if !bytes.Equal(kp.PublicKey().(CompositePublicKey), exported.Key()) {
 			t.Fatalf("%s: round trip changed the key", name)
 		}
 	}
@@ -732,8 +741,8 @@ func TestCompositeKeyPair_PrivateKeyEncoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	mldsaSeed := keys.mldsaPriv.Bytes()
-	if want := slices.Concat(mldsaSeed, ecPrivateKeyOf(scalar)); !bytes.Equal(keys.privKey, want) {
-		t.Fatalf("private key encoding = %x, want %x", keys.privKey, want)
+	if want := slices.Concat(mldsaSeed, ecPrivateKeyOf(scalar)); !bytes.Equal(keys.secrets.privKey, want) {
+		t.Fatalf("private key encoding = %x, want %x", keys.secrets.privKey, want)
 	}
 	ecPub, err := keys.ecPub.Bytes()
 	if err != nil {

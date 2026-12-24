@@ -288,7 +288,7 @@ func TestX25519_MakeKeys_BothSidesDeriveSameKeys(t *testing.T) {
 	}
 	wantMaterial := slices.Concat(secret, lowPubKey, highPubKey)
 	for name, km := range map[string]KeyMaker{"alice": aliceKM, "bob": bobKM} {
-		if got := km.(*BLAKE3KeyMaker).material; !bytes.Equal(got, wantMaterial) {
+		if got := *km.(*BLAKE3KeyMaker).material; !bytes.Equal(got, wantMaterial) {
 			t.Fatalf("%s key material mismatch\n got: %x\nwant: %x", name, got, wantMaterial)
 		}
 	}

@@ -46,10 +46,19 @@
 // methods, though:
 //
 //   - Not in an unexported field of another struct, where fmt calls no
-//     method. There it prints a StoredKey or a [CompositeKeyPair] held by
-//     value with its fields, and with a verb that a pointer does not take,
-//     such as %s or %q, also the fields of an object that a pointer or an
-//     interface points to, keys included. Give such a struct a Format or
+//     method. There it prints the fields of an object, also of one that an
+//     interface holds, and with a verb that a pointer does not take, such as
+//     %s or %q, also of one that a pointer points to, but it follows no
+//     further pointer. So crop keeps its keys, key material, nonces,
+//     plaintext, the state of a ValueHasher's hash and the purpose and
+//     contexts of a challenge at least two pointers away from such a field,
+//     also in a copy of a [StoredKey], a CompositeKeyPair or a ValueHasher,
+//     and fmt prints those pointers as addresses. It still prints what is
+//     not secret there, such as public keys, exchange messages, signature
+//     contexts, the key contexts and parties of the session keys that a key
+//     maker handed out, additional data, ciphertext and challenges. It also
+//     reads the fields without the object's lock, so that printing races a
+//     goroutine that uses or burns the object. Give such a struct a Format or
 //     String method of its own.
 //   - Not for a copy of an [Ed25519KeyPair], a key exchange, a key maker, a
 //     [HashBasedMAC] or a [HashedContextChallenge]: keep each behind the
@@ -63,7 +72,10 @@
 // CompositeKeyPair or ValueHasher by value, gets its Format method, and prints
 // as the embedded object only, with a nil embedded pointer as <nil> or as a
 // panic that fmt recovers: give such a struct a Format or String method of
-// its own.
+// its own. One that embeds a StoredKey or a pointer to one also gets its CBOR
+// and JSON marshalers, so that encoding/json and CBOR encode and decode it as
+// the stored key alone, and encoding a nil embedded pointer panics: hold a
+// StoredKey in a named field.
 //
 // # Using crop safely
 //
@@ -165,6 +177,24 @@
 //     AEADs; a [StorageCipher] clears its key material, and its writers and
 //     readers fail too. crypto/cipher cannot clear an AEAD's key schedule,
 //     nor flate the data that it holds for a stream compressed with DEFLATE.
+//   - A [StoredKey] clears its key, which its copies share, but not the
+//     encodings it made or the copies of its key that Key returned: burn one
+//     once its key is loaded or encoded.
+//
+// Built with GOEXPERIMENT=runtimesecret, crop makes its keys inside
+// runtime/secret's Do: it generates keys and [NewSecret]'s secrets, loads and
+// exchanges keys, derives keys, makes MAC handlers, and keys each key period
+// of a [SessionCipher] and of each stream of a [StorageCipher] there. On
+// linux/amd64 and linux/arm64, Do erases the registers and the stack that
+// these used, and the garbage collector erases what they allocated once it is
+// unreachable, also the keys that Burn can only drop and the key schedules of
+// AEADs and keyed hashes: drop an object after Burn. Do makes deriving a key
+// several times slower, and a storage cipher pays it for each stream, so also
+// for each item that it seals or opens at once. Signing, verifying, MACs,
+// challenges and the messages and chunks of ciphers run outside Do, as do the
+// keys of a [StoredKey], and Go does not erase what they or a caller's own
+// copies of keys leave in memory, such as the buffer that DeriveKeyInto writes
+// a key into.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop

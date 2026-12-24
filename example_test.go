@@ -125,6 +125,83 @@ func ExampleNewKeyPair() {
 	// verifier can sign: false
 }
 
+// A private key is saved and loaded back. Burn each stored key once its key is
+// encoded or loaded, so that the private key does not stay in memory.
+func ExampleStoredKey_Burn() {
+	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer signer.Burn()
+
+	stored, err := signer.Export()
+	if err != nil {
+		log.Fatal(err)
+	}
+	data, err := stored.Bytes() // Write data to protected storage.
+	stored.Burn()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	loaded, err := crop.LoadKeyFromBytes(data)
+	clear(data)
+	if err != nil {
+		log.Fatal(err)
+	}
+	restored, err := crop.LoadKeyPair(loaded)
+	loaded.Burn()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer restored.Burn()
+	fmt.Println("restored can sign:", restored.HasPrivate())
+
+	_, err = stored.Bytes()
+	fmt.Println("burned key encodes:", err == nil)
+
+	// Output:
+	// restored can sign: true
+	// burned key encodes: false
+}
+
+// A program that stores raw keys in a format of its own reads the key of an
+// exported key pair with Key, and makes a stored key of a raw key to load it.
+// Key and NewStoredKey copy the key: clear each copy, and burn each stored
+// key, once the key is used.
+func ExampleNewStoredKey() {
+	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer signer.Burn()
+
+	exported, err := signer.Export()
+	if err != nil {
+		log.Fatal(err)
+	}
+	rawKey := exported.Key() // Write rawKey to the program's own storage.
+	exported.Burn()
+	defer clear(rawKey)
+
+	stored := crop.NewStoredKey(string(signer.Type()), true, rawKey)
+	restored, err := crop.LoadKeyPair(stored)
+	stored.Burn()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer restored.Burn()
+
+	sig, err := restored.Sign([]byte("release v1.2.3"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("same key:", signer.Verify([]byte("release v1.2.3"), sig) == nil)
+
+	// Output:
+	// same key: true
+}
+
 // fmt prints an object that holds secrets only as its type and algorithm, so
 // that logging one by mistake leaks no key.
 func ExampleCompositeKeyPair_Format() {

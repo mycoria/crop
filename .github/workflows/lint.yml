@@ -80,11 +80,37 @@ jobs:
           install-mode: goinstall
           args: --timeout=5m
 
+      # Lint again with Go's runtime/secret experiment, whose build compiles
+      # secret_do.go and secret_do_test.go instead of secret_do_off.go, so
+      # that the first run never sees them. It runs even if the first run
+      # failed, but only with the pinned version, never with an empty one. It
+      # leaves the action's cache to the first run, which restores and saves it.
+      - name: Run golangci-lint with the runtimesecret experiment
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' && steps.golangci-lint-version.outcome == 'success' }}
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        env:
+          GOEXPERIMENT: runtimesecret
+        with:
+          version: ${{ steps.golangci-lint-version.outputs.version }}
+          install-mode: goinstall
+          args: --timeout=5m
+          skip-cache: true
+
       # Test in the same job, so that Go and the modules are only set up once.
       # Run the tests even if linting fails, but not on an unverified cache.
       - name: Run tests with the race detector and the coverage floor
         if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
         run: sh scripts/coverage.sh
+
+      # Test again with Go's runtime/secret experiment, with which secretDo
+      # erases what making keys leaves in memory; TestSecretDoErases runs only
+      # then. Without the race detector, which refuses the test's reads of
+      # freed memory.
+      - name: Run tests with the runtimesecret experiment
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
+        env:
+          GOEXPERIMENT: runtimesecret
+        run: go test ./...
 
       # Briefly fuzz every fuzz target, with the same loop as `just fuzz`.
       - name: Run fuzz smoke test

@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"go/ast"
@@ -72,9 +73,10 @@ type secretHolder struct {
 // pairs, also configured ones, and their stored keys; key exchanges in both
 // roles, and the key makers they make; key makers; MAC handlers; challenges;
 // value hashers; session ciphers; storage ciphers with their writers, readers
-// and ReaderAts; and zero values. A new type of an existing family fails the
-// helpers that pick its secrets until they know it; a new family needs cases
-// here, which TestTypesFormat calls for.
+// and ReaderAts, and the writers and readers of compressed streams; and zero
+// values. A new type of an existing family fails the helpers that pick its
+// secrets until they know it; a new family needs cases here, which
+// TestTypesFormat calls for.
 func secretHolders(t *testing.T) map[string]secretHolder {
 	t.Helper()
 
@@ -90,7 +92,7 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 			switch {
 			case secret == nil:
 				continue
-			case len(secret) < 16:
+			case len(secret) < 12:
 				t.Fatalf("%s: a secret of %d bytes is too short to find in the output", name, len(secret))
 			}
 			h.secrets = append(h.secrets, bytes.Clone(secret))
@@ -102,21 +104,31 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	add("zero CompositeKeyPair", &CompositeKeyPair{}, "")
 	add("zero HybridKEMKeyExchange", &HybridKEMKeyExchange{}, "")
 	add("zero StoredKey", StoredKey{}, `"", public`)
+	add("zero ValueHasher", ValueHasher{}, "<nil>")
 
 	for _, kpt := range AllKeyPairTypes() {
-		kp := mustNewKeyPair(t, kpt)
-		stored, err := kp.Export()
-		if err != nil {
-			t.Fatalf("%s: Export: %v", kpt, err)
+		// keyPair returns a new key pair, its export and its secret. The
+		// configured key pair gets one of its own: it shares the keys of the
+		// key pair it configures, and each subtest burns its object, which
+		// would leave the other subtest scanning wiped keys.
+		keyPair := func() (KeyPair, *StoredKey, []byte) {
+			kp := mustNewKeyPair(t, kpt)
+			stored, err := kp.Export()
+			if err != nil {
+				t.Fatalf("%s: Export: %v", kpt, err)
+			}
+			// An Ed25519 private key ends with its public key.
+			secret := stored.Key()
+			if kpt == KeyPairTypeEd25519 {
+				secret = secret[:ed25519.SeedSize]
+			}
+			return kp, stored, secret
 		}
-		// An Ed25519 private key ends with its public key.
-		secret := stored.Key
-		if kpt == KeyPairTypeEd25519 {
-			secret = secret[:ed25519.SeedSize]
-		}
+		kp, stored, secret := keyPair()
 		add("key pair "+string(kpt), kp, string(kpt), secret)
-		add("key pair "+string(kpt)+" configured", mustWithOptions(t, kp, SignatureOptions{Context: []byte("format")}), string(kpt), secret)
 		add("stored key "+string(kpt), stored, strconv.QuoteToASCII(stored.Type)+", private", secret)
+		base, _, baseSecret := keyPair()
+		add("key pair "+string(kpt)+" configured", mustWithOptions(t, base, SignatureOptions{Context: []byte("format")}), string(kpt), baseSecret)
 	}
 
 	for _, kxt := range allKeyExchangeTypes {
@@ -143,7 +155,9 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 		if err != nil {
 			t.Fatalf("%s: NewAuthCodeHandler: %v", act, err)
 		}
-		add("MAC "+string(act), handler, string(act), signKey, verifyKey)
+		// An HMAC holds its keys XORed with the inner and outer pads.
+		add("MAC "+string(act), handler, string(act), signKey, verifyKey,
+			xorBytes(signKey, 0x36), xorBytes(signKey, 0x5c), xorBytes(verifyKey, 0x36), xorBytes(verifyKey, 0x5c))
 	}
 
 	for _, ch := range allChallengeTypes {
@@ -160,11 +174,7 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	// with a constant, and SHA-512's the data it has not hashed yet.
 	hmacKey, data := NewSecret(32), NewSecret(32)
 	keyed := hmac.New(sha512.New, hmacKey)
-	ipad := bytes.Clone(hmacKey)
-	for i := range ipad {
-		ipad[i] ^= 0x36
-	}
-	add("value hasher HMAC-SHA512", NewValueHasher(keyed), fmt.Sprintf("%T", keyed), ipad)
+	add("value hasher HMAC-SHA512", NewValueHasher(keyed), fmt.Sprintf("%T", keyed), xorBytes(hmacKey, 0x36))
 	plain := sha512.New()
 	vh := NewValueHasher(plain)
 	vh.Add(data)
@@ -173,45 +183,110 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	for _, ct := range allCipherTypes {
 		material := NewSecret(32)
 		a, b := newSessionPairFrom(t, ct, false, material)
+		// Send a message, so that the ciphers hold its nonce. A nonce that
+		// is not in the message is the nonce IV of its key XORed with the
+		// sequence number, which is; one in the message is public.
+		message, _, err := a.Seal(nil, []byte("format"), nil)
+		if err == nil {
+			_, _, err = b.Open(nil, message, nil)
+		}
+		if err != nil {
+			t.Fatalf("%s: send a message: %v", ct, err)
+		}
 		for party, s := range map[string]SessionCipher{"a": a, "b": b} {
 			impl := s.(*sessionCipher)
-			add("session "+string(ct)+" "+party, s, string(ct), material, impl.sealChain, impl.openChain)
+			secrets := [][]byte{material, impl.secrets.sealChain, impl.secrets.openChain}
+			for _, nonce := range [][]byte{impl.secrets.sealNonce[:], impl.secrets.openNonce[:]} {
+				// A cipher that has not sealed or opened holds a zero nonce.
+				if !ct.nonceInMessage() && !allZero(nonce) {
+					secrets = append(secrets, nonce)
+				}
+			}
+			add("session "+string(ct)+" "+party, s, string(ct), secrets...)
 		}
 
-		sc := newStorageCipher(t, ct)
-		streamKeys := keyMakerMaterial(t, sc.(*storageCipher).streamKeys)
-		add("storage "+string(ct), sc, string(ct), streamKeys)
+		addStorageHolders(t, add, ct)
+	}
+	return holders
+}
 
-		// The writer holds what was written until its chunk is full, and the
-		// reader the rest of the chunk that it read from.
-		plaintext := NewSecret(1000)
-		w, err := sc.NewWriter(io.Discard, nil, nil)
+// addStorageHolders adds a storage cipher of the type to the holders, with a
+// writer, a reader and a ReaderAt of its streams, and a writer and a reader of
+// a stream compressed with each type. A ReaderAt of a compressed stream holds
+// no plaintext either: it adds only offsets, behind a pointer.
+func addStorageHolders(t *testing.T, add func(name string, value any, details string, secrets ...[]byte), ct CipherType) {
+	t.Helper()
+
+	sc := newStorageCipher(t, ct)
+	streamKeys := keyMakerMaterial(t, sc.(*storageCipher).streamKeys)
+	add("storage "+string(ct), sc, string(ct), streamKeys)
+
+	// The writer holds what was written until its chunk is full, and the
+	// reader the rest of the chunk that it read from.
+	plaintext := NewSecret(1000)
+	w, err := sc.NewWriter(io.Discard, nil, nil)
+	if err == nil {
+		_, err = w.Write(plaintext)
+	}
+	if err != nil {
+		t.Fatalf("%s: write: %v", ct, err)
+	}
+	add("storage "+string(ct)+" writer", w, string(ct), plaintext, streamKeys)
+	sealed, err := sc.Seal(plaintext, nil, nil)
+	if err != nil {
+		t.Fatalf("%s: Seal: %v", ct, err)
+	}
+	r, err := sc.NewReader(bytes.NewReader(sealed), nil)
+	if err == nil {
+		_, err = r.Read(make([]byte, 10))
+	}
+	if err != nil {
+		t.Fatalf("%s: read: %v", ct, err)
+	}
+	add("storage "+string(ct)+" reader", r, string(ct), plaintext[10:], streamKeys)
+	ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
+	if err != nil {
+		t.Fatalf("%s: NewReaderAt: %v", ct, err)
+	}
+	add("storage "+string(ct)+" reader at", ra, string(ct), streamKeys)
+
+	// A compressed stream's writer holds what was written in its
+	// compressor. Its reader holds the parts of the chunk it read from,
+	// which are compressed, the data of the part it opened, and in the
+	// decompressor, that part compressed. The data repeats a random block,
+	// so that it compresses, but shares no run of bytes with what Format
+	// prints, as text might.
+	for _, compression := range streamCompressionTypes {
+		name := "storage " + string(ct) + " " + string(compression)
+		info := &StorageInfo{Compression: compression}
+		w, err := sc.NewWriter(io.Discard, nil, info)
 		if err == nil {
 			_, err = w.Write(plaintext)
 		}
 		if err != nil {
-			t.Fatalf("%s: write: %v", ct, err)
+			t.Fatalf("%s: write: %v", name, err)
 		}
-		add("storage "+string(ct)+" writer", w, string(ct), plaintext, streamKeys)
-		sealed, err := sc.Seal(plaintext, nil, nil)
+		add(name+" writer", w, string(ct), plaintext, streamKeys)
+
+		data := bytes.Repeat(randomData(name, 200), storagePartSize/200+10)
+		sealed, err := sc.Seal(data, nil, info)
 		if err != nil {
-			t.Fatalf("%s: Seal: %v", ct, err)
+			t.Fatalf("%s: Seal: %v", name, err)
 		}
 		r, err := sc.NewReader(bytes.NewReader(sealed), nil)
-		if err == nil {
-			_, err = r.Read(make([]byte, 10))
-		}
 		if err != nil {
-			t.Fatalf("%s: read: %v", ct, err)
+			t.Fatalf("%s: NewReader: %v", name, err)
 		}
-		add("storage "+string(ct)+" reader", r, string(ct), plaintext[10:], streamKeys)
-		ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
-		if err != nil {
-			t.Fatalf("%s: NewReaderAt: %v", ct, err)
+		parts := r.(*storageReader).secrets.parts
+		if len(parts) != 2 || parts[0].stored || parts[1].stored {
+			t.Fatalf("%s: the first chunk holds %d parts, want 2 compressed ones", name, len(parts))
 		}
-		add("storage "+string(ct)+" reader at", ra, string(ct), streamKeys)
+		first, second := parts[0].body[:32], parts[1].body[:32]
+		if _, err := r.Read(make([]byte, 10)); err != nil {
+			t.Fatalf("%s: read: %v", name, err)
+		}
+		add(name+" reader", r, string(ct), data[10:42], first, second, streamKeys)
 	}
-	return holders
 }
 
 // exchangePrivateKey returns the private key of a key exchange, or nil for one
@@ -265,9 +340,9 @@ func keyMakerMaterial(t *testing.T, km KeyMaker) []byte {
 
 	switch km := km.(type) {
 	case *BLAKE3KeyMaker:
-		return km.material
+		return *km.material
 	case *HKDFSHA512KeyMaker:
-		return km.material
+		return *km.material
 	}
 	t.Fatalf("unknown key maker %T", km)
 	return nil
@@ -295,17 +370,33 @@ func secretForms(secret []byte) []string {
 			strings.TrimSuffix(strings.TrimPrefix(fmt.Sprintf("%#v", b), "[]byte{"), "}"),
 		)
 	}
+	// Keyed BLAKE3 holds its key as little-endian 32-bit words.
+	for i := 0; i+8 <= len(secret); i += 4 {
+		w0, w1 := binary.LittleEndian.Uint32(secret[i:]), binary.LittleEndian.Uint32(secret[i+4:])
+		forms = append(forms, fmt.Sprintf("%d %d", w0, w1), fmt.Sprintf("%x %x", w0, w1))
+	}
 	return forms
+}
+
+// xorBytes returns a copy of b with each byte XORed with x.
+func xorBytes(b []byte, x byte) []byte {
+	out := bytes.Clone(b)
+	for i := range out {
+		out[i] ^= x
+	}
+	return out
 }
 
 // TestFormatHidesSecrets checks that fmt prints every object that holds
 // secrets as "crop.<type>(<details>)" with every verb, a copy of an exported
 // one without a lock alike, as go vet reports no such copy, and a nil pointer
 // to one as "<nil>"; that no secret shows in any of the forms of secretForms,
-// also with the object inside other values; and that Format reads nothing
-// that Burn or Close change, so that it prints alike after them and races
-// neither under the race detector. The objects come from the test lists, so
-// that a new algorithm whose type lacks a Format method fails here.
+// also with the object inside other values, an unexported field included,
+// where fmt calls no Format method and only the object's layout keeps its
+// secrets out; and that Format reads nothing that Burn or Close change, so
+// that it prints alike after them and races neither under the race detector.
+// The objects come from the test lists, so that a new algorithm whose type
+// lacks a Format method, or holds a secret inline, fails here.
 func TestFormatHidesSecrets(t *testing.T) {
 	t.Parallel()
 
@@ -349,11 +440,15 @@ func TestFormatHidesSecrets(t *testing.T) {
 					}
 					// fmt calls Format of a value inside another value too,
 					// such as an exported field of a struct that a logger
-					// prints.
+					// prints. In an unexported field it calls no Format
+					// method, so there only pointers keep the secrets out:
+					// fmt follows one pointer from there, but prints the next
+					// as its address.
 					for _, got := range []string{
 						got,
 						fmt.Sprintf(verb, struct{ Held any }{value}),
 						fmt.Sprintf(verb, []any{value}),
+						fmt.Sprintf(verb, struct{ held any }{value}),
 					} {
 						for _, form := range forms {
 							if strings.Contains(got, form) {
@@ -390,12 +485,14 @@ func TestFormatHidesSecrets(t *testing.T) {
 
 // formatExempt lists the types of crop that need no Format method, with the
 // reason.
-var formatExempt = map[string]string{
+var formatExempt = map[string]string{ //nolint:gosec // Maps type names to reasons, not to credentials.
 	"allowedKey":            "names an algorithm",
+	"challengeSecrets":      "holds a challenge's purpose and contexts, but only behind the pointer of a HashedContextChallenge",
 	"ChallengeType":         "names an algorithm",
 	"CipherType":            "names an algorithm",
 	"CompositePublicKey":    "holds a public key",
 	"compositeKeys":         "holds keys, but only behind the pointer of a CompositeKeyPair",
+	"compositeSecrets":      "holds private keys, but only behind the pointer of a compositeKeys",
 	"compositeParams":       "holds the constants of a key pair type",
 	"CompressionType":       "names an algorithm",
 	"ecdsaSignature":        "holds a signature, which is public",
@@ -408,16 +505,21 @@ var formatExempt = map[string]string{
 	"sessionChain":          "names the keys of a session direction",
 	"sessionChains":         "records which session keys a key maker handed out",
 	"sessionKey":            "holds a key, but only behind the pointers of a sessionCipher",
+	"sessionSecrets":        "holds chain keys and nonces, but only behind the pointer of a sessionCipher",
 	"SignatureOptions":      "holds a signature context, which is not secret",
 	"storageBoundary":       "holds offsets",
 	"storageCompressor":     "holds plaintext, but only behind the pointer of a storageWriter",
-	"storageDecompressor":   "holds plaintext, but only behind the pointer of a storageReader, or within a call of ReadAt",
-	"storageFrame":          "holds plaintext, but only within a call",
+	"storageDecompressor":   "holds plaintext, but only in a storageReaderSecrets, or within a call of ReadAt",
+	"storageFrame":          "holds plaintext only in the parts of a reader's frame, within a call",
 	"StorageInfo":           "holds the caller's metadata, which the caller may print, as its plaintext",
 	"storageInfoWire":       "is the encoding of StorageInfo, never handed out",
 	"storageOffsets":        "holds offsets",
-	"storagePart":           "holds plaintext, but only behind the pointer of a storageReader, or within a call",
+	"storagePart":           "holds plaintext, but only in a storageReaderSecrets, or within a call",
+	"storageReaderSecrets":  "holds a reader's plaintext, but only behind the pointer of a storageReader",
 	"storageStream":         "holds a stream's AEAD, but only behind the pointers of the storage writers and readers",
+	"storageWriterSecrets":  "holds a writer's plaintext, but only behind the pointer of a storageWriter",
+	"storedKeyEncoding":     "holds a key while a StoredKey is encoded or decoded, and is never handed out",
+	"storedKeySecret":       "holds a key, but only behind the pointer of a StoredKey",
 	"StrictSequenceChecker": "holds sequence numbers",
 	"Suite":                 "names algorithms",
 }
