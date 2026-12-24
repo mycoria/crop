@@ -320,7 +320,7 @@ The rows were last checked against these releases. `/update-deps` raises one onc
 of its packages holds for the new release, so a newer Go, or a newer version in `go.mod`, is
 not checked yet:
 
-- Go 1.27.4;
+- Go 1.27.5;
 - `golang.org/x/crypto` v0.62.0;
 - `github.com/zeebo/blake3` v0.3.0;
 - `filippo.io/edwards25519` v1.2.0;

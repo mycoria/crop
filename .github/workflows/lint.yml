@@ -19,6 +19,13 @@ on:
 # Nothing by default; every job lists the permissions it needs.
 permissions: {}
 
+env:
+  # The minor version of go.mod's go line, of which setup-go installs the
+  # latest patch release: the Go release users get. The go line itself names
+  # a patch release, the oldest that builds crop, and setup-go would install
+  # exactly that one.
+  GO_VERSION: "1.27.x"
+
 # Third-party actions are pinned to full commit SHAs, as a tag can be moved to
 # other code; Dependabot updates the SHAs and the version comments.
 
@@ -37,7 +44,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           # Take the latest patch release, not the runner's cached one, so
           # that lint and the tests see the Go release users get.
           check-latest: true
@@ -145,7 +152,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
           # Take the latest patch release, not the runner's cached one, so
           # that govulncheck sees the Go release users get.
           check-latest: true

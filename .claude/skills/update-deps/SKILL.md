@@ -155,9 +155,12 @@ Then update, within the rules of `AGENTS.md`:
 - **The `go` line:** an update may require a newer Go. Check `git diff go.mod`. Only the
   maintainer changes the `go` line, so undo every update that changes it, by restoring the
   copies, and report it. If it fixes an advisory, say so first.
-  - A newer minor version drops users on older Go.
-  - Even `go 1.X` → `go 1.X.0` matters: CI's setup-go then installs exactly Go 1.X.0 instead
-    of the latest patch release, which every check of a standard-library finding assumes.
+  - It names the oldest Go release that builds crop, patch release included: a newer one
+    drops users on older Go.
+  - CI does not read it, as setup-go would install exactly the release it names.
+    `GO_VERSION` in `.github/workflows/lint.yml` names its minor version, of which CI runs
+    the latest patch release, as every check of a standard-library finding assumes. A new
+    minor version in the `go` line needs that one raised too.
 - **Majors and 0.x minors:**
   - Read the release notes between the two versions, and check how crop uses the module
     (`git grep`).
