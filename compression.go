@@ -28,6 +28,9 @@ import (
 //     can put data of their choice next to a secret in one stream, and sees
 //     the stream's size, they can guess the secret piece by piece, as the
 //     CRIME and BREACH attacks do. Don't compress such data.
+//   - Which blocks ReadAt fetches for a range, and when a writer writes each,
+//     shows the same for every region of the data. Hiding the size of the
+//     stream does not hide that from whoever stores or carries it.
 //   - Compressing and decompressing take a time that depends on the data, so
 //     don't compress keys, which are too short to gain much from it.
 //
