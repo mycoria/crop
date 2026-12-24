@@ -537,7 +537,8 @@ var typedParties = map[MsgAuthCodeType][2]string{
 // TestNewAuthCodeHandlerFromKeyMaker checks that two peers each deriving
 // their keys from a key maker of the shared key material get matching
 // handlers, equal to handlers built from manually derived keys, and that
-// equal parties are rejected.
+// equal parties are rejected as such, with errPartiesMustDiffer, rather than
+// only for the equal keys that they would derive.
 func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 	t.Parallel()
 
@@ -547,8 +548,8 @@ func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 			t.Fatalf("%s: NewKeyMaker: %v", act, err)
 		}
 
-		if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "alice", NewLooseSequenceChecker()); err == nil {
-			t.Fatalf("%s: expected error for equal parties", act)
+		if handler, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "alice", NewLooseSequenceChecker()); !errors.Is(err, errPartiesMustDiffer) || handler != nil {
+			t.Fatalf("%s: equal parties: got %v, %v, want errPartiesMustDiffer and no handler", act, handler, err)
 		}
 
 		alice, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "bob", NewLooseSequenceChecker())
