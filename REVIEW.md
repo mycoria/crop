@@ -2,7 +2,9 @@
 
 How to review a pull request to this repository, for maintainers and for AI reviewers such as
 Copilot code review and Claude. The rules a change must follow are in
-[`AGENTS.md`](AGENTS.md); this file says what to check and how to report it.
+[`AGENTS.md`](AGENTS.md); this file says what to check and how to report it. For a change that
+calls into external cryptographic code, [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md) adds a
+checklist per call, the background it needs, and the contract of every call that CROP makes.
 
 CI already runs gofmt, golangci-lint, the tests with the race detector, a coverage floor, the
 fuzz targets and govulncheck. Don't repeat what they report. Spend the review on what tools
@@ -16,7 +18,8 @@ Ask of every changed line: _what can a peer, or whoever controls stored data, ma
 do?_
 
 - **Primitives** are vetted ones, used as documented: key, nonce and output sizes, options,
-  and the security level they claim. Nothing is implemented by hand.
+  and the security level they claim. Nothing is implemented by hand. Each call has its
+  contract in a comment and a row in `REVIEW_CRYPTO.md`'s inventory.
 - **Secret data is compared in constant time** with `crypto/subtle`, and nothing branches or
   indexes on it.
 - **Untrusted input is validated before use**, and every invalid input returns an error.

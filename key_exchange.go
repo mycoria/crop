@@ -72,6 +72,9 @@ func (kmt KeyExchangeType) New() (KeyExchange, error) {
 
 	switch kmt {
 	case KeyExchangeTypeX25519:
+		// GenerateKey ignores its reader and draws from crypto/rand's source,
+		// unless GODEBUG=cryptocustomrand=1. It fails in FIPS 140-only mode,
+		// which refuses X25519. Bytes returns a copy.
 		privKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, err
@@ -83,6 +86,9 @@ func (kmt KeyExchangeType) New() (KeyExchange, error) {
 
 	case KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384:
 		kex := newHybridKEMKeyExchange(kmt)
+		// GenerateKey expands a 32-byte seed from crypto/rand's source into
+		// both halves; the public key's Bytes are the ML-KEM key followed by
+		// the curve point, which the responder's NewPublicKey parses.
 		privKey, err := kex.kem.GenerateKey()
 		if err != nil {
 			return nil, err
@@ -205,14 +211,16 @@ func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType
 		return nil, err
 	}
 
+	// NewPublicKey copies the message and rejects only one that is not 32
+	// bytes long: X25519 takes every 32-byte string (RFC 7748). ECDH, in
+	// constant time, rejects a low-order point, which would make the shared
+	// secret all zeros (RFC 7748, Section 6.1).
 	remotePubKey, err := ecdh.X25519().NewPublicKey(exchMsg)
 	if err != nil {
-		// A message that is not 32 bytes long.
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
 	sharedSecret, err := xke.privKey.ECDH(remotePubKey)
 	if err != nil {
-		// A low-order point, which would make the shared secret all zeros.
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
 
@@ -220,7 +228,7 @@ func (xke *X25519KeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerType
 	// the same shared secret (RFC 7748, Section 7). Sort them, so that both
 	// sides use the same order.
 	lowPubKey, highPubKey := xke.pubKey, remotePubKey.Bytes()
-	if bytes.Compare(lowPubKey, highPubKey) > 0 {
+	if bytes.Compare(lowPubKey, highPubKey) > 0 { //nolint:forbidigo // Public keys.
 		lowPubKey, highPubKey = highPubKey, lowPubKey
 	}
 	keyMaterial := slices.Concat(sharedSecret, lowPubKey, highPubKey)
@@ -287,7 +295,9 @@ type HybridKEMKeyExchange struct {
 // type, without a role.
 func newHybridKEMKeyExchange(kxt KeyExchangeType) *HybridKEMKeyExchange {
 	// An ML-KEM public key starts with t̂, 384 bytes for each of its k
-	// polynomials: k is 3 for ML-KEM-768 and 4 for ML-KEM-1024.
+	// polynomials: k is 3 for ML-KEM-768 and 4 for ML-KEM-1024. The KEMs are
+	// draft-ietf-hpke-pq's: their combiner hashes both halves' shared secrets
+	// with the curve half's ciphertext and public key.
 	if kxt == KeyExchangeTypeMLKEM1024P384 {
 		return &HybridKEMKeyExchange{exchangeType: kxt, kem: hpke.MLKEM1024P384(), mlkemKeySize: 4 * 384}
 	}
@@ -361,6 +371,9 @@ func (hke *HybridKEMKeyExchange) MakeKeys(exchMsg []byte, keyMakerType KeyMakerT
 // encapsulate makes the responder's reply to the initiator's public key, and
 // the secret exported for it.
 func (hke *HybridKEMKeyExchange) encapsulate(pubKeyMsg []byte) (secret, reply []byte, err error) {
+	// NewPublicKey checks the length, the ML-KEM key's encoding (FIPS 203's
+	// modulus check) and that a P-384 point is on the curve; it accepts every
+	// X25519 part, as X25519 does.
 	pubKey, err := hke.kem.NewPublicKey(pubKeyMsg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
@@ -371,23 +384,34 @@ func (hke *HybridKEMKeyExchange) encapsulate(pubKeyMsg []byte) (secret, reply []
 	if allZero(pubKeyMsg[:hke.mlkemKeySize]) {
 		return nil, nil, ErrZeroKey
 	}
+	// NewSender encapsulates a fresh secret from crypto/rand's source: the
+	// reply is the ML-KEM ciphertext followed by an ephemeral curve point. It
+	// fails for a low-order X25519 part, which NewPublicKey accepts, as ECDH
+	// gives all zeros for it. ExportOnly makes the context export only, so
+	// that it has no AEAD whose nonces could be misused; the info separates
+	// crop's use of the keys from any other use of HPKE.
 	reply, sender, err := hpke.NewSender(pubKey, hpke.HKDFSHA512(), hpke.ExportOnly(), []byte(hybridKEMInfo))
 	if err != nil {
-		// E.g. a low-order X25519 part, which NewPublicKey accepts.
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	// Export fails only for lengths above 65535.
+	// Export fails only for lengths above 16320, the 255 × 64 bytes that
+	// HKDF-SHA512 can expand to. Its context is empty, as the secret has
+	// one use only: the key maker's material.
 	secret, err = sender.Export("", hybridKEMSecretSize)
 	return secret, reply, err
 }
 
 // decapsulate returns the secret exported for the responder's reply.
 func (hke *HybridKEMKeyExchange) decapsulate(reply []byte) ([]byte, error) {
+	// NewRecipient fails for a reply of the wrong size, a curve point that is
+	// invalid or, for X25519, of low order. It does not detect a changed
+	// ML-KEM ciphertext: ML-KEM rejects implicitly, with a different secret
+	// and no error, which only authenticating the exchange catches.
 	recipient, err := hpke.NewRecipient(reply, hke.privKey, hpke.HKDFSHA512(), hpke.ExportOnly(), []byte(hybridKEMInfo))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	// Export fails only for lengths above 65535.
+	// Export fails only for lengths above 16320; see encapsulate.
 	return recipient.Export("", hybridKEMSecretSize)
 }
 

@@ -327,6 +327,13 @@ func newStorageCompressor(ct CompressionType, info []byte, infoGrowth int) *stor
 		data:       make([]byte, 0, storagePartSize),
 		part:       make([]byte, 0, storagePartHeaderSize+storagePartSize),
 	}
+	// CompressBlock returns 0, or an error, for a block that does not fit into
+	// dst, which packLZ4 then stores as it is. For blocks of at most 64 KiB, as
+	// every part is, both LZ4 compressors keep their tables inside their
+	// structs, which clear overwrites; a larger block would make the HC
+	// compressor allocate tables that clear cannot reach. Level9 is its search
+	// depth. flate's writer keeps a window of the data and its tables, which it
+	// cannot clear.
 	switch ct {
 	case CompressionTypeLZ4, CompressionTypeAutoLZ4:
 		c.lz4Fast = new(lz4.Compressor)
@@ -335,7 +342,7 @@ func newStorageCompressor(ct CompressionType, info []byte, infoGrowth int) *stor
 		c.lz4HC = &lz4.CompressorHC{Level: lz4.Level9}
 		c.lz4 = c.lz4HC.CompressBlock
 	default:
-		c.flate, _ = flate.NewWriter(io.Discard, storageFlateLevel) // Fails only for an invalid level.
+		c.flate, _ = flate.NewWriter(io.Discard, storageFlateLevel) // Fails only for a level outside -2 to 9.
 	}
 	if c.lz4 != nil {
 		c.check = make([]byte, storagePartSize)
@@ -375,6 +382,9 @@ func (c *storageCompressor) pack(n int) bool {
 // packFlate appends the data to the part, compressed with DEFLATE, or returns
 // false if that is not smaller.
 func (c *storageCompressor) packFlate(data []byte) bool {
+	// Reset discards the last part's state and error, though not the memory of
+	// its window. Write and Close return the first error of c.Write, which
+	// fails once the part is not smaller than its data.
 	c.flate.Reset(c)
 	_, err := c.flate.Write(data)
 	if err == nil {
@@ -395,8 +405,11 @@ func (c *storageCompressor) packLZ4(data []byte) bool {
 		return false // The block does not fit. The compressor may also return 0.
 	}
 	c.part = c.part[:len(c.part)+size]
+	// UncompressBlock fails on an invalid block, or one that decompresses to
+	// more than dst holds, and returns 0 for an empty block. Comparing what it
+	// returns with the data catches every other error of the compressor.
 	n, err := lz4.UncompressBlock(c.part[storagePartHeaderSize:], c.check[:len(data)])
-	return err == nil && bytes.Equal(c.check[:n], data)
+	return err == nil && bytes.Equal(c.check[:n], data) //nolint:forbidigo // Data that the caller asked to compress, which LZ4 branched on already.
 }
 
 // store makes a part that holds the first n bytes of the data as they are.
@@ -419,6 +432,8 @@ func (c *storageCompressor) clear() {
 	clear(c.data[:cap(c.data)])
 	clear(c.part[:cap(c.part)])
 	clear(c.check)
+	// The zero values overwrite the LZ4 compressors' tables, which lie inside
+	// their structs for blocks of a part's size (see newStorageCompressor).
 	if c.lz4Fast != nil {
 		*c.lz4Fast = lz4.Compressor{}
 	}
@@ -550,7 +565,11 @@ func (d *storageDecompressor) open(part storagePart, buf []byte) ([]byte, error)
 	}
 	data := buf[:part.size]
 	if d.compression == CompressionTypeLZ4 {
-		// The block must hold the part's data exactly.
+		// The block must hold the part's data exactly. UncompressBlock fails on
+		// an invalid block, or one that decompresses to more than data holds,
+		// and returns 0 for an empty one. On amd64, arm64 and arm it runs as
+		// assembly, without the bounds checks of Go, but it only sees chunks
+		// that authenticated, which only a holder of the key makes.
 		if n, err := lz4.UncompressBlock(part.body, data); err != nil || n != part.size {
 			return nil, errStorageFrame
 		}
@@ -559,13 +578,17 @@ func (d *storageDecompressor) open(part storagePart, buf []byte) ([]byte, error)
 	d.body.Reset(part.body)
 	if d.r == nil {
 		// flate reads nothing past the end of the DEFLATE stream from a
-		// reader that is an io.ByteReader, as a bytes.Reader is.
+		// reader that is an io.ByteReader, as a bytes.Reader is. Its reader
+		// is a Resetter, whose Reset returns no error, and it fails on an
+		// invalid stream.
 		d.r = flate.NewReader(&d.body)
 	} else if err := d.r.(flate.Resetter).Reset(&d.body, nil); err != nil {
 		return nil, err
 	}
 	// The DEFLATE stream must hold the part's data exactly, and fill the part.
-	// Never decompress past that, whatever it holds.
+	// Never accept more, whatever it holds: flate's Read decodes into its
+	// 32 KiB window, so it may decode up to that much past the data before the
+	// second read refuses the part.
 	if _, err := io.ReadFull(d.r, data); err != nil {
 		return nil, errStorageFrame
 	}

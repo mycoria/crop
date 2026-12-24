@@ -209,6 +209,9 @@ func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byt
 	// Hash the key context, party and length as separate fields, so that
 	// different combinations can never derive the same or related keys:
 	// without the length, a shorter key would be a prefix of a longer one.
+	// NewDeriveKey is BLAKE3's derive_key mode, whose context string must be a
+	// hard-coded constant, as keyMakerContext is: it keys the hash, so that
+	// no other use of BLAKE3 hashes these fields under the same key.
 	hasher := blake3.NewDeriveKey(keyMakerContext)
 	vh := NewValueHasher(hasher)
 	vh.AddString(keyContext)
@@ -216,7 +219,9 @@ func (b3km *BLAKE3KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []byt
 	vh.AddUint(uint64(len(dst)))
 	vh.Add(b3km.material)
 	vh.finish()
-	_, _ = hasher.Digest().Read(dst) // Always fills dst and never returns an error.
+	// Digest reads the hash as an XOF of any length: it always fills dst and
+	// never returns an error.
+	_, _ = hasher.Digest().Read(dst)
 	return nil
 }
 
@@ -281,7 +286,8 @@ func (hkm *HKDFSHA512KeyMaker) DeriveKeyInto(keyContext, keyParty string, dst []
 	// Hash the key context, party and length as separate fields into the
 	// info, so that different combinations can never derive the same or
 	// related keys: without the length, a shorter key would be a prefix of a
-	// longer one, as HKDF output is.
+	// longer one, as HKDF output is. The info is the 64-byte SHA-512 hash of
+	// the fields, whatever their size.
 	vh := NewValueHasher(sha512.New())
 	vh.AddString(keyContext)
 	vh.AddString(keyParty)
@@ -304,6 +310,10 @@ func (hkm *HKDFSHA512KeyMaker) Burn() {
 // hkdfSHA512Into fills dst with HKDF-SHA512 output (RFC 5869) and clears the
 // temporary key. It fails if dst is longer than HKDF-SHA512 can fill.
 func hkdfSHA512Into(dst, secret, salt []byte, info string) error {
+	// hkdf.Key fails for a length above 255 × 64 bytes, which DeriveKeyInto
+	// rejects first, and in FIPS 140-only mode for a secret shorter than 14
+	// bytes, below the 32 bytes that newKeyMaker requires. It returns a new
+	// slice, which is cleared once copied.
 	key, err := hkdf.Key(sha512.New, secret, salt, info, len(dst))
 	if err != nil {
 		return err

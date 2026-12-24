@@ -2,7 +2,8 @@
 
 How to change this repository, for human contributors and AI coding agents alike. Claude
 Code reads this file through `CLAUDE.md`; GitHub Copilot and most other agents read it
-directly. Reviews follow [`REVIEW.md`](REVIEW.md); vulnerabilities are reported as
+directly. Reviews follow [`REVIEW.md`](REVIEW.md), and for calls into external cryptographic
+code also [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md); vulnerabilities are reported as
 [`SECURITY.md`](SECURITY.md) describes.
 
 ## What CROP is
@@ -41,7 +42,8 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 
 Tests beyond the per-file ones: `helpers_test.go` (shared helpers), `vectors_test.go`
 (known-answer vectors that pin the wire formats), `fuzz_test.go` (fuzz targets for untrusted
-input) and `example_test.go` (runnable examples, shown on pkg.go.dev). `testdata/` holds
+input), `example_test.go` (runnable examples, shown on pkg.go.dev) and `inventory_test.go`
+(checks that `REVIEW_CRYPTO.md` lists every external cryptographic call). `testdata/` holds
 published vectors that the tests read, such as RFC 10073's.
 
 `tools/` and `tools/govulncheck/` are separate Go modules that pin the development tools;
@@ -95,6 +97,12 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
   or an established library already in `go.mod`. No home-made ciphers, curves, constant-time
   helpers or padding schemes; the one exception is `allZero` in `secret.go`, which only ORs
   bytes together.
+- **Document every external cryptographic call.** A call into the standard library's
+  cryptography or into a module carries a short comment where it is made: the callee's
+  contract, the gotchas that matter there, and why CROP's use is correct. It also gets a row
+  in the inventory of [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md); `TestCryptoInventory` fails
+  until the calling function's row names the callee, and when a row names a callee that the
+  function no longer uses.
 - **Compare secret data in constant time.** MACs, checksums, keys and challenge responses are
   compared with `crypto/subtle` — never `==`, `bytes.Equal` or an early-exit loop. Don't branch
   or index on secret data in new code. The one exception is the data of a storage stream that
@@ -274,3 +282,5 @@ Each dependency is code that runs inside every program using this library.
 - [ ] No approval-only change made without approval; the exported API is still compatible.
 - [ ] Doc comments state the new contract; every comment you touched is timeless and true.
 - [ ] You reviewed your own change against [`REVIEW.md`](REVIEW.md) and fixed what it found.
+- [ ] Every external cryptographic call you added or changed passes the checklist in
+      [`REVIEW_CRYPTO.md`](REVIEW_CRYPTO.md), and its comment and its inventory row are true.

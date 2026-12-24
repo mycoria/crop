@@ -144,6 +144,8 @@ func (hcc *HashedContextChallenge) CheckResponse(data []byte) error {
 		return ErrCannotReuse
 	}
 
+	// ConstantTimeCompare returns 0 at once for a response of another length,
+	// which reveals only that length; equal lengths take constant time.
 	comparison := hcc.makeHash(hcc.challengeData, false)
 	if subtle.ConstantTimeCompare(data, comparison) != 1 {
 		return ErrChallengeFailed

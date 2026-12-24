@@ -166,6 +166,11 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 		if hmacKeysEquivalent(h, signKey, verifyKey) {
 			return nil, errKeysMustDiffer
 		}
+		// hmac.New copies the key into its pads, hashing a key longer than
+		// the block size first. In FIPS 140-only mode it panics for a key
+		// shorter than 14 bytes or a hash other than SHA-2 or SHA-3, which
+		// the checks above rule out. h.New returns a new hash on every call,
+		// as hmac.New requires.
 		return &HashBasedMAC{
 			handlerType: act,
 			seqChecker:  seqChecker,
@@ -180,9 +185,12 @@ func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChe
 		if allZero(signKey) || allZero(verifyKey) {
 			return nil, ErrZeroKey
 		}
+		// Both keys are 32 bytes, so the comparison takes constant time.
 		if subtle.ConstantTimeCompare(signKey, verifyKey) == 1 {
 			return nil, errKeysMustDiffer
 		}
+		// NewKeyed copies the key, and fails only for a key that is not 32
+		// bytes, which the check above rules out.
 		signer, err := blake3.NewKeyed(signKey)
 		if err != nil {
 			return nil, err
@@ -224,6 +232,8 @@ var errPartiesMustDiffer = errors.New("local and remote party must differ")
 // longer than the block size leaves residue in the hasher state, which Go
 // cannot wipe.
 func hmacKeysEquivalent(h Hash, a, b []byte) bool {
+	// Both normalized keys are a block long, so the comparison takes constant
+	// time.
 	normA, normB := hmacNormalizedKey(h, a), hmacNormalizedKey(h, b)
 	equivalent := subtle.ConstantTimeCompare(normA, normB) == 1
 	clear(normA)
@@ -235,6 +245,8 @@ func hmacKeysEquivalent(h Hash, a, b []byte) bool {
 // longer than the hash block size is hashed, and every key is zero-padded to
 // the block size.
 func hmacNormalizedKey(h Hash, key []byte) []byte {
+	// BlockSize is the one that crypto/hmac pads to: 64 bytes for BLAKE3 and
+	// 128 for SHA-512.
 	normalized := make([]byte, h.New().BlockSize())
 	if len(key) > len(normalized) {
 		digest := h.Digest(key)
@@ -292,9 +304,12 @@ func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte, err erro
 	if hbm.signer == nil {
 		return nil, ErrBurned
 	}
+	// Reset returns HMAC and keyed BLAKE3 alike to their keyed start, so that
+	// each MAC starts from the key alone.
 	defer hbm.signer.Reset()
 
-	// Create slice for the new MAC.
+	// Create slice for the new MAC. Size is the checksum's: 32 bytes for
+	// BLAKE3, 64 for SHA-512.
 	mac = make([]byte, binary.MaxVarintLen64+macNonceSize+hbm.signer.Size())
 
 	// Create value hasher with signer.
@@ -304,6 +319,7 @@ func (hbm *HashBasedMAC) Sign(context string, data []byte) (mac []byte, err erro
 	// Increment and add sequence number for replay protection.
 	sequence := hbm.seqChecker.NextOutSequence()
 	vh.AddUint(sequence)
+	// PutUvarint writes the shortest encoding, at most MaxVarintLen64 bytes.
 	size := binary.PutUvarint(mac, sequence)
 
 	// Add nonce to prevent MAC reuse.
@@ -328,13 +344,16 @@ func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
 	if hbm.verifier == nil {
 		return ErrBurned
 	}
+	// Reset returns the hash to its keyed start; see Sign.
 	defer hbm.verifier.Reset()
 
 	// Create value hasher with verifier.
 	vh := NewValueHasher(hbm.verifier)
 	vh.AddString(context)
 
-	// Extract sequence number (validated after MAC verification).
+	// Extract sequence number (validated after MAC verification). Uvarint
+	// returns 0 bytes read for a MAC that ends within the number, and fewer
+	// than 0 for a number above 64 bits; it accepts overlong encodings.
 	seqNum, seqSize := binary.Uvarint(mac)
 	if seqSize <= 0 {
 		return fmt.Errorf("%w: too short", ErrAuthCodeInvalid)
@@ -358,7 +377,9 @@ func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
 	compareChecksum := vh.Sum(nil)
 
 	// Compare checksum before checking the sequence number, so that forged
-	// MACs cannot change the sequence state.
+	// MACs cannot change the sequence state. The checksum part has the hash's
+	// size, as the nonce size above follows from it, so the comparison takes
+	// constant time.
 	if subtle.ConstantTimeCompare(mac[seqSize+nonceSize:], compareChecksum) != 1 {
 		return fmt.Errorf("%w: %w", ErrAuthCodeInvalid, ErrChecksumMismatch)
 	}

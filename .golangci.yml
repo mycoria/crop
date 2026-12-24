@@ -10,6 +10,7 @@ linters:
     - errcheck # Ensures errors aren't ignored
     - govet # Go's official checker for suspicious constructs
     - staticcheck # Comprehensive bug/performance/style checker
+    - forbidigo # Variable-time comparisons, which must not touch secrets
 
     # Bug Prevention
     - ineffassign # Detects ineffectual assignments
@@ -72,6 +73,14 @@ linters:
   settings:
     exhaustive:
       default-signifies-exhaustive: true
+    forbidigo:
+      # Match by package, whatever name a file imports it under.
+      analyze-types: true
+      forbid:
+        # These return as soon as two inputs differ, so their timing tells
+        # where: comparing a MAC or a key with them leaks it byte by byte.
+        - pattern: ^(bytes\.(Equal|Compare)|slices\.(Equal|Compare)|reflect\.DeepEqual)$
+          msg: compares in variable time; use crypto/subtle for secret data, or say why the data is public in a nolint comment
     godox:
       keywords:
         - FIXME
@@ -100,6 +109,12 @@ linters:
         linters:
           - gosec
         text: G404
+      # Tests compare their results with what they expect, which is no secret
+      # an attacker could time. The rule exempts examples too, which users
+      # copy: review their comparisons by hand.
+      - path: _test\.go
+        linters:
+          - forbidigo
     paths:
       - third_party$
       - builtin$

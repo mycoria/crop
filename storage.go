@@ -59,6 +59,9 @@ func FindStoredKeyType[T ~string](sk *StoredKey, acceptable []T) (found T, ok bo
 
 // Text returns the stored key formatted in text format.
 func (sk *StoredKey) Text() string {
+	// base58.Encode is not constant time: its arithmetic and table lookups
+	// depend on the key's bytes, also those of a private key. The result is a
+	// string, which Go cannot clear.
 	return fmt.Sprintf(
 		"%s:%s:%s",
 		sk.Type,
@@ -104,7 +107,9 @@ func LoadKeyFromText(text string) (*StoredKey, error) {
 		return nil, ErrInvalidFormat
 	}
 
-	// Parse key data.
+	// Parse key data. Decode rejects characters outside the alphabet, and
+	// each byte string has one encoding. It takes time quadratic in the
+	// length, which maxKeyTextSize bounds, and is not constant time; see Text.
 	keyData, err := base58.Decode(chunks[2])
 	if err != nil {
 		return nil, ErrInvalidFormat
@@ -116,12 +121,19 @@ func LoadKeyFromText(text string) (*StoredKey, error) {
 
 // Bytes returns the stored key formatted in binary format.
 func (sk *StoredKey) Bytes() ([]byte, error) {
+	// Marshal writes the fields in their order, without the zero ones; the
+	// result holds a private key as it is, in a new slice.
 	return cbor.Marshal(sk)
 }
 
 // LoadKeyFromBytes loads a stored key from the binary format.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	key := &StoredKey{}
+	// Unmarshal uses CBOR's default options: it bounds nesting and the
+	// number of elements, but accepts many encodings of a key, such as
+	// unknown and duplicate keys, field names in any case, indefinite
+	// lengths, tags, null fields, and an array of integers for the key's
+	// bytes. LoadKeyPair validates the key itself.
 	err := cbor.Unmarshal(data, key)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
@@ -134,12 +146,18 @@ func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 
 // JSON returns the stored key as json.
 func (sk *StoredKey) JSON() ([]byte, error) {
+	// Marshal writes Key in base64; the result holds a private key as it is,
+	// in a new slice.
 	return json.Marshal(sk)
 }
 
 // LoadKeyFromJSON loads a stored key from json.
 func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
 	key := &StoredKey{}
+	// Unmarshal accepts many encodings of a key. For example, it matches keys
+	// without regard to case, lets a repeated key win, ignores unknown keys,
+	// and decodes Key from base64 with any padding bits and line breaks, or
+	// from an array of integers. LoadKeyPair validates the key itself.
 	err := json.Unmarshal(data, key)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
