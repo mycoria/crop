@@ -721,6 +721,13 @@ func gcmAdditionalData(buf []byte, seq uint64, additionalData []byte) []byte {
 	return append(buf, additionalData...)
 }
 
+// exceeds returns whether two lengths together exceed the limit. It does not
+// add them: their sum can wrap on a 32-bit platform, and would then pass the
+// limit.
+func exceeds(a, b, limit int) bool {
+	return a > limit || b > limit-a
+}
+
 func (s *sessionCipher) Seal(dst, plaintext, additionalData []byte) ([]byte, uint64, error) {
 	s.sealLock.Lock()
 	defer s.sealLock.Unlock()
@@ -728,8 +735,8 @@ func (s *sessionCipher) Seal(dst, plaintext, additionalData []byte) ([]byte, uin
 	switch {
 	case s.sealKey == nil:
 		return nil, 0, ErrBurned
-	case len(plaintext)+len(additionalData) > sessionMaxMessageSize:
-		return nil, 0, fmt.Errorf("%w: %d bytes with the additional data, the limit is %d", errMessageTooLarge, len(plaintext)+len(additionalData), sessionMaxMessageSize)
+	case exceeds(len(plaintext), len(additionalData), sessionMaxMessageSize):
+		return nil, 0, fmt.Errorf("%w: %d bytes with the additional data, the limit is %d", errMessageTooLarge, uint64(len(plaintext))+uint64(len(additionalData)), sessionMaxMessageSize)
 	case s.sealDone:
 		return nil, 0, ErrLimitReached
 	}
@@ -819,7 +826,7 @@ func (s *sessionCipher) Open(dst, sealed, additionalData []byte) ([]byte, uint64
 		return nil, 0, ErrBurned
 	case len(sealed) < s.Overhead():
 		return nil, 0, errOpenTooShort
-	case len(sealed)+len(additionalData) > sessionMaxMessageSize+s.Overhead():
+	case exceeds(len(sealed), len(additionalData), sessionMaxMessageSize+s.Overhead()):
 		return nil, 0, errOpenTooLong
 	}
 
