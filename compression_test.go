@@ -1380,6 +1380,42 @@ func TestStorageCompression_OpenClears(t *testing.T) {
 	}
 }
 
+// TestStorageCompression_Refuse checks that the readers name the compression of
+// a stream before they decompress any of its data, so that a program can refuse
+// a type whose decompressor it does not want to run: a stream whose first part
+// does not decompress fails only once it is read.
+func TestStorageCompression_Refuse(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range streamCompressionTypes {
+		sc := newStorageCipher(t, CipherTypeAES256GCM)
+		info := encodedStorageInfo(t, &StorageInfo{Created: time.Unix(0, 1), Compression: ct})
+		broken := storageFramePlaintext(0, 5, storagePartOf(2, []byte{0xff, 0xff}))
+		sealed := sealStorageChunks(t, sc, nil, compressedStorageChunks(info, broken)...)
+
+		sr, err := sc.NewReader(bytes.NewReader(sealed), nil)
+		if err != nil {
+			t.Fatalf("%s: NewReader: %v", ct, err)
+		}
+		ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
+		if err != nil {
+			t.Fatalf("%s: NewReaderAt: %v", ct, err)
+		}
+		if got := sr.Info().Compression; got != ct {
+			t.Errorf("reader names %q, want %q", got, ct)
+		}
+		if got := ra.Info().Compression; got != ct {
+			t.Errorf("ReaderAt names %q, want %q", got, ct)
+		}
+		if _, err := sr.Read(make([]byte, 5)); !errors.Is(err, errStorageFrame) {
+			t.Errorf("%s: Read: %v, want %v", ct, err, errStorageFrame)
+		}
+		if _, err := ra.ReadAt(make([]byte, 5), 0); !errors.Is(err, errStorageFrame) {
+			t.Errorf("%s: ReadAt: %v, want %v", ct, err, errStorageFrame)
+		}
+	}
+}
+
 // TestStorageCompression_ReadAtClears checks that ReadAt of a compressed stream
 // clears the buffers that it opened and decompressed chunks in, when it returns
 // the data and when a part turns out to be invalid.

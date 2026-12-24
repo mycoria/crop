@@ -16,7 +16,10 @@ import (
 
 // CompressionType identifies how a StorageCipher compresses the data of a
 // stream before it seals it, as StorageInfo asks for. It is no cryptographic
-// algorithm, and not on the allow list.
+// algorithm, and not on the allow list. To refuse a type, open streams with
+// NewReader or NewReaderAt, which decompress nothing before the first read, and
+// check the Compression that Info names. Open decompresses the data before it
+// returns the metadata.
 //
 // Compression is off unless the caller asks for it, as it reveals more than
 // encryption alone:
