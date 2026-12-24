@@ -298,6 +298,154 @@ func TestStoredKey_ConcurrentBurn(t *testing.T) {
 	}
 }
 
+// storedKeyLoader is one way to load the CBOR or JSON format of a stored key.
+type storedKeyLoader struct {
+	json    bool
+	marshal func(*StoredKey) ([]byte, error)
+	// load returns the stored key that it loaded or decoded into. Where
+	// keeps is set, it decodes into storedKeyKept, which must stay as it
+	// was if load fails.
+	load  func([]byte) (*StoredKey, error)
+	keeps bool
+}
+
+// storedKeyKept returns the stored key that a storedKeyLoader with keeps
+// decodes into.
+func storedKeyKept() *StoredKey {
+	return NewStoredKey("X", false, []byte{9})
+}
+
+// storedKeyLoaders returns every way to load the CBOR or JSON format of a
+// stored key.
+func storedKeyLoaders() map[string]storedKeyLoader {
+	into := func(decode func(*StoredKey, []byte) error) func([]byte) (*StoredKey, error) {
+		return func(data []byte) (*StoredKey, error) {
+			sk := storedKeyKept()
+			return sk, decode(sk, data)
+		}
+	}
+	return map[string]storedKeyLoader{
+		"LoadKeyFromBytes": {false, (*StoredKey).Bytes, LoadKeyFromBytes, false},
+		"LoadKeyFromJSON":  {true, (*StoredKey).JSON, LoadKeyFromJSON, false},
+		"UnmarshalCBOR":    {false, (*StoredKey).Bytes, into((*StoredKey).UnmarshalCBOR), true},
+		"UnmarshalJSON":    {true, (*StoredKey).JSON, into((*StoredKey).UnmarshalJSON), true},
+		"cbor.Unmarshal":   {false, (*StoredKey).Bytes, into(func(sk *StoredKey, data []byte) error { return cbor.Unmarshal(data, sk) }), true},
+		"json.Unmarshal":   {true, (*StoredKey).JSON, into(func(sk *StoredKey, data []byte) error { return json.Unmarshal(data, sk) }), true},
+	}
+}
+
+// checkKept fails the test if a loader that failed returned a stored key, or
+// changed the stored key that it decodes into.
+func (l storedKeyLoader) checkKept(t *testing.T, sk *StoredKey) {
+	t.Helper()
+	switch {
+	case !l.keeps && sk != nil:
+		t.Errorf("got a stored key of type %.8q", sk.Type)
+	case l.keeps && sk.Text() != storedKeyKept().Text():
+		t.Errorf("the stored key is %.16q, want %q as before", sk.Text(), storedKeyKept().Text())
+	}
+}
+
+// TestStoredKey_EncodingSize checks that every way to load the CBOR or JSON
+// format of a stored key accepts maxKeyEncodingSize bytes and refuses one byte
+// more, although it is a valid encoding of a key that the loader accepts, and
+// that a stored key that is decoded into keeps its key then: a loader without
+// a bound lets a peer that sends a key use up time and memory.
+func TestStoredKey_EncodingSize(t *testing.T) {
+	t.Parallel()
+
+	// encoded returns a stored key of type "AAAA…" in exactly size bytes of a
+	// format, which no regular encoding of a key within maxKeyTypeSize and
+	// maxKeySize reaches. JSON takes white space. CBOR takes its key as an
+	// array of integers, of two bytes each, and a type name that fills the
+	// rest up: one of 24 to 255 bytes has a header of two bytes.
+	const cborKeySize = 8100
+	encoded := func(t *testing.T, json bool, size int) []byte {
+		t.Helper()
+		if json {
+			const start, end = `{"t":"AAAA","k":"AQ=="`, `}`
+			return []byte(start + strings.Repeat(" ", size-len(start)-len(end)) + end)
+		}
+		data := []byte{0xA2, 0x61, 'k', 0x99, cborKeySize >> 8, cborKeySize & 0xFF}
+		data = append(data, bytes.Repeat([]byte{0x18, 0xFF}, cborKeySize)...)
+		name, err := cbor.Marshal(strings.Repeat("A", size-len(data)-4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append(append(data, 0x61, 't'), name...)
+		if len(data) != size {
+			t.Fatalf("encoding of %d bytes: got %d bytes", size, len(data))
+		}
+		return data
+	}
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			wantKey := []byte{1}
+			if !l.json {
+				wantKey = bytes.Repeat([]byte{0xFF}, cborKeySize)
+			}
+			sk, err := l.load(encoded(t, l.json, maxKeyEncodingSize))
+			if err != nil || !strings.HasPrefix(sk.Type, "AAAA") || !bytes.Equal(sk.Key(), wantKey) {
+				t.Fatalf("at the bound: got %v, want the stored key", err)
+			}
+
+			sk, err = l.load(encoded(t, l.json, maxKeyEncodingSize+1))
+			if !errors.Is(err, ErrInvalidFormat) {
+				t.Fatalf("one byte above the bound: got %v, want ErrInvalidFormat", err)
+			}
+			l.checkKept(t, sk)
+		})
+	}
+}
+
+// TestStoredKey_FieldSizes checks that every way to load the CBOR or JSON
+// format of a stored key accepts a type name of maxKeyTypeSize bytes with a
+// key of maxKeySize bytes, also a name that JSON writes in six bytes for each
+// of its own, and refuses one byte more of either: the two bounds keep the
+// encoding of every stored key that a loader accepted within what the loader
+// accepts, so that a stored key that loaded once loads again.
+func TestStoredKey_FieldSizes(t *testing.T) {
+	t.Parallel()
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			encoded := func(typeSize, keySize int) []byte {
+				data, err := l.marshal(NewStoredKey(strings.Repeat("<", typeSize), true, bytes.Repeat([]byte{0xFF}, keySize)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+
+			sk, err := l.load(encoded(maxKeyTypeSize, maxKeySize))
+			if err != nil || len(sk.Type) != maxKeyTypeSize || !sk.IsPrivate || len(sk.Key()) != maxKeySize {
+				t.Fatalf("at the bounds: got %v, want the stored key", err)
+			}
+			// What the loader accepted, the stored key encodes to the same
+			// bytes again.
+			if again, err := l.marshal(sk); err != nil || !bytes.Equal(again, encoded(maxKeyTypeSize, maxKeySize)) {
+				t.Fatalf("at the bounds: the stored key does not encode as before: %v", err)
+			}
+
+			for name, data := range map[string][]byte{
+				"type name": encoded(maxKeyTypeSize+1, maxKeySize),
+				"key":       encoded(maxKeyTypeSize, maxKeySize+1),
+			} {
+				sk, err := l.load(data)
+				if !errors.Is(err, ErrInvalidFormat) {
+					t.Fatalf("%s one byte above its bound: got %v, want ErrInvalidFormat", name, err)
+				}
+				l.checkKept(t, sk)
+			}
+		})
+	}
+}
+
 func TestLoadKey_RejectsInvalidData(t *testing.T) {
 	t.Parallel()
 

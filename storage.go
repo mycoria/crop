@@ -55,7 +55,11 @@ type storedKeyEncoding struct {
 }
 
 // NewStoredKey returns a stored key of the type that holds a copy of the key,
-// a private key if private is set. It checks neither: LoadKeyPair does.
+// a private key if private is set. It checks neither: LoadKeyPair does. Nor
+// does it bound them: Text, Bytes and JSON encode a stored key of any size,
+// while the loaders refuse more than 4096 bytes of text, and of the CBOR and
+// JSON formats a type name of more than 256 bytes and a key of more than
+// 8 KiB, several times what the supported key pairs need.
 func NewStoredKey(keyType string, private bool, key []byte) *StoredKey {
 	return newStoredKey(keyType, private, bytes.Clone(key))
 }
@@ -226,8 +230,41 @@ func (sk *StoredKey) Bytes() ([]byte, error) {
 	return sk.MarshalCBOR()
 }
 
-// LoadKeyFromBytes loads a stored key from the binary format.
+// maxKeyEncodingSize bounds the CBOR and JSON formats: the longest supported
+// key, a 2725-byte MLDSA87-ECDSA-P521-SHA512 public key, encodes to 2760 bytes
+// of CBOR and 3676 of JSON. Decoding takes time and memory in proportion to
+// its input, so unbounded input would let a peer that sends a key use up
+// both. The bound leaves room for white space and for the other encodings of a
+// key that the decoders accept, such as an array of integers for its bytes.
+const maxKeyEncodingSize = 16 * 1024
+
+// maxKeyTypeSize and maxKeySize bound the type name and the key that the CBOR
+// and JSON loaders accept, at several times the longest supported ones: a type
+// name of 25 bytes and a key of 2725 bytes. They keep every encoding of a
+// stored key that a loader accepted within maxKeyEncodingSize, so that the
+// loader accepts it again: JSON, the longest, writes a byte of a type name in
+// up to six bytes, such as "<", and three bytes of a key in four.
+const (
+	maxKeyTypeSize = 256
+	maxKeySize     = 8 * 1024
+)
+
+// checkKeyEncodingSize refuses the CBOR or JSON encoding of a stored key that
+// is longer than maxKeyEncodingSize, before any of it is decoded.
+func checkKeyEncodingSize(format string, data []byte) error {
+	if len(data) > maxKeyEncodingSize {
+		return fmt.Errorf("%w: %s key longer than %d bytes", ErrInvalidFormat, format, maxKeyEncodingSize)
+	}
+	return nil
+}
+
+// LoadKeyFromBytes loads a stored key from the binary format. It fails with
+// ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
+// and for a type name of more than 256 bytes or a key of more than 8 KiB.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
+	if err := checkKeyEncodingSize("CBOR", data); err != nil {
+		return nil, err
+	}
 	var encoded storedKeyEncoding
 	// Unmarshal uses CBOR's default options: it bounds nesting and the
 	// number of elements, but accepts many encodings of a key, such as
@@ -246,8 +283,13 @@ func (sk *StoredKey) JSON() ([]byte, error) {
 	return sk.MarshalJSON()
 }
 
-// LoadKeyFromJSON loads a stored key from json.
+// LoadKeyFromJSON loads a stored key from json. It fails with ErrInvalidFormat
+// for more than 16 KiB of input, which it does not decode, and for a type name
+// of more than 256 bytes or a key of more than 8 KiB.
 func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
+	if err := checkKeyEncodingSize("JSON", data); err != nil {
+		return nil, err
+	}
 	var encoded storedKeyEncoding
 	// Unmarshal accepts many encodings of a key. For example, it matches keys
 	// without regard to case, lets a repeated key win, ignores unknown keys,
@@ -261,12 +303,27 @@ func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
 }
 
 // loadStoredKeyEncoding returns the stored key of a decoded encoding, which
-// must have a type and a key.
+// must have a type and a key, neither longer than the loaders accept.
 func loadStoredKeyEncoding(encoded *storedKeyEncoding) (*StoredKey, error) {
 	if len(encoded.Type) == 0 || len(encoded.Key) == 0 {
 		return nil, ErrInvalidFormat
 	}
+	if err := encoded.checkSize(); err != nil {
+		return nil, err
+	}
 	return newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key), nil
+}
+
+// checkSize refuses a decoded encoding whose type name is longer than
+// maxKeyTypeSize or whose key is longer than maxKeySize.
+func (encoded *storedKeyEncoding) checkSize() error {
+	switch {
+	case len(encoded.Type) > maxKeyTypeSize:
+		return fmt.Errorf("%w: key type name longer than %d bytes", ErrInvalidFormat, maxKeyTypeSize)
+	case len(encoded.Key) > maxKeySize:
+		return fmt.Errorf("%w: key longer than %d bytes", ErrInvalidFormat, maxKeySize)
+	}
+	return nil
 }
 
 // encoding returns the encoding of the stored key, its key included, to f,
@@ -305,10 +362,15 @@ func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
 // key, which it replaces as a whole, so that copies made before keep the
 // previous key. It leaves the stored key as it is for CBOR null and
 // undefined, as CBOR does for a struct. It checks neither the type nor the
-// key: LoadKeyPair does. It fails with ErrBurned after Burn, and for a nil
-// stored key, such as the nil pointer that a caller's struct embeds.
+// key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil stored
+// key, such as the nil pointer that a caller's struct embeds, and with
+// ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
+// and for a type name of more than 256 bytes or a key of more than 8 KiB.
 func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
+		return err
+	}
+	if err := checkKeyEncodingSize("CBOR", data); err != nil {
 		return err
 	}
 	var encoded *storedKeyEncoding // Stays nil for null and undefined.
@@ -319,6 +381,9 @@ func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 		return err
 	}
 	if encoded != nil {
+		if err := encoded.checkSize(); err != nil {
+			return err
+		}
 		*sk = *newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key)
 	}
 	return nil
@@ -341,10 +406,15 @@ func (sk StoredKey) MarshalJSON() (data []byte, err error) {
 // key, which it replaces as a whole, so that copies made before keep the
 // previous key. It leaves the stored key as it is for null, as encoding/json
 // expects. It checks neither the type nor the key: LoadKeyPair does. It fails
-// with ErrBurned after Burn, and for a nil stored key, such as the nil pointer
-// that a caller's struct embeds.
+// with ErrBurned after Burn, for a nil stored key, such as the nil pointer
+// that a caller's struct embeds, and with ErrInvalidFormat for more than
+// 16 KiB of input, which it does not decode, and for a type name of more than
+// 256 bytes or a key of more than 8 KiB.
 func (sk *StoredKey) UnmarshalJSON(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
+		return err
+	}
+	if err := checkKeyEncodingSize("JSON", data); err != nil {
 		return err
 	}
 	var encoded *storedKeyEncoding // Stays nil for null.
@@ -355,6 +425,9 @@ func (sk *StoredKey) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if encoded != nil {
+		if err := encoded.checkSize(); err != nil {
+			return err
+		}
 		*sk = *newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key)
 	}
 	return nil
