@@ -530,6 +530,42 @@ func ExampleStorageCipher_NewWriter() {
 	// restored: the file's content
 }
 
+// A backup program lets crop decide whether compressing a file pays. The size
+// of a compressed stream shows how well its data compresses, so a program that
+// stores secrets next to data that others choose does not compress them.
+func ExampleCompressionType() {
+	km, err := crop.NewKeyMaker(crop.SolidV1.KeyMakerType(), crop.NewSecret(32))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer km.Burn()
+	sc, err := crop.NewStorageCipher(crop.SolidV1.CipherType(), km, "example compression", 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	for name, data := range map[string][]byte{
+		"access.log": bytes.Repeat([]byte("GET /index.html 200\n"), 10_000),
+		"random.bin": crop.NewSecret(200_000),
+	} {
+		sealed, err := sc.Seal(data, []byte(name), &crop.StorageInfo{Name: name, Compression: crop.CompressionTypeAuto})
+		if err != nil {
+			log.Fatal(err)
+		}
+		// Open decompresses the data, and its metadata tells the outcome.
+		opened, info, err := sc.Open(sealed, []byte(name))
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("%s: compression %q, smaller: %t, restored: %t\n",
+			info.Name, info.Compression, len(sealed) < len(data), bytes.Equal(opened, data))
+	}
+
+	// Unordered output:
+	// access.log: compression "DEFLATE", smaller: true, restored: true
+	// random.bin: compression "", smaller: false, restored: true
+}
+
 // A program rotates its storage key: it seals with the new key, whose key ID
 // is 2, and opens each stream with the key whose ID the stream names, until it
 // has sealed every stream again.
