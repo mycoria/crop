@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	mathRand "math/rand"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -533,9 +535,9 @@ var typedParties = map[MsgAuthCodeType][2]string{
 }
 
 // TestNewAuthCodeHandlerFromKeyMaker checks that two peers each deriving
-// their keys from the shared key maker get matching handlers, equal to
-// handlers built from manually derived keys, and that equal parties are
-// rejected.
+// their keys from a key maker of the shared key material get matching
+// handlers, equal to handlers built from manually derived keys, and that
+// equal parties are rejected.
 func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 	t.Parallel()
 
@@ -553,7 +555,12 @@ func TestNewAuthCodeHandlerFromKeyMaker(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: alice handler: %v", act, err)
 		}
-		bob, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "bob", "alice", NewLooseSequenceChecker())
+		// Bob has a key maker of his own: one key maker keys one end only.
+		bobKM, err := NewKeyMaker(KeyMakerTypeBLAKE3, bytes.Clone(testKeyMaterial))
+		if err != nil {
+			t.Fatalf("%s: NewKeyMaker: %v", act, err)
+		}
+		bob, err := NewAuthCodeHandlerFromKeyMaker(act, bobKM, "ctx", "bob", "alice", NewLooseSequenceChecker())
 		if err != nil {
 			t.Fatalf("%s: bob handler: %v", act, err)
 		}
@@ -627,6 +634,180 @@ func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 				t.Fatalf("%s: failed key for %q: expected ErrBurned and no handler, got %v, %v", act, failParty, handler, err)
 			}
 		}
+	}
+}
+
+// TestNewAuthCodeHandlerFromKeyMaker_SingleUse checks that each of crop's key
+// makers hands out the MAC key of a key context and party once: a second
+// verifier would accept the messages of the first again under its own
+// sequence checker, a second signer would number its messages like the first,
+// and the other end of the pair, or any handler that verifies with the key
+// that another signs with, would accept that one's MACs sent back. Other
+// contexts, parties and MAC types stay possible, a handler that is refused or
+// fails takes no keys, the key context and party are kept apart, and a burned
+// key maker fails with its own error. The steps run in order on one key maker.
+func TestNewAuthCodeHandlerFromKeyMaker_SingleUse(t *testing.T) {
+	t.Parallel()
+
+	for _, kmc := range allKeyMakers {
+		for i, act := range allAuthCodeTypes {
+			t.Run(fmt.Sprintf("%s/%s", kmc.kmt, act), func(t *testing.T) {
+				t.Parallel()
+
+				km := newTestKeyMaker(t, kmc.kmt)
+				otherType := allAuthCodeTypes[(i+1)%len(allAuthCodeTypes)]
+				if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "a", "b", nil); err == nil || errors.Is(err, ErrCannotReuse) {
+					t.Fatalf("without a sequence checker: got %v, want its own error", err)
+				}
+				for _, tc := range []struct {
+					name                   string
+					act                    MsgAuthCodeType
+					keyContext, local, rem string
+					reuse                  bool
+				}{
+					{"first, after a handler that failed took no keys", act, "ctx", "a", "b", false},
+					{"again", act, "ctx", "a", "b", true},
+					{"second signer", act, "ctx", "a", "c", true},
+					{"second verifier", act, "ctx", "c", "b", true},
+					{"the other end", act, "ctx", "b", "a", true},
+					{"a verifier of its MACs", act, "ctx", "c", "a", true},
+					{"a signer with its verify key", act, "ctx", "b", "c", true},
+					{"the refused handlers took no keys", act, "ctx", "c", "d", false},
+					{"other key context", act, "ctx2", "a", "b", false},
+					{"other MAC type", otherType, "ctx", "a", "b", false},
+					{"joined alike 1", act, "x y", "z", "w", false},
+					{"joined alike 2", act, "x", "y z", "w2", false},
+				} {
+					_, err := NewAuthCodeHandlerFromKeyMaker(tc.act, km, tc.keyContext, tc.local, tc.rem, NewStrictSequenceChecker())
+					switch {
+					case tc.reuse && !errors.Is(err, ErrCannotReuse):
+						t.Errorf("%s: got %v, want ErrCannotReuse", tc.name, err)
+					case !tc.reuse && err != nil:
+						t.Errorf("%s: %v", tc.name, err)
+					}
+				}
+
+				km.Burn()
+				for range 2 {
+					if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "new", "a", "b", NewStrictSequenceChecker()); !errors.Is(err, ErrBurned) {
+						t.Fatalf("from a burned key maker: got %v, want ErrBurned", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestNewAuthCodeHandlerFromKeyMaker_Replay feeds a key maker the replay that
+// its registry stops: a peer accepted a message, and a second handler for the
+// same keys, which starts with a sequence checker that has seen nothing,
+// would accept it again. The key maker refuses that handler, also with the
+// sequence checker of the first, and the first one keeps working.
+func TestNewAuthCodeHandlerFromKeyMaker_Replay(t *testing.T) {
+	t.Parallel()
+
+	for _, kmc := range allKeyMakers {
+		for _, act := range allAuthCodeTypes {
+			t.Run(fmt.Sprintf("%s/%s", kmc.kmt, act), func(t *testing.T) {
+				t.Parallel()
+
+				aliceKeys, bobKeys := newTestKeyMaker(t, kmc.kmt), newTestKeyMaker(t, kmc.kmt)
+				alice, err := NewAuthCodeHandlerFromKeyMaker(act, aliceKeys, "ctx", "alice", "bob", NewStrictSequenceChecker())
+				if err != nil {
+					t.Fatal(err)
+				}
+				checker := NewStrictSequenceChecker()
+				bob, err := NewAuthCodeHandlerFromKeyMaker(act, bobKeys, "ctx", "bob", "alice", checker)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mac := mustSign(t, alice, "msg", []byte("data"))
+				if err := bob.Verify("msg", []byte("data"), mac); err != nil {
+					t.Fatal(err)
+				}
+
+				for name, seqChecker := range map[string]SequenceChecker{
+					"a new sequence checker":    NewStrictSequenceChecker(),
+					"the same sequence checker": checker,
+				} {
+					second, err := NewAuthCodeHandlerFromKeyMaker(act, bobKeys, "ctx", "bob", "alice", seqChecker)
+					if !errors.Is(err, ErrCannotReuse) || second != nil {
+						t.Fatalf("second handler with %s: got %v, want ErrCannotReuse and no handler", name, err)
+					}
+				}
+
+				if err := bob.Verify("msg", []byte("data"), mac); !errors.Is(err, ErrAuthCodeInvalid) {
+					t.Fatalf("replay to the first handler: got %v, want ErrAuthCodeInvalid", err)
+				}
+				if err := bob.Verify("msg", []byte("data"), mustSign(t, alice, "msg", []byte("data"))); err != nil {
+					t.Fatalf("next message to the first handler: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestNewAuthCodeHandlerFromKeyMaker_ForeignKeyMaker checks that a key maker
+// that is not crop's, also one that wraps crop's or embeds it, and so has its
+// registry, keys a handler as often as it is asked to, and takes no keys of
+// crop's key maker: its DeriveKey may derive other keys, of which the registry
+// knows nothing, so that it would refuse handlers that share no key.
+func TestNewAuthCodeHandlerFromKeyMaker_ForeignKeyMaker(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		km := newTestKeyMaker(t, KeyMakerTypeBLAKE3)
+		for name, foreign := range map[string]KeyMaker{
+			"wrapped":  struct{ KeyMaker }{km},
+			"embedded": struct{ *BLAKE3KeyMaker }{km.(*BLAKE3KeyMaker)},
+		} {
+			for range 2 {
+				if _, err := NewAuthCodeHandlerFromKeyMaker(act, foreign, "ctx", "a", "b", NewStrictSequenceChecker()); err != nil {
+					t.Fatalf("%s: %s key maker: %v", act, name, err)
+				}
+			}
+		}
+		if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "a", "b", NewStrictSequenceChecker()); err != nil {
+			t.Errorf("%s: the wrapped key maker itself: %v", act, err)
+		}
+	}
+}
+
+// TestNewAuthCodeHandlerFromKeyMaker_Concurrent checks, under the race
+// detector, that of many goroutines that ask one key maker for the same
+// handler exactly one gets it, and the others ErrCannotReuse.
+func TestNewAuthCodeHandlerFromKeyMaker_Concurrent(t *testing.T) {
+	t.Parallel()
+
+	for _, kmc := range allKeyMakers {
+		t.Run(kmc.kmt.String(), func(t *testing.T) {
+			t.Parallel()
+
+			km := newTestKeyMaker(t, kmc.kmt)
+			const goroutines = 16
+			var (
+				wg    sync.WaitGroup
+				made  atomic.Int32
+				taken atomic.Int32
+			)
+			for range goroutines {
+				wg.Go(func() {
+					_, err := NewAuthCodeHandlerFromKeyMaker(MsgAuthCodeTypeHMACSHA512, km, "ctx", "a", "b", NewStrictSequenceChecker())
+					switch {
+					case err == nil:
+						made.Add(1)
+					case errors.Is(err, ErrCannotReuse):
+						taken.Add(1)
+					default:
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+			if made.Load() != 1 || taken.Load() != goroutines-1 {
+				t.Fatalf("%d handlers made and %d refused, want 1 and %d", made.Load(), taken.Load(), goroutines-1)
+			}
+		})
 	}
 }
 

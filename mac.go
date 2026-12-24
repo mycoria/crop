@@ -89,9 +89,37 @@ func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqCheck
 // key for the local party, the verify key for the remote party. Two peers get
 // a matching handler pair by each passing their own name as localParty. The
 // parties must differ, so that the keys differ. Reserve the key context and
-// parties for these MAC keys, so that no other derived key equals them. The
-// same key maker, context and parties give the same keys, which need the same
-// sequence checker, as for [NewAuthCodeHandler].
+// parties for these MAC keys, so that no other derived key equals them.
+//
+// The keys are single-use: a second handler that verified with the same key
+// would accept the same messages again under its own sequence checker, and a
+// second one that signed with it would number its messages like the first. A
+// crop key maker, such as those that NewKeyMaker and key exchanges return,
+// hands each MAC key out once and refuses any other handler with
+// ErrCannotReuse, also one with the same sequence checker, and the other end
+// of the pair, which would accept the MACs of this end sent back: each peer
+// makes its end from a key maker of its own, and a program that holds both
+// ends makes the second key maker from a copy of the key material, as Burn
+// clears the slice that a key maker was made from. Keep a handler for as long
+// as its keys are in use, and give each connection of two peers a key context
+// of its own.
+//
+// A key maker keeps a record of every MAC key it handed out, with its key
+// context and party, until the key maker itself is dropped: burning a handler
+// or the key maker frees none of it. So make the handlers of many connections
+// from a key maker per session or peer, such as the one a key exchange
+// returns, not from one that lives as long as the program, and bound the
+// length of a key context or party that a peer chooses.
+//
+// Nothing refuses where the same keys are derived elsewhere: from a key maker
+// made again from the same key material, such as after a restart, or from a
+// KeyMaker of another package, also one that wraps or embeds crop's. There,
+// the same key maker, context and parties give the same keys, which need the
+// same sequence checker, as for [NewAuthCodeHandler]. Never copy the struct
+// of a key maker, which go vet reports: the copy derives the same keys, and
+// may share the record of the MAC keys handed out, but not the lock that
+// guards it.
+//
 // The derived keys are cleared before returning. It returns [ErrNotAllowed] for
 // a type that the allow list does not allow (see [SetAllowedSuites]), and an
 // error for a nil key maker.
@@ -104,6 +132,18 @@ func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext
 	}
 	if localParty == remoteParty {
 		return nil, errPartiesMustDiffer
+	}
+	// Only crop's key makers record the MAC keys that they handed out. Check
+	// the type, not the methods, as NewSessionCipher does: a type of another
+	// package that embeds one of crop's key makers has its registry, but may
+	// derive other keys with a DeriveKey of its own, for which the registry
+	// would refuse handlers that share no key.
+	var registry interface{ takeMACKeys(keys ...macKey) error }
+	switch km := km.(type) {
+	case *BLAKE3KeyMaker:
+		registry = km
+	case *HKDFSHA512KeyMaker:
+		registry = km
 	}
 
 	// Bind the MAC type into the derivation, so that different MAC types are
@@ -125,7 +165,63 @@ func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext
 
 	// Both HMAC and keyed BLAKE3 copy the keys into their hash states, so the
 	// derived keys can be cleared after creating the handler.
-	return act.New(signKey, verifyKey, seqChecker)
+	handler, err := act.New(signKey, verifyKey, seqChecker)
+	if err != nil || registry == nil {
+		return handler, err
+	}
+	// Take the keys only once the handler is complete, so that a call that
+	// fails takes none, and fails with its own error again when retried.
+	err = registry.takeMACKeys(
+		macKey{macType: act, keyContext: keyContext, party: localParty},
+		macKey{macType: act, keyContext: keyContext, party: remoteParty},
+	)
+	if err != nil {
+		handler.Burn()
+		return nil, err
+	}
+	return handler, nil
+}
+
+// macKey identifies a MAC key that a key maker derives for a handler. The
+// fields are kept apart, so that no two key contexts and parties can name the
+// same key, as joined strings could. It does not record whether the handler
+// signs or verifies with the key: a key maker hands each key out once, to one
+// end of a pair.
+type macKey struct {
+	macType    MsgAuthCodeType
+	keyContext string
+	party      string
+}
+
+// macKeys records which MAC keys a key maker handed out, so that it can
+// refuse to key a second MsgAuthCodeHandler with them: a second verifier
+// would accept the same messages again under its own sequence checker, and a
+// second signer would number its messages like the first. As both ends of a
+// pair use the same two keys, one key maker makes one end only, and so no
+// signer can ever share its key maker with a verifier of its own MACs.
+type macKeys struct {
+	lock  sync.Mutex
+	taken map[macKey]struct{}
+}
+
+// takeMACKeys records the keys, or returns ErrCannotReuse and records none if
+// one of them was taken before.
+func (mk *macKeys) takeMACKeys(keys ...macKey) error {
+	mk.lock.Lock()
+	defer mk.lock.Unlock()
+
+	for _, k := range keys {
+		if _, ok := mk.taken[k]; ok {
+			return fmt.Errorf("%w: the MAC key of %q for party %q is taken", ErrCannotReuse, k.keyContext, k.party)
+		}
+	}
+	if mk.taken == nil {
+		mk.taken = make(map[macKey]struct{}, len(keys))
+	}
+	for _, k := range keys {
+		mk.taken[k] = struct{}{}
+	}
+	return nil
 }
 
 // check returns an error for a MAC type that crop does not know or that the

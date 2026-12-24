@@ -12,8 +12,11 @@ import (
 // else, and keep it for as long as the keys are in use:
 //
 //   - With a new checker, a handler with the same keys accepts old messages
-//     again. crop's checkers keep their state in memory only, so a program that
-//     restarts needs new keys.
+//     again. A crop key maker refuses to key a second handler with the same
+//     keys (see [NewAuthCodeHandlerFromKeyMaker]); nothing refuses one made
+//     from the keys themselves, or from a key maker made again. crop's
+//     checkers keep their state in memory only, so a program that restarts
+//     needs new keys.
 //   - A checker that handlers for several peers share takes the numbers of one
 //     peer for replays of another's, and rejects genuine messages.
 type SequenceChecker interface {

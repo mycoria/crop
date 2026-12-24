@@ -163,6 +163,8 @@ type Blake3Keymaker = BLAKE3KeyMaker
 type BLAKE3KeyMaker struct {
 	// sessionChains refuses to hand out a session's keys twice.
 	sessionChains
+	// macKeys refuses to hand out a MAC key twice.
+	macKeys
 
 	// lock keeps Burn from changing the material while deriving keys.
 	lock sync.RWMutex
@@ -257,6 +259,8 @@ func (b3km *BLAKE3KeyMaker) Burn() {
 type HKDFSHA512KeyMaker struct {
 	// sessionChains refuses to hand out a session's keys twice.
 	sessionChains
+	// macKeys refuses to hand out a MAC key twice.
+	macKeys
 
 	// lock keeps Burn from changing the material while deriving keys.
 	lock sync.RWMutex
