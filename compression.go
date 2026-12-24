@@ -612,19 +612,19 @@ func (sr *storageReader) startFrame() {
 		return
 	}
 	sr.offset = frame.end()
-	sr.parts = frame.parts
+	sr.secrets.parts = frame.parts
 	sr.secrets.unread = nil
 }
 
 // openPart decompresses the next part into unread, or ends the reader if that
 // fails.
 func (sr *storageReader) openPart() {
-	data, err := sr.decompressor.open(sr.parts[0], sr.part)
+	data, err := sr.secrets.decompressor.open(sr.secrets.parts[0], sr.secrets.part)
 	if err != nil {
 		sr.fail(err)
 		return
 	}
-	sr.parts = sr.parts[1:]
+	sr.secrets.parts = sr.secrets.parts[1:]
 	sr.secrets.unread = data
 }
 

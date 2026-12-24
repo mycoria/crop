@@ -1176,8 +1176,8 @@ func storageCompressorCleared(c *storageCompressor) bool {
 // storageReaderCleared returns whether the reader of a compressed stream holds
 // no plaintext, but for the window of flate, which it dropped.
 func storageReaderCleared(sr *storageReader) bool {
-	return allZero(sr.secrets.plaintext[:cap(sr.secrets.plaintext)]) && allZero(sr.part) &&
-		sr.secrets.unread == nil && sr.parts == nil && sr.decompressor.r == nil
+	return allZero(sr.secrets.plaintext[:cap(sr.secrets.plaintext)]) && allZero(sr.secrets.part) &&
+		sr.secrets.unread == nil && sr.secrets.parts == nil && sr.secrets.decompressor.r == nil
 }
 
 // TestStorageCompression_Burn checks that the writers and readers of

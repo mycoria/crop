@@ -73,9 +73,10 @@ type secretHolder struct {
 // pairs, also configured ones, and their stored keys; key exchanges in both
 // roles, and the key makers they make; key makers; MAC handlers; challenges;
 // value hashers; session ciphers; storage ciphers with their writers, readers
-// and ReaderAts; and zero values. A new type of an existing family fails the
-// helpers that pick its secrets until they know it; a new family needs cases
-// here, which TestTypesFormat calls for.
+// and ReaderAts, and the writers and readers of compressed streams; and zero
+// values. A new type of an existing family fails the helpers that pick its
+// secrets until they know it; a new family needs cases here, which
+// TestTypesFormat calls for.
 func secretHolders(t *testing.T) map[string]secretHolder {
 	t.Helper()
 
@@ -204,40 +205,88 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 			add("session "+string(ct)+" "+party, s, string(ct), secrets...)
 		}
 
-		sc := newStorageCipher(t, ct)
-		streamKeys := keyMakerMaterial(t, sc.(*storageCipher).streamKeys)
-		add("storage "+string(ct), sc, string(ct), streamKeys)
+		addStorageHolders(t, add, ct)
+	}
+	return holders
+}
 
-		// The writer holds what was written until its chunk is full, and the
-		// reader the rest of the chunk that it read from.
-		plaintext := NewSecret(1000)
-		w, err := sc.NewWriter(io.Discard, nil, nil)
+// addStorageHolders adds a storage cipher of the type to the holders, with a
+// writer, a reader and a ReaderAt of its streams, and a writer and a reader of
+// a stream compressed with each type. A ReaderAt of a compressed stream holds
+// no plaintext either: it adds only offsets, behind a pointer.
+func addStorageHolders(t *testing.T, add func(name string, value any, details string, secrets ...[]byte), ct CipherType) {
+	t.Helper()
+
+	sc := newStorageCipher(t, ct)
+	streamKeys := keyMakerMaterial(t, sc.(*storageCipher).streamKeys)
+	add("storage "+string(ct), sc, string(ct), streamKeys)
+
+	// The writer holds what was written until its chunk is full, and the
+	// reader the rest of the chunk that it read from.
+	plaintext := NewSecret(1000)
+	w, err := sc.NewWriter(io.Discard, nil, nil)
+	if err == nil {
+		_, err = w.Write(plaintext)
+	}
+	if err != nil {
+		t.Fatalf("%s: write: %v", ct, err)
+	}
+	add("storage "+string(ct)+" writer", w, string(ct), plaintext, streamKeys)
+	sealed, err := sc.Seal(plaintext, nil, nil)
+	if err != nil {
+		t.Fatalf("%s: Seal: %v", ct, err)
+	}
+	r, err := sc.NewReader(bytes.NewReader(sealed), nil)
+	if err == nil {
+		_, err = r.Read(make([]byte, 10))
+	}
+	if err != nil {
+		t.Fatalf("%s: read: %v", ct, err)
+	}
+	add("storage "+string(ct)+" reader", r, string(ct), plaintext[10:], streamKeys)
+	ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
+	if err != nil {
+		t.Fatalf("%s: NewReaderAt: %v", ct, err)
+	}
+	add("storage "+string(ct)+" reader at", ra, string(ct), streamKeys)
+
+	// A compressed stream's writer holds what was written in its
+	// compressor. Its reader holds the parts of the chunk it read from,
+	// which are compressed, the data of the part it opened, and in the
+	// decompressor, that part compressed. The data repeats a random block,
+	// so that it compresses, but shares no run of bytes with what Format
+	// prints, as text might.
+	for _, compression := range streamCompressionTypes {
+		name := "storage " + string(ct) + " " + string(compression)
+		info := &StorageInfo{Compression: compression}
+		w, err := sc.NewWriter(io.Discard, nil, info)
 		if err == nil {
 			_, err = w.Write(plaintext)
 		}
 		if err != nil {
-			t.Fatalf("%s: write: %v", ct, err)
+			t.Fatalf("%s: write: %v", name, err)
 		}
-		add("storage "+string(ct)+" writer", w, string(ct), plaintext, streamKeys)
-		sealed, err := sc.Seal(plaintext, nil, nil)
+		add(name+" writer", w, string(ct), plaintext, streamKeys)
+
+		data := bytes.Repeat(randomData(name, 200), storagePartSize/200+10)
+		sealed, err := sc.Seal(data, nil, info)
 		if err != nil {
-			t.Fatalf("%s: Seal: %v", ct, err)
+			t.Fatalf("%s: Seal: %v", name, err)
 		}
 		r, err := sc.NewReader(bytes.NewReader(sealed), nil)
-		if err == nil {
-			_, err = r.Read(make([]byte, 10))
-		}
 		if err != nil {
-			t.Fatalf("%s: read: %v", ct, err)
+			t.Fatalf("%s: NewReader: %v", name, err)
 		}
-		add("storage "+string(ct)+" reader", r, string(ct), plaintext[10:], streamKeys)
-		ra, err := sc.NewReaderAt(bytes.NewReader(sealed), int64(len(sealed)), nil)
-		if err != nil {
-			t.Fatalf("%s: NewReaderAt: %v", ct, err)
+		parts := r.(*storageReader).secrets.parts
+		if len(parts) != 2 || parts[0].stored || parts[1].stored {
+			t.Fatalf("%s: the first chunk holds %d parts, want 2 compressed ones", name, len(parts))
 		}
-		add("storage "+string(ct)+" reader at", ra, string(ct), streamKeys)
+		first, second := parts[0].body[:32], parts[1].body[:32]
+		if _, err := r.Read(make([]byte, 10)); err != nil {
+			t.Fatalf("%s: read: %v", name, err)
+		}
+		add(name+" reader", r, string(ct), data[10:42], first, second, streamKeys)
 	}
-	return holders
 }
 
 // exchangePrivateKey returns the private key of a key exchange, or nil for one
@@ -466,12 +515,12 @@ var formatExempt = map[string]string{
 	"SignatureOptions":      "holds a signature context, which is not secret",
 	"storageBoundary":       "holds offsets",
 	"storageCompressor":     "holds plaintext, but only behind the pointer of a storageWriter",
-	"storageDecompressor":   "holds plaintext, but only behind the pointer of a storageReader, or within a call of ReadAt",
-	"storageFrame":          "holds plaintext, but only within a call",
+	"storageDecompressor":   "holds plaintext, but only in a storageReaderSecrets, or within a call of ReadAt",
+	"storageFrame":          "holds plaintext only in the parts of a reader's frame, within a call",
 	"StorageInfo":           "holds the caller's metadata, which the caller may print, as its plaintext",
 	"storageInfoWire":       "is the encoding of StorageInfo, never handed out",
 	"storageOffsets":        "holds offsets",
-	"storagePart":           "holds plaintext, but only behind the pointer of a storageReader, or within a call",
+	"storagePart":           "holds plaintext, but only in a storageReaderSecrets, or within a call",
 	"storageReaderSecrets":  "holds a reader's plaintext, but only behind the pointer of a storageReader",
 	"storageStream":         "holds a stream's AEAD, but only behind the pointers of the storage writers and readers",
 	"storageWriterSecrets":  "holds a writer's plaintext, but only behind the pointer of a storageWriter",

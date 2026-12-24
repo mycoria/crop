@@ -1757,7 +1757,7 @@ func (sr *storageReader) readAll(sealed, additionalData []byte) ([]byte, error) 
 	// data is shorter than its stream. The buffer is never reallocated, which
 	// would leave a copy of the data.
 	size := int64(len(sealed))
-	if sr.part != nil {
+	if sr.secrets.part != nil {
 		// The last chunk tells the size of compressed data, at most
 		// storageFrameMaxData for each chunk of the stream.
 		ra, err := sr.cipher.NewReaderAt(bytes.NewReader(sealed), size, additionalData)
@@ -2009,14 +2009,9 @@ type storageReader struct {
 	// documentation). It is never nil.
 	secrets *storageReaderSecrets
 	index   uint64
-	// For a compressed stream, parts are the parts of the opened chunk's data
-	// that decompressor has yet to open, part is the buffer it does so into,
-	// which is nil for any other stream, and offset is where the next chunk's
-	// data starts in the data of the stream.
-	parts        []storagePart
-	part         []byte
-	decompressor storageDecompressor
-	offset       int64
+	// offset is where the next chunk's data starts in the data of a
+	// compressed stream.
+	offset int64
 	// err is the reader's final error, io.EOF after the last chunk.
 	err error
 }
@@ -2027,6 +2022,13 @@ type storageReaderSecrets struct {
 	// not returned yet.
 	plaintext []byte
 	unread    []byte
+	// For a compressed stream, parts are the parts of the opened chunk's data
+	// that decompressor has yet to open, and part is the buffer it does so
+	// into, which is nil for any other stream. The parts share the memory of
+	// plaintext, and decompressor holds the part it opens last.
+	parts        []storagePart
+	part         []byte
+	decompressor storageDecompressor
 }
 
 func (s *storageCipher) NewReader(r io.Reader, additionalData []byte) (StorageReader, error) {
@@ -2079,8 +2081,8 @@ func (sr *storageReader) start() error {
 		return err
 	}
 	if sr.info.compression() != "" {
-		sr.part = make([]byte, storagePartSize)
-		sr.decompressor.compression = sr.info.compression()
+		sr.secrets.part = make([]byte, storagePartSize)
+		sr.secrets.decompressor.compression = sr.info.compression()
 		sr.startFrame()
 		if sr.err != nil && sr.err != io.EOF { //nolint:errorlint // next sets io.EOF itself.
 			return sr.err
@@ -2104,7 +2106,7 @@ func (sr *storageReader) Read(p []byte) (int, error) {
 		sr.fail(ErrBurned)
 	}
 	for len(sr.secrets.unread) == 0 {
-		if len(sr.parts) > 0 {
+		if len(sr.secrets.parts) > 0 {
 			sr.openPart()
 			continue
 		}
@@ -2161,7 +2163,7 @@ func (sr *storageReader) next() {
 		sr.sealed[0] = sr.sealed[full]
 		sr.carried = true
 	}
-	if sr.part != nil {
+	if sr.secrets.part != nil {
 		sr.startFrame()
 	}
 }
@@ -2177,10 +2179,10 @@ func (sr *storageReader) fail(err error) {
 // clear.
 func (sr *storageReader) clear() {
 	clear(sr.secrets.plaintext[:cap(sr.secrets.plaintext)])
-	clear(sr.part)
+	clear(sr.secrets.part)
 	sr.secrets.unread = nil
-	sr.parts = nil
-	sr.decompressor = storageDecompressor{}
+	sr.secrets.parts = nil
+	sr.secrets.decompressor = storageDecompressor{}
 }
 
 // storageReaderAt opens the chunks of a stream that ReadAt reads.
