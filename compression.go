@@ -586,7 +586,9 @@ func (d *storageDecompressor) open(part storagePart, buf []byte) ([]byte, error)
 		return nil, err
 	}
 	// The DEFLATE stream must hold the part's data exactly, and fill the part.
-	// Never decompress past that, whatever it holds.
+	// Never accept more, whatever it holds: flate's Read decodes into its
+	// 32 KiB window, so it may decode up to that much past the data before the
+	// second read refuses the part.
 	if _, err := io.ReadFull(d.r, data); err != nil {
 		return nil, errStorageFrame
 	}

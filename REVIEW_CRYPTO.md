@@ -84,10 +84,19 @@ what you find as `REVIEW.md` says.
   messages, challenge responses, and often the names of the algorithms. They can replay, reorder,
   truncate and flood.
 - **Whoever controls storage** chooses stored keys and sealed streams, and can swap or roll
-  back items.
+  back items. A decompressor sees only chunks that authenticated, so such an attacker
+  cannot reach it without the key; any holder of the key can feed it any block, though
+  (section 5, _Gaps_).
 - **An observer of timing** can measure how long operations take: a co-tenant on the host,
-  or a peer that times responses. CROP keeps secret-dependent timing out of its own code, and relies on its
-  callees for theirs.
+  or a peer that times responses. CROP keeps secret-dependent timing out of its own code,
+  but for the compression that a caller asks for, and relies on its callees for theirs.
+- **An observer of sizes and access patterns**, such as whoever stores or carries sealed
+  streams, sees how long each stream is, and which chunks a reader fetches. Without
+  compression, they reveal of the data only its length, and which offsets are read. With the
+  compression that a
+  caller asks for, they show how well each region of the data compresses, from which an
+  attacker who can add data of their choice may guess a secret next to it, as CRIME and
+  BREACH do. `CompressionType` documents this.
 - **Out of scope:** an attacker who reads the process's memory (`Burn` only reduces how long
   secrets stay), a broken OS random source (Go crashes rather than return bad randomness), and
   physical side channels other than timing.
@@ -130,6 +139,13 @@ wipes, and, under _Using crop safely_, what callers must do.
   - CBOR on private keys.
 
   These run when a key is stored or loaded, not per message. Section 5 lists this as a gap.
+- Compressors and decompressors branch and index on their input, and so does CROP's own
+  handling of compressed streams: how it fits parts into chunks, whether compression pays,
+  and where `ReadAt` looks for an offset. All of it works on the data of a storage stream
+  that the caller asks to compress, which `AGENTS.md` allows as the one exception to
+  constant time: it covers no keys of CROP's own, and compression is off unless asked for.
+  For the same reason, `packLZ4` compares that data in variable time with what LZ4
+  decompressed it to.
 - `math/big` is variable time. CROP uses it only on the public `s` of an ECDSA signature.
 
 ### Randomness
@@ -201,7 +217,11 @@ another type.
   - the working memory of the base58, JSON and CBOR encoders and decoders, on the heap or,
     for small keys, on the stack;
   - the heap copy through which `rand.Read` passes the bytes of a `crypto/rand.Reader` that
-    the program set.
+    the program set;
+  - for a stream compressed with DEFLATE, the window and tables of flate's writer and the
+    window of its reader, which hold the stream's data. LZ4's tables lie inside its
+    compressors' structs, which a writer overwrites when it ends
+    (`(*storageCompressor).clear`).
 
 ### The allow list
 
@@ -361,7 +381,7 @@ not checked yet:
 | `(*storageCompressor).packLZ4` | `lz4.UncompressBlock` | decompresses what LZ4 made of a part | local | fails on an invalid block, and returns 0 for an empty one; the part is stored as it is unless the block decompresses to the data exactly |
 | `(*storageCompressor).store` | `binary.BigEndian.AppendUint32` | the header of a part stored as it is | local | at most 64 KiB, with the stored bit |
 | `(*storageCompressor).clear` | `lz4.Compressor`, `lz4.CompressorHC` | clears the LZ4 compressors' tables | local | the zero value overwrites the tables, which lie inside the structs: blocks of at most 64 KiB never make the HC compressor allocate its larger ones |
-| `(*storageDecompressor).open` | `lz4.UncompressBlock`, `flate.NewReader`, `flate.Resetter.Reset` | decompresses a part | storage, authenticated | the part must decompress to its size exactly, and never further; LZ4's assembly and flate's reader see only chunks that authenticated; flate reads nothing past the part from a `bytes.Reader`; Reset returns no error |
+| `(*storageDecompressor).open` | `lz4.UncompressBlock`, `flate.NewReader`, `flate.Resetter.Reset` | decompresses a part | storage, authenticated | the part must decompress to its size exactly: LZ4 writes no further, and flate's reader, which `io.ReadFull` reads as an `io.ReadCloser`, where the test cannot see it, decodes at most its 32 KiB window further before `open` refuses the part; flate reads nothing past the end of the DEFLATE stream, so bytes after it are refused; LZ4's assembly and flate's reader see only chunks that authenticated; Reset returns no error |
 
 ### `hash.go`
 
@@ -466,6 +486,14 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   is unlikely, as keys are encoded rarely, but nothing tells users to keep the timing of key
   storage private. Fix: document it on `StoredKey`, or encode with a constant-time
   implementation, which writes the same strings and so keeps the format.
+- **💎 > rare > high impact: a holder of the key reaches LZ4's assembly decoder with any
+  block.** On amd64, arm64 and arm, `lz4.UncompressBlock` runs as assembly without the bounds
+  checks of Go, and authentication keeps only attackers without the key away from it. A
+  compromised holder of the key, one of several that share it, can seal a stream with a
+  crafted block, which a bug in the decoder would turn into memory corruption on every
+  reader. Upstream fuzzes the assembly against its Go decoder, and `FuzzStorageFrame` fuzzes
+  CROP's frames. Fix: say on `CompressionTypeLZ4` that keys shared with less trusted parties
+  call for the build tag `noasm` or `purego`.
 - **💎 > rare > medium impact: a stored key has many CBOR and JSON encodings.**
   `LoadKeyFromBytes` and `LoadKeyFromJSON` accept many encodings of one key, such as
   duplicate and unknown keys, field names in any case, and an array of integers for the key's
