@@ -57,7 +57,7 @@ published vectors that the tests read, such as RFC 10073's.
 | `just check` | Everything CI runs: lint (including the format check), tests with race detector and coverage floor, tests with the runtime/secret experiment, fuzz smoke test, vulnerability scan, module checks |
 | `just fmt` | Format the code as lint checks it |
 | `just test` | Quick test run |
-| `just lint` | golangci-lint, in the version pinned in `tools/go.mod` |
+| `just lint` | golangci-lint, in the version pinned in `tools/go.mod`, also on the build with `GOEXPERIMENT=runtimesecret` |
 | `just cover` | Tests with the race detector, and without assembly; fails below the coverage floor in `scripts/coverage.sh` |
 | `just test-secret` | Tests with `GOEXPERIMENT=runtimesecret`, the only run of `TestSecretDoErases` |
 | `just fuzz` | Every fuzz target for 10s (`FUZZTIME=1m just fuzz` for longer) |

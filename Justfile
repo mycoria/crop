@@ -8,11 +8,12 @@ export GOWORK := "off"
 default:
     @just --list
 
-# Check the golangci-lint config, as CI does, then lint with the version pinned in tools/go.mod
+# Check the golangci-lint config, as CI does, then lint with the version pinned in tools/go.mod, also the build with Go's runtime/secret experiment
 lint:
     @echo "Running golangci-lint..."
     @go tool -modfile=tools/go.mod golangci-lint config verify
     @go tool -modfile=tools/go.mod golangci-lint run --timeout=5m
+    @GOEXPERIMENT=runtimesecret go tool -modfile=tools/go.mod golangci-lint run --timeout=5m
 
 # Run tests
 test:
