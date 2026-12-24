@@ -3,6 +3,8 @@ package crop
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"strconv"
 	"strings"
@@ -20,14 +22,15 @@ import (
 // unmarshalers, and Burn of a StoredKey without a key.
 //
 // fmt prints a StoredKey without its key. Text, Bytes and JSON encode it with
-// its key, as do encoding/json and CBOR, which always use CBOR's default
-// modes for it, also inside a value that the caller encodes with other
-// modes. An encoder that reads only exported fields, such as encoding/gob or
-// a YAML package, leaves the key out: encode the result of Text, Bytes or
-// JSON with one. Hold a StoredKey in a named field, not embedded: a struct
-// that embeds one, or a pointer to one, gets its marshalers, so that
-// encoding/json and CBOR encode and decode the struct as the stored key
-// alone, decoding into a nil embedded pointer fails, and encoding one panics.
+// its key, as do encoding/json and CBOR. CBOR always encodes it in its
+// default mode and decodes it as LoadKeyFromBytes does, also inside a value
+// that the caller encodes or decodes with other modes. An encoder that reads
+// only exported fields, such as encoding/gob or a YAML package, leaves the
+// key out: encode the result of Text, Bytes or JSON with one. Hold a
+// StoredKey in a named field, not embedded: a struct that embeds one, or a
+// pointer to one, gets its marshalers, so that encoding/json and CBOR encode
+// and decode the struct as the stored key alone, decoding into a nil embedded
+// pointer fails, and encoding one panics.
 type StoredKey struct {
 	Type      string
 	IsPrivate bool
@@ -53,6 +56,18 @@ type storedKeyEncoding struct {
 	IsPrivate bool   `cbor:"p,omitzero" json:"p,omitzero"`
 	Key       []byte `cbor:"k,omitzero" json:"k,omitzero"`
 }
+
+// storedKeyDecMode decodes the CBOR format of a stored key with its fields
+// "t", "p" and "k" only, each at most once: a repeated field, an unknown field
+// and a field name in another case fail. CBOR's default mode takes the first
+// of a repeated field and encoding/json the last, so that two programs could
+// read different keys from the same data. The other options are cbor's
+// defaults, which bound nesting and the number of elements.
+var storedKeyDecMode = mustDecMode(cbor.DecOptions{
+	DupMapKey:         cbor.DupMapKeyEnforcedAPF,
+	ExtraReturnErrors: cbor.ExtraDecErrorUnknownField,
+	FieldNameMatching: cbor.FieldNameMatchingCaseSensitive,
+})
 
 // NewStoredKey returns a stored key of the type that holds a copy of the key,
 // a private key if private is set. It checks neither: LoadKeyPair does. Nor
@@ -258,7 +273,8 @@ func checkKeyEncodingSize(format string, data []byte) error {
 	return nil
 }
 
-// LoadKeyFromBytes loads a stored key from the binary format. It fails with
+// LoadKeyFromBytes loads a stored key from the binary format: a CBOR map with
+// the fields "t", "p" and "k", each at most once and no other. It fails with
 // ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
 // and for a type name of more than 256 bytes or a key of more than 8 KiB.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
@@ -266,12 +282,12 @@ func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 		return nil, err
 	}
 	var encoded storedKeyEncoding
-	// Unmarshal uses CBOR's default options: it bounds nesting and the
-	// number of elements, but accepts many encodings of a key, such as
-	// unknown and duplicate keys, field names in any case, indefinite
-	// lengths, tags, null fields, and an array of integers for the key's
-	// bytes. LoadKeyPair validates the key itself.
-	err := cbor.Unmarshal(data, &encoded)
+	// Unmarshal refuses repeated and unknown fields and field names in
+	// another case (see storedKeyDecMode), and bounds nesting and the number
+	// of elements. It still accepts many encodings of a key, such as
+	// indefinite lengths, tags, null fields, and an array of integers for the
+	// key's bytes. LoadKeyPair validates the key itself.
+	err := storedKeyDecMode.Unmarshal(data, &encoded)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
@@ -283,23 +299,59 @@ func (sk *StoredKey) JSON() ([]byte, error) {
 	return sk.MarshalJSON()
 }
 
-// LoadKeyFromJSON loads a stored key from json. It fails with ErrInvalidFormat
-// for more than 16 KiB of input, which it does not decode, and for a type name
-// of more than 256 bytes or a key of more than 8 KiB.
+// LoadKeyFromJSON loads a stored key from json: an object with the members
+// "t", "p" and "k", each at most once and no other. It fails with
+// ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
+// and for a type name of more than 256 bytes or a key of more than 8 KiB.
 func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
 	if err := checkKeyEncodingSize("JSON", data); err != nil {
 		return nil, err
 	}
-	var encoded storedKeyEncoding
-	// Unmarshal accepts many encodings of a key. For example, it matches keys
-	// without regard to case, lets a repeated key win, ignores unknown keys,
-	// and decodes Key from base64 with any padding bits and line breaks, or
-	// from an array of integers. LoadKeyPair validates the key itself.
-	err := json.Unmarshal(data, &encoded)
+	encoded, err := decodeStoredKeyJSON(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	return loadStoredKeyEncoding(&encoded)
+	if encoded == nil { // null
+		return nil, ErrInvalidFormat
+	}
+	return loadStoredKeyEncoding(encoded)
+}
+
+// storedKeyJSONOptions are the options with which the JSON format of a stored
+// key is decoded: those of json.Unmarshal, DefaultOptionsV1, but with the
+// members "t", "p" and "k" only, each at most once. JoinOptions lets a later
+// option override an earlier one. A repeated member fails, also one whose
+// name is written with escapes, and so does an unknown member, such as a name
+// in another case: json.Unmarshal would match the names without regard to
+// case, let the last of a repeated member win and ignore unknown ones, while
+// CBOR's default mode takes the first, so that two programs could read
+// different keys from the same data.
+//
+// The error for an unknown member quotes its name, which is as long as the
+// loaders let the input be. A build with GOEXPERIMENT=nojsonv2 leaves out
+// encoding/json/v2 and jsontext, so crop does not build with it.
+var storedKeyJSONOptions = jsonv2.JoinOptions(
+	json.DefaultOptionsV1(),
+	jsontext.AllowDuplicateNames(false),
+	jsonv2.MatchCaseInsensitiveNames(false),
+	jsonv2.RejectUnknownMembers(true),
+)
+
+// decodeStoredKeyJSON decodes the JSON format of a stored key into a new
+// encoding, and returns nil for null. It fails for a repeated or an unknown
+// member (see storedKeyJSONOptions) and for data after the stored key.
+func decodeStoredKeyJSON(data []byte) (*storedKeyEncoding, error) {
+	var encoded *storedKeyEncoding // Stays nil for null.
+	// Unmarshal reads the data in place, without a copy of the whole; what
+	// its working memory holds of a private key, crop cannot clear. It
+	// decodes each value as json.Unmarshal does, so it still accepts many
+	// encodings of a key: white space, escapes, null members, and Key in
+	// base64 with any padding bits and line breaks, or as an array of
+	// integers. LoadKeyPair validates the key itself.
+	if err := jsonv2.Unmarshal(data, &encoded, storedKeyJSONOptions); err != nil {
+		return nil, err
+	}
+	return encoded, nil
 }
 
 // loadStoredKeyEncoding returns the stored key of a decoded encoding, which
@@ -365,7 +417,8 @@ func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
 // key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil stored
 // key, such as the nil pointer that a caller's struct embeds, and with
 // ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
-// and for a type name of more than 256 bytes or a key of more than 8 KiB.
+// and for a type name of more than 256 bytes or a key of more than 8 KiB. As
+// LoadKeyFromBytes does, it fails for a field that is repeated or unknown.
 func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
 		return err
@@ -375,9 +428,9 @@ func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 	}
 	var encoded *storedKeyEncoding // Stays nil for null and undefined.
 	// Unmarshal accepts the encodings that LoadKeyFromBytes accepts, as it
-	// uses CBOR's default options too. Decoding into a new encoding, rather
-	// than into sk, leaves sk as it is if decoding fails.
-	if err := cbor.Unmarshal(data, &encoded); err != nil {
+	// decodes in the same mode. Decoding into a new encoding, rather than
+	// into sk, leaves sk as it is if decoding fails.
+	if err := storedKeyDecMode.Unmarshal(data, &encoded); err != nil {
 		return err
 	}
 	if encoded != nil {
@@ -409,7 +462,8 @@ func (sk StoredKey) MarshalJSON() (data []byte, err error) {
 // with ErrBurned after Burn, for a nil stored key, such as the nil pointer
 // that a caller's struct embeds, and with ErrInvalidFormat for more than
 // 16 KiB of input, which it does not decode, and for a type name of more than
-// 256 bytes or a key of more than 8 KiB.
+// 256 bytes or a key of more than 8 KiB. As LoadKeyFromJSON does, it fails for
+// a member that is repeated or unknown.
 func (sk *StoredKey) UnmarshalJSON(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
 		return err
@@ -417,11 +471,10 @@ func (sk *StoredKey) UnmarshalJSON(data []byte) error {
 	if err := checkKeyEncodingSize("JSON", data); err != nil {
 		return err
 	}
-	var encoded *storedKeyEncoding // Stays nil for null.
-	// Unmarshal accepts the encodings that LoadKeyFromJSON accepts. Decoding
-	// into a new encoding, rather than into sk, leaves sk as it is if
-	// decoding fails.
-	if err := json.Unmarshal(data, &encoded); err != nil {
+	// Decoding into a new encoding, rather than into sk, leaves sk as it is
+	// if decoding fails. The encoding is nil for null.
+	encoded, err := decodeStoredKeyJSON(data)
+	if err != nil {
 		return err
 	}
 	if encoded != nil {

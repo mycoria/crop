@@ -172,10 +172,10 @@ func externalCryptoCalls() (calls map[cryptoCall][]token.Position, linked map[st
 			record := func(pkg *types.Package, callee string, pos token.Pos) {
 				// Callees are named by package name, which must therefore
 				// stand for one package only.
-				if path, ok := packageNames[pkg.Name()]; ok && path != pkg.Path() {
+				if path, ok := packageNames[packageName(pkg)]; ok && path != pkg.Path() {
 					errs = append(errs, fmt.Errorf("packages %q and %q have the same name", path, pkg.Path()))
 				}
-				packageNames[pkg.Name()] = pkg.Path()
+				packageNames[packageName(pkg)] = pkg.Path()
 				call := cryptoCall{function: decl.name, callee: callee}
 				calls[call] = append(calls[call], fset.Position(pos))
 			}
@@ -199,6 +199,16 @@ func externalCryptoCalls() (calls map[cryptoCall][]token.Position, linked map[st
 		}
 	}
 	return calls, linked, errors.Join(errs...)
+}
+
+// packageName returns the name that the inventory gives a package: its own,
+// or jsonv2 for encoding/json/v2, which crop imports under that name, as its
+// own is json, like that of encoding/json.
+func packageName(pkg *types.Package) string {
+	if pkg.Path() == "encoding/json/v2" {
+		return "jsonv2"
+	}
+	return pkg.Name()
 }
 
 // packageVar returns the package-level variable that expr names as a
@@ -274,7 +284,7 @@ func cryptoCallee(info *types.Info, sel *ast.SelectorExpr) (*types.Package, stri
 		switch obj := info.Uses[sel.Sel].(type) {
 		case *types.Func, *types.Var:
 			if pkg := obj.Pkg(); pkg != nil && isCryptoPackage(pkg.Path()) {
-				return pkg, pkg.Name() + "." + obj.Name()
+				return pkg, packageName(pkg) + "." + obj.Name()
 			}
 		}
 		return nil, ""
@@ -286,7 +296,7 @@ func cryptoCallee(info *types.Info, sel *ast.SelectorExpr) (*types.Package, stri
 	// Name a method called on a package's variable by the variable, such as
 	// binary.BigEndian.PutUint64, as its type may be unexported.
 	if v := packageVar(info, sel.X); v != nil && isCryptoPackage(v.Pkg().Path()) {
-		return v.Pkg(), v.Pkg().Name() + "." + v.Name() + "." + fn.Name()
+		return v.Pkg(), packageName(v.Pkg()) + "." + v.Name() + "." + fn.Name()
 	}
 	// Name a method by the type it is called on, so that the Write of a
 	// hash.Hash is hash's, not io's, whose io.Writer declares it; and by the
@@ -301,7 +311,7 @@ func cryptoCallee(info *types.Info, sel *ast.SelectorExpr) (*types.Package, stri
 			continue
 		}
 		if pkg := named.Obj().Pkg(); pkg != nil && isCryptoPackage(pkg.Path()) {
-			return pkg, pkg.Name() + "." + named.Obj().Name() + "." + fn.Name()
+			return pkg, packageName(pkg) + "." + named.Obj().Name() + "." + fn.Name()
 		}
 	}
 	return nil, ""
@@ -318,7 +328,7 @@ func cryptoType(t types.Type) (*types.Package, string) {
 	if pkg == nil || !isCryptoPackage(pkg.Path()) {
 		return nil, ""
 	}
-	return pkg, pkg.Name() + "." + named.Obj().Name()
+	return pkg, packageName(pkg) + "." + named.Obj().Name()
 }
 
 // inventoryCode matches the code spans of a table row of the inventory.

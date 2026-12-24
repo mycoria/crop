@@ -135,15 +135,29 @@ func FuzzLoadKeyFromBytes(f *testing.F) {
 }
 
 // FuzzLoadKeyFromJSON checks that the JSON loader and the JSON unmarshaler
-// never panic, that they agree, and that every accepted key re-exports and
-// reloads.
+// never panic, that they agree, that every accepted key re-exports and
+// reloads, and that the loader, which decodes with stricter options than
+// json.Unmarshal, accepts only what json.Unmarshal accepts and reads it alike.
 func FuzzLoadKeyFromJSON(f *testing.F) {
 	f.Add([]byte(`{"t":"Ed25519","k":"AQ=="}`))
 	f.Add([]byte(`{`))
+	f.Add([]byte(`null`))
+	f.Add([]byte(`{"t":"Ed25519","k":"AQ==","k":"Ag=="}`))
+	f.Add([]byte(` { "k" : [1] , "p" : true , "\u0074" : "A" } `))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkKeyRoundTrip(t, data, LoadKeyFromJSON, (*StoredKey).JSON)
 		checkUnmarshalerAgrees(t, data, LoadKeyFromJSON, json.Unmarshal)
+
+		loaded, err := LoadKeyFromJSON(data)
+		if err != nil {
+			return
+		}
+		var plain storedKeyEncoding
+		err = json.Unmarshal(data, &plain)
+		if err != nil || plain.Type != loaded.Type || plain.IsPrivate != loaded.IsPrivate || !bytes.Equal(plain.Key, loaded.Key()) {
+			t.Fatalf("encoding/json decodes %q as %q, %v; want the loader's %q", data, newStoredKey(plain.Type, plain.IsPrivate, plain.Key).Text(), err, loaded.Text())
+		}
 	})
 }
 

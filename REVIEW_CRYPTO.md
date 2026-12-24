@@ -333,6 +333,7 @@ not checked yet:
 |---|---|
 | `aes`, `cipher`, `ecdh`, `ecdsa`, `ed25519`, `elliptic`, `fips140`, `hkdf`, `hmac`, `hpke`, `mldsa`, `rand`, `sha512`, `subtle` | `crypto/…` |
 | `crypto`, `hash`, `asn1`, `binary`, `hex`, `json`, `big` | `crypto`, `hash`, `encoding/asn1`, `encoding/binary`, `encoding/hex`, `encoding/json`, `math/big` |
+| `jsontext`, `jsonv2`: the name that crop imports the package `json` of `encoding/json/v2` under | `encoding/json/jsontext`, `encoding/json/v2` |
 | `chacha20poly1305` | `golang.org/x/crypto/chacha20poly1305` |
 | `blake2b`, `blake2s`, `sha3`: blank imports in `hash.go`, reached through `crypto.Hash.New` | `golang.org/x/crypto/…` |
 | `sha256`: blank import in `hash.go` | `crypto/sha256` |
@@ -487,11 +488,12 @@ Only a build with `GOEXPERIMENT=runtimesecret` compiles this file; any other com
 | `(*StoredKey).Text` | `base58.Encode` | the text format | local | not constant time; returns a string that cannot be cleared |
 | `LoadKeyFromText` | `base58.Decode` | parses the text format | storage or peer | quadratic time, bounded by `maxKeyTextSize`; one encoding per key; not constant time |
 | `StoredKey.MarshalCBOR` | `cbor.Marshal` | the CBOR format, for `Bytes` and for values that hold a stored key | local | fields in order, deterministic; encodes a copy of the fields, never the struct that holds the key |
-| `LoadKeyFromBytes` | `cbor.Unmarshal` | parses the CBOR format | storage or peer | input bounded by `maxKeyEncodingSize`, the type name and key by `maxKeyTypeSize` and `maxKeySize`; default options bound nesting and elements, but accept many encodings of a key, such as field names in any case or an array of integers for its bytes; LoadKeyPair validates the key |
+| `var storedKeyDecMode` | `cbor.DecOptions` | strict stored key decoding | none | refuses repeated fields, unknown fields and field names in another case; the other options keep cbor's bounds on nesting and elements |
+| `LoadKeyFromBytes` | `cbor.DecMode.Unmarshal` | parses the CBOR format | storage or peer | input bounded by `maxKeyEncodingSize`, the type name and key by `maxKeyTypeSize` and `maxKeySize`; `storedKeyDecMode` refuses repeated and unknown fields and field names in another case, and bounds nesting and elements, but accepts many encodings of a key, such as indefinite lengths or an array of integers for its bytes; LoadKeyPair validates the key |
 | `StoredKey.MarshalJSON` | `json.Marshal` | the JSON format, for `JSON` and for values that hold a stored key | local | base64 is not constant time; encodes a copy of the fields, never the struct that holds the key |
-| `LoadKeyFromJSON` | `json.Unmarshal` | parses the JSON format | storage or peer | input bounded by `maxKeyEncodingSize`, the type name and key by `maxKeyTypeSize` and `maxKeySize`; accepts many encodings of a key, such as keys that match without case, a repeated key whose last value wins, unknown keys, and key bytes in base64 with any padding bits or as an array of integers; LoadKeyPair validates the key |
-| `(*StoredKey).UnmarshalCBOR` | `cbor.Unmarshal` | decodes a stored key inside a value of the caller's | storage or peer | the bounds, options and encodings of `LoadKeyFromBytes`; decodes into a new encoding, so that a failure leaves the stored key as it was; nil and burned stored keys fail; LoadKeyPair validates the key |
-| `(*StoredKey).UnmarshalJSON` | `json.Unmarshal` | decodes a stored key inside a value of the caller's | storage or peer | the bounds and encodings of `LoadKeyFromJSON`; decodes into a new encoding, so that a failure leaves the stored key as it was; nil and burned stored keys fail; LoadKeyPair validates the key |
+| `var storedKeyJSONOptions` | `jsonv2.JoinOptions`, `json.DefaultOptionsV1`, `jsontext.AllowDuplicateNames`, `jsonv2.MatchCaseInsensitiveNames`, `jsonv2.RejectUnknownMembers` | strict stored key decoding | none | the options with which `json.Unmarshal` decodes, then those that refuse repeated members, also ones written with escapes, member names in another case and unknown members; a later option overrides an earlier one; a build with `GOEXPERIMENT=nojsonv2` has neither package, so crop does not build with it |
+| `decodeStoredKeyJSON` | `jsonv2.Unmarshal` | parses the JSON format, for `LoadKeyFromJSON` and `(*StoredKey).UnmarshalJSON` | storage or peer | both callers bound the input by `maxKeyEncodingSize`, the type name and key by `maxKeyTypeSize` and `maxKeySize`; `storedKeyJSONOptions` refuse repeated and unknown members and member names in another case; refuses data after the value; every value decodes as `json.Unmarshal` decodes it, so many encodings of a key remain, such as key bytes in base64 with any padding bits or as an array of integers; decodes into a new encoding, which stays nil for null; reads the input in place, without a copy of the whole, and its working memory is among the copies that Burn cannot clear (section 3); the error for an unknown member quotes its name, as long as the input may be; LoadKeyPair validates the key |
+| `(*StoredKey).UnmarshalCBOR` | `cbor.DecMode.Unmarshal` | decodes a stored key inside a value of the caller's | storage or peer | the bounds, mode and encodings of `LoadKeyFromBytes`; decodes into a new encoding, so that a failure leaves the stored key as it was; nil and burned stored keys fail; LoadKeyPair validates the key |
 
 <!-- inventory:end -->
 
@@ -525,9 +527,10 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   Upstream tests the assembly against its Go code. Fix: none in CROP; a program that wants
   BLAKE3 in Go alone builds with the tag `purego`.
 - **💎 > rare > medium impact: a stored key has many CBOR and JSON encodings.**
-  `LoadKeyFromBytes` and `LoadKeyFromJSON` accept many encodings of one key, such as
-  duplicate and unknown keys, field names in any case, and an array of integers for the key's
-  bytes; CBOR also indefinite lengths, JSON also base64 with any padding bits. A program that hashes, signs or
+  `LoadKeyFromBytes` and `LoadKeyFromJSON` refuse repeated and unknown fields and field
+  names in another case, but still accept many encodings of one key, such as an array of
+  integers for the key's bytes; CBOR also indefinite lengths, JSON also white space, escapes
+  and base64 with any padding bits. A program that hashes, signs or
   compares the encoding of a public key, instead of the key, can be given another encoding of
   the same key. Fix: say on both loaders that callers compare keys, never encodings.
 - **💎 > exotic > low impact: `doc.go`'s Burn section does not name some copies.** Among the

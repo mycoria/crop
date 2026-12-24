@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"sync"
@@ -446,6 +447,85 @@ func TestStoredKey_FieldSizes(t *testing.T) {
 	}
 }
 
+// TestStoredKey_StrictFields checks that every way to load the CBOR or JSON
+// format of a stored key refuses a repeated field, an unknown field and a
+// field name in another case, and leaves a stored key that is decoded into as
+// it was. CBOR's default mode takes the first of a repeated field and
+// encoding/json the last, and encoding/json matches names without regard to
+// case: two programs could read different keys from the same data.
+func TestStoredKey_StrictFields(t *testing.T) {
+	t.Parallel()
+
+	// A CBOR map of the type "A" and the key 01, which the cases extend.
+	// 0x61 starts a text of one byte, 0x41 a byte string of one.
+	cborKey := []byte{0x61, 't', 0x61, 'A', 0x61, 'k', 0x41, 1}
+	cborMap := func(header byte, more ...byte) []byte {
+		return append(append([]byte{header}, cborKey...), more...)
+	}
+
+	refused := map[bool]map[string][]byte{
+		true: {
+			"repeated key":          []byte(`{"t":"A","k":"AQ==","k":"Ag=="}`),
+			"repeated type":         []byte(`{"t":"A","t":"B","k":"AQ=="}`),
+			"repeated private":      []byte(`{"t":"A","p":true,"p":false,"k":"AQ=="}`),
+			"repeated after null":   []byte(`{"t":"A","k":null,"k":"AQ=="}`),
+			"repeated as an escape": []byte(`{"t":"A","k":"AQ==","\u006b":"Ag=="}`),
+			"upper case":            []byte(`{"t":"A","K":"AQ=="}`),
+			"both cases":            []byte(`{"t":"A","k":"AQ==","K":"Ag=="}`),
+			"Kelvin sign":           []byte(`{"t":"A","\u212a":"AQ=="}`),
+			"unknown":               []byte(`{"t":"A","k":"AQ==","x":1}`),
+			"unknown without name":  []byte(`{"t":"A","k":"AQ==","":1}`),
+			"array":                 []byte(`["A","AQ=="]`),
+			"string":                []byte(`"A"`),
+			"number":                []byte(`1`),
+			"true":                  []byte(`true`),
+			"second value":          []byte(`{"t":"A","k":"AQ=="}{}`),
+			"unfinished":            []byte(`{"t":"A","k":"AQ=="`),
+			"unfinished member":     []byte(`{"t":"A","k":`),
+			"empty":                 {},
+		},
+		false: {
+			"repeated key":           cborMap(0xA3, 0x61, 'k', 0x41, 2),
+			"repeated type":          cborMap(0xA3, 0x61, 't', 0x61, 'B'),
+			"repeated private":       cborMap(0xA4, 0x61, 'p', 0xF5, 0x61, 'p', 0xF4),
+			"repeated, of any size":  cborMap(0xBF, 0x61, 'k', 0x41, 2, 0xFF),
+			"upper case":             {0xA2, 0x61, 't', 0x61, 'A', 0x61, 'K', 0x41, 1},
+			"both cases":             cborMap(0xA3, 0x61, 'K', 0x41, 2),
+			"unknown":                cborMap(0xA3, 0x61, 'x', 1),
+			"unknown with a number":  cborMap(0xA3, 1, 1),
+			"unknown without a name": cborMap(0xA3, 0x60, 1),
+		},
+	}
+	// Other encodings of the fields still load.
+	accepted := map[bool][]byte{
+		true:  []byte(` { "k" : "AQ==" , "p" : null , "\u0074" : "A" } `),
+		false: {0xBF, 0x61, 'k', 0x41, 1, 0x61, 'p', 0xF6, 0x61, 't', 0x61, 'A', 0xFF},
+	}
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sk, err := l.load(accepted[l.json])
+			if err != nil || sk.Text() != "A:public:2" {
+				t.Fatalf("other encoding: got %v, want the stored key", err)
+			}
+			for name, data := range refused[l.json] {
+				sk, err := l.load(data)
+				// The unmarshalers return the errors of their decoders.
+				if err == nil || !l.keeps && !errors.Is(err, ErrInvalidFormat) {
+					t.Fatalf("%s: got %v, want an error, of the loaders ErrInvalidFormat", name, err)
+				}
+				// JSON that ends early is no regular end of a stream.
+				if l.json && errors.Is(err, io.EOF) {
+					t.Fatalf("%s: got %v, want no io.EOF", name, err)
+				}
+				l.checkKept(t, sk)
+			}
+		})
+	}
+}
+
 func TestLoadKey_RejectsInvalidData(t *testing.T) {
 	t.Parallel()
 
@@ -473,6 +553,7 @@ func TestLoadKey_RejectsInvalidData(t *testing.T) {
 		"bytes trailing data": func() (*StoredKey, error) { return LoadKeyFromBytes(append(valid, 0)) },
 		"json invalid":        func() (*StoredKey, error) { return LoadKeyFromJSON([]byte("{")) },
 		"json empty type":     func() (*StoredKey, error) { return LoadKeyFromJSON([]byte(`{"k":"AQ=="}`)) },
+		"json null":           func() (*StoredKey, error) { return LoadKeyFromJSON([]byte("null")) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
