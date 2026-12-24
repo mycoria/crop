@@ -404,7 +404,7 @@ not checked yet:
 | `(*ValueHasher).AddUint` | `binary.BigEndian.PutUint64` | a number field | peer, storage or local | always 8 bytes, so each number has one encoding |
 | `(*ValueHasher).addField` | `binary.BigEndian.PutUint64`, `hash.Hash.Write` | a field's fixed-size header and data | peer, storage or local | the stream splits into fields one way; Write never fails |
 | `(*ValueHasher).finish` | `binary.BigEndian.PutUint64`, `hash.Hash.Write` | the end of the field list | local | type 0xFF, which no field has |
-| `(*ValueHasher).Sum` | `hash.Hash.Sum` | appends the digest | local | Sum leaves the state unchanged |
+| `(*ValueHasher).Sum` | `hash.Hash.Sum` | appends the digest | local | the hash continues as if Sum had not been called; BLAKE3's Sum can still write to its hasher, like the Write in `finish`, so no other goroutine may use the hasher meanwhile |
 
 ### `key_exchange.go`
 
@@ -413,7 +413,7 @@ not checked yet:
 | `KeyExchangeType.generate` | `ecdh.X25519`, `ecdh.Curve.GenerateKey`, `rand.Reader`, `ecdh.PrivateKey.PublicKey`, `ecdh.PublicKey.Bytes`, `hpke.KEM.GenerateKey`, `hpke.PrivateKey.PublicKey`, `hpke.PublicKey.Bytes` | ephemeral key pairs | none | key generation draws from Go's own source (X25519 reads the reader under `GODEBUG=cryptocustomrand=1`); X25519 fails in FIPS 140-only mode; Bytes copies |
 | `(*X25519KeyExchange).makeKeys` | `ecdh.X25519`, `ecdh.Curve.NewPublicKey`, `ecdh.PrivateKey.ECDH`, `ecdh.PublicKey.Bytes` | the shared secret | peer | NewPublicKey accepts any 32 bytes and copies; ECDH rejects a low-order point, whose secret is all zeros, in constant time; the material binds both public keys |
 | `newHybridKEMKeyExchange` | `hpke.MLKEM768X25519`, `hpke.MLKEM1024P384` | the KEM of a type | none | draft-ietf-hpke-pq: the combiner hashes both secrets with the curve half's ciphertext and public key |
-| `(*HybridKEMKeyExchange).encapsulate` | `hpke.KEM.NewPublicKey`, `hpke.NewSender`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Sender.Export` | the responder's reply and secret | peer | NewPublicKey checks the size, ML-KEM's modulus and P-384 points; CROP rejects an all-zero ML-KEM key; NewSender rejects a low-order X25519 part; export only, so no AEAD nonces; Export fails above 16320 bytes, HKDF-SHA512's limit, and CROP asks for 64 |
+| `(*HybridKEMKeyExchange).encapsulate` | `hpke.KEM.NewPublicKey`, `hpke.NewSender`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Sender.Export` | the responder's reply and secret | peer | NewPublicKey checks the size, ML-KEM's modulus and P-384 points; CROP rejects an all-zero t̂, and documents that other weak ML-KEM keys pass; NewSender rejects a low-order X25519 part; export only, so no AEAD nonces; Export fails above 16320 bytes, HKDF-SHA512's limit, and CROP asks for 64 |
 | `(*HybridKEMKeyExchange).decapsulate` | `hpke.NewRecipient`, `hpke.HKDFSHA512`, `hpke.ExportOnly`, `hpke.Recipient.Export` | the initiator's secret | peer | the size and the curve point are checked; ML-KEM rejects implicitly, so a changed ciphertext gives another secret without an error, which only an authenticated exchange catches |
 
 ### `keymaker.go`
@@ -516,6 +516,14 @@ None of these is a known vulnerability; each is graded as `REVIEW.md` says.
   reader. Upstream fuzzes the assembly against its Go decoder, and `FuzzStorageFrame` fuzzes
   CROP's frames. Fix: say on `CompressionTypeLZ4` that keys shared with less trusted parties
   call for the build tag `noasm` or `purego`.
+- **💎 > exotic > high impact: any peer reaches BLAKE3's assembly with any input.** On amd64
+  and arm64, `github.com/zeebo/blake3` hashes in assembly, without the bounds checks of Go,
+  and a MAC of a BLAKE3 type hashes each message before it can check the message's MAC. The
+  assembly takes buffers of fixed sizes: the bytes of the input decide no address and no
+  length, unlike in LZ4's decoder, and the length of the input only how much of these
+  buffers the assembly reads. A bug in it would still be one that every peer reaches.
+  Upstream tests the assembly against its Go code. Fix: none in CROP; a program that wants
+  BLAKE3 in Go alone builds with the tag `purego`.
 - **💎 > rare > medium impact: a stored key has many CBOR and JSON encodings.**
   `LoadKeyFromBytes` and `LoadKeyFromJSON` accept many encodings of one key, such as
   duplicate and unknown keys, field names in any case, and an array of integers for the key's

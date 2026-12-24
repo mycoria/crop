@@ -75,8 +75,11 @@ func (act MsgAuthCodeType) IsValid() bool {
 // The keys must differ, e.g. by deriving them for different key parties, as a
 // handler would otherwise accept its own MACs sent back to it. Neither key may
 // be all zeros: that is what a cleared key buffer holds, and anyone could make
-// MACs with it. It returns [ErrNotAllowed] for a type that the allow list does
-// not allow (see [SetAllowedSuites]).
+// MACs with it. The sequence checker must belong to these two keys alone, for
+// as long as they are in use: with a new one, a handler with the same keys
+// accepts old messages again (see [SequenceChecker]). It returns
+// [ErrNotAllowed] for a type that the allow list does not allow (see
+// [SetAllowedSuites]).
 func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	return act.New(signKey, verifyKey, seqChecker)
 }
@@ -86,7 +89,9 @@ func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqCheck
 // key for the local party, the verify key for the remote party. Two peers get
 // a matching handler pair by each passing their own name as localParty. The
 // parties must differ, so that the keys differ. Reserve the key context and
-// parties for these MAC keys, so that no other derived key equals them.
+// parties for these MAC keys, so that no other derived key equals them. The
+// same key maker, context and parties give the same keys, which need the same
+// sequence checker, as for [NewAuthCodeHandler].
 // The derived keys are cleared before returning. It returns [ErrNotAllowed] for
 // a type that the allow list does not allow (see [SetAllowedSuites]), and an
 // error for a nil key maker.

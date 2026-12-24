@@ -69,8 +69,12 @@ func (kmt KeyMakerType) IsValid() bool {
 // The key maker uses the key material without copying it, and Burn clears it.
 // The key material must be at least 16 bytes long for BLAKE3 and 32 bytes for
 // HKDF-SHA512, and not all zeros, which is what a cleared buffer holds, e.g. one
-// a burned key maker used. It returns [ErrNotAllowed] for a type that the allow
-// list does not allow (see [SetAllowedSuites]).
+// a burned key maker used. It must also be a secret that nobody can guess, such
+// as one from [NewSecret]; crop cannot check that. A key maker is no password
+// hash: it derives keys from a password as fast as from any other key
+// material. Hash a password with a password hash, such as Argon2id, and make
+// the key maker from its result. It returns [ErrNotAllowed] for a type that the
+// allow list does not allow (see [SetAllowedSuites]).
 func NewKeyMaker(kmt KeyMakerType, key []byte) (KeyMaker, error) {
 	return kmt.New(key)
 }

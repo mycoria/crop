@@ -5,7 +5,17 @@ import (
 	"sync/atomic"
 )
 
-// SequenceChecker checks sequence numbers and mitigates replay attacks.
+// SequenceChecker checks sequence numbers and mitigates replay attacks. It
+// numbers the messages to one peer and records the numbers received from it.
+//
+// Give the two keys of a [MsgAuthCodeHandler] one checker, use it for nothing
+// else, and keep it for as long as the keys are in use:
+//
+//   - With a new checker, a handler with the same keys accepts old messages
+//     again. crop's checkers keep their state in memory only, so a program that
+//     restarts needs new keys.
+//   - A checker that handlers for several peers share takes the numbers of one
+//     peer for replays of another's, and rejects genuine messages.
 type SequenceChecker interface {
 	// NextOutSequence returns the next sequence number for an outgoing message.
 	NextOutSequence() uint64

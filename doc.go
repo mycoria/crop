@@ -121,6 +121,11 @@
 //   - Derive every key through a [KeyMaker], with a key context and party
 //     unique to its use: a key maker derives the same key for the same
 //     context, party and length.
+//   - Make a [KeyMaker] only from key material that nobody can guess, such as
+//     a secret from [NewSecret]; the one that a key exchange returns has such
+//     material. A key maker is no password hash: hash a password with one,
+//     such as Argon2id, and make the key maker from its result, or what the
+//     keys protect is only as safe as the password is hard to guess.
 //   - Hash structured data with a [ValueHasher], never by concatenating fields,
 //     with which ("ab", "c") and ("a", "bc") would hash the same.
 //   - Don't rely on a [Challenge] alone. Its response is an unkeyed hash, so it
@@ -131,6 +136,10 @@
 //     is authenticated, as a [MsgAuthCodeHandler] does. The checker records
 //     every number it accepts, so a forged high number would make it reject
 //     the genuine messages that follow.
+//   - Give the keys of each [MsgAuthCodeHandler] a [SequenceChecker] of their
+//     own, for as long as they are in use, and use new keys after a restart:
+//     with the same keys and a new checker, a handler accepts old messages
+//     again.
 //   - Make each peer's [SessionCipher] of a session from a key maker that
 //     belongs to that session alone, such as the one an authenticated key
 //     exchange returns, with the roles that the key exchange fixes, such as
@@ -141,7 +150,10 @@
 //     that matches [ErrNewKeyNeeded].
 //   - Derive a [StorageCipher]'s key from key material kept for storage, and
 //     put what identifies the item, such as its name, into the additional
-//     data, so that sealed items cannot be swapped. Treat what a
+//     data, so that sealed items cannot be swapped. An older stream of the
+//     same item still opens in the place of a newer one: where whoever can
+//     write to the storage must not bring an old version back, put the
+//     version that you expect into the additional data too. Treat what a
 //     [StorageReader] read as unauthenticated until it returned io.EOF, and
 //     check the name or path of a stream's [StorageInfo] before you write to
 //     it: whoever has the key chooses them.

@@ -1010,9 +1010,10 @@ type StorageCipher interface {
 	// Seal encrypts and authenticates the metadata of info, or none for nil,
 	// and plaintext, authenticates additionalData, and returns the sealed
 	// stream in a new slice. Put into additionalData what identifies the
-	// data, such as its name, so that sealed data cannot be swapped. It fails
-	// for metadata that StorageInfo does not allow, and with ErrBurned after
-	// Burn.
+	// data, such as its name, so that sealed data cannot be swapped; add its
+	// version where an older stream of the same data must not open in its
+	// place. It fails for metadata that StorageInfo does not allow, and with
+	// ErrBurned after Burn.
 	Seal(plaintext, additionalData []byte, info *StorageInfo) ([]byte, error)
 	// Open authenticates and decrypts a sealed stream, and returns its
 	// plaintext in a new slice and its metadata, nil for a stream without
@@ -1084,7 +1085,8 @@ type StorageCipher interface {
 	// ReadAt sees only what it reads: whoever has the key could seal a
 	// compressed stream whose chunks contradict each other or its Size, or do
 	// not decompress, which Open and NewReader reject, and ReadAt only where
-	// it comes across it.
+	// it comes across it. Of such a stream, the bytes that ReadAt returns for
+	// a range can depend on the ranges that it read before.
 	//
 	// It fails with ErrBurned after Burn, and so does ReadAt.
 	NewReaderAt(r io.ReaderAt, size int64, additionalData []byte) (StorageReaderAt, error)
@@ -1136,9 +1138,13 @@ type StorageInfo struct {
 	// Created.
 	Modified time.Time
 	// Name is the data's file name: UTF-8, and neither ".", ".." nor holding
-	// a path separator ("/" or "\") or a NUL byte.
+	// a path separator ("/" or "\") or a NUL byte. It may still be a name
+	// that an operating system gives another meaning, such as on Windows
+	// the reserved NUL or a name with a colon, which names a drive ("C:x")
+	// or a stream of a file ("x:y"); filepath.IsLocal reports these there.
 	Name string
-	// Path is the data's full file path, in UTF-8.
+	// Path is the data's full file path, in UTF-8. Crop checks nothing else:
+	// check it before you write to it, as whoever sealed the stream chose it.
 	Path string
 	// Hash and Digest are a digest of the data that the caller made: crop
 	// neither makes nor checks it. Set both or neither; Digest must have the
