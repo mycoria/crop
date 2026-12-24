@@ -1380,6 +1380,29 @@ func TestStorageCompression_OpenClears(t *testing.T) {
 	}
 }
 
+// TestSplitStorageFrame_Offset checks that a frame whose offset the chunks
+// before it cannot hold is refused by itself, before anything calculates with
+// the offset: each of them holds 1 byte up to storageFrameMaxData.
+func TestSplitStorageFrame_Offset(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		offset uint64
+		want   error
+	}{
+		{offset: 4, want: errStorageFrame},
+		{offset: 5},
+		{offset: 5 * storageFrameMaxData},
+		{offset: 5*storageFrameMaxData + 1, want: errStorageFrame},
+		{offset: math.MaxUint64, want: errStorageFrame},
+	} {
+		plaintext := storageFramePlaintext(tc.offset, 5, storedPart([]byte("hello")))
+		if _, err := splitStorageFrame(plaintext, 5, true); !errors.Is(err, tc.want) {
+			t.Errorf("chunk 5 with offset %d: %v, want %v", tc.offset, err, tc.want)
+		}
+	}
+}
+
 // TestStorageCompression_Refuse checks that the readers name the compression of
 // a stream before they decompress any of its data, so that a program can refuse
 // a type whose decompressor it does not want to run: a stream whose first part
