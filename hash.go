@@ -205,6 +205,10 @@ func NewValueHasher(h hash.Hash) *ValueHasher {
 // written with its position, type and length, so that different field lists
 // never produce the same hash input.
 //
+// A ValueHasher is not safe for concurrent use. A copy of one writes to the
+// same hash, but counts the fields on its own: go on with one of the two
+// only, as with both neither gives the hash of its fields.
+//
 // A zero ValueHasher has no hash: Add, AddString, AddUint and Sum panic, as
 // they do for one made from a nil hash. Make one with NewValueHasher.
 type ValueHasher struct {
