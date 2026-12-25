@@ -273,13 +273,23 @@ func checkKeyEncodingSize(format string, data []byte) error {
 	return nil
 }
 
+// errNoCBORKey is returned for a CBOR format of no bytes. The decoder returns
+// io.EOF for it, and for no other input, which a program that loads keys one
+// after another would take for the end of its input, not for a key that
+// failed to load.
+var errNoCBORKey = fmt.Errorf("%w: no CBOR data", ErrInvalidFormat)
+
 // LoadKeyFromBytes loads a stored key from the binary format: a CBOR map with
 // the fields "t", "p" and "k", each at most once and no other. It fails with
-// ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
-// and for a type name of more than 256 bytes or a key of more than 8 KiB.
+// ErrInvalidFormat for no input, for more than 16 KiB of it, which it does not
+// decode, and for a type name of more than 256 bytes or a key of more than
+// 8 KiB.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	if err := checkKeyEncodingSize("CBOR", data); err != nil {
 		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errNoCBORKey
 	}
 	var encoded storedKeyEncoding
 	// Unmarshal refuses repeated and unknown fields and field names in
@@ -416,15 +426,19 @@ func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
 // undefined, as CBOR does for a struct. It checks neither the type nor the
 // key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil stored
 // key, such as the nil pointer that a caller's struct embeds, and with
-// ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
-// and for a type name of more than 256 bytes or a key of more than 8 KiB. As
-// LoadKeyFromBytes does, it fails for a field that is repeated or unknown.
+// ErrInvalidFormat for no input, for more than 16 KiB of it, which it does
+// not decode, and for a type name of more than 256 bytes or a key of more
+// than 8 KiB. As LoadKeyFromBytes does, it fails for a field that is repeated
+// or unknown.
 func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
 		return err
 	}
 	if err := checkKeyEncodingSize("CBOR", data); err != nil {
 		return err
+	}
+	if len(data) == 0 {
+		return errNoCBORKey
 	}
 	var encoded *storedKeyEncoding // Stays nil for null and undefined.
 	// Unmarshal accepts the encodings that LoadKeyFromBytes accepts, as it

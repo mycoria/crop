@@ -402,6 +402,27 @@ func TestStoredKey_EncodingSize(t *testing.T) {
 	}
 }
 
+// TestStoredKey_NoCBORData checks that LoadKeyFromBytes and UnmarshalCBOR
+// refuse no input with ErrInvalidFormat, and not with the io.EOF that CBOR's
+// decoder returns for it: a program that loads keys one after another would
+// take io.EOF for the end of its input, not for a key that failed to load. A
+// stored key that is decoded into stays as it was.
+func TestStoredKey_NoCBORData(t *testing.T) {
+	t.Parallel()
+
+	loaders := storedKeyLoaders()
+	for _, name := range []string{"LoadKeyFromBytes", "UnmarshalCBOR"} {
+		for _, data := range [][]byte{nil, {}} {
+			l := loaders[name]
+			sk, err := l.load(data)
+			if !errors.Is(err, ErrInvalidFormat) || errors.Is(err, io.EOF) {
+				t.Fatalf("%s(%#v) = %v; want ErrInvalidFormat and not io.EOF", name, data, err)
+			}
+			l.checkKept(t, sk)
+		}
+	}
+}
+
 // TestStoredKey_FieldSizes checks that every way to load the CBOR or JSON
 // format of a stored key accepts a type name of maxKeyTypeSize bytes with a
 // key of maxKeySize bytes, also a name that JSON writes in six bytes for each

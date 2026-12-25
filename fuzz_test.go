@@ -118,19 +118,29 @@ func checkUnmarshalerAgrees(t *testing.T, data []byte, load func([]byte) (*Store
 }
 
 // FuzzLoadKeyFromBytes checks that the binary loader and the CBOR unmarshaler
-// never panic, that they agree, and that every accepted key re-exports and
-// reloads.
+// never panic, that they agree, that every accepted key re-exports and
+// reloads, and that neither fails with io.EOF, which a program that loads
+// keys one after another would take for the end of its input.
 func FuzzLoadKeyFromBytes(f *testing.F) {
 	valid, err := (NewStoredKey("Ed25519", false, []byte{1})).Bytes()
 	if err != nil {
 		f.Fatal(err)
 	}
 	f.Add(valid)
+	f.Add(valid[:len(valid)-1])
 	f.Add([]byte{0xFF})
+	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkKeyRoundTrip(t, data, LoadKeyFromBytes, (*StoredKey).Bytes)
 		checkUnmarshalerAgrees(t, data, LoadKeyFromBytes, cbor.Unmarshal)
+
+		if _, err := LoadKeyFromBytes(data); errors.Is(err, io.EOF) {
+			t.Fatalf("LoadKeyFromBytes(%x) fails with io.EOF: %v", data, err)
+		}
+		if err := new(StoredKey).UnmarshalCBOR(data); errors.Is(err, io.EOF) {
+			t.Fatalf("UnmarshalCBOR(%x) fails with io.EOF: %v", data, err)
+		}
 	})
 }
 
