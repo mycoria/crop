@@ -57,6 +57,17 @@ type storedKeyEncoding struct {
 	Key       []byte `cbor:"k,omitzero" json:"k,omitzero"`
 }
 
+// drop clears the key of a decoded encoding that becomes no stored key, so
+// that a private key does not stay in memory because its stored key was
+// refused. A decoder that fails leaves what it decoded of a key in the
+// encoding. It does nothing for nil, which a decoder leaves when it fails
+// before it decodes anything, such as for input that is not well-formed.
+func (encoded *storedKeyEncoding) drop() {
+	if encoded != nil {
+		clear(encoded.Key)
+	}
+}
+
 // storedKeyDecMode decodes the CBOR format of a stored key with its fields
 // "t", "p" and "k" only, each at most once: a repeated field, an unknown field
 // and a field name in another case fail. CBOR's default mode takes the first
@@ -299,6 +310,10 @@ func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	// key's bytes. LoadKeyPair validates the key itself.
 	err := storedKeyDecMode.Unmarshal(data, &encoded)
 	if err != nil {
+		// A field that Unmarshal refuses leaves what it decoded of the
+		// others in encoded: the key before an unknown field, and also the
+		// key after a type name that is no text.
+		encoded.drop()
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
 	return loadStoredKeyEncoding(&encoded)
@@ -349,7 +364,8 @@ var storedKeyJSONOptions = jsonv2.JoinOptions(
 
 // decodeStoredKeyJSON decodes the JSON format of a stored key into a new
 // encoding, and returns nil for null. It fails for a repeated or an unknown
-// member (see storedKeyJSONOptions) and for data after the stored key.
+// member (see storedKeyJSONOptions) and for data after the stored key, and
+// then clears what it decoded of a key.
 func decodeStoredKeyJSON(data []byte) (*storedKeyEncoding, error) {
 	var encoded *storedKeyEncoding // Stays nil for null.
 	// Unmarshal reads the data in place, without a copy of the whole; what
@@ -359,21 +375,39 @@ func decodeStoredKeyJSON(data []byte) (*storedKeyEncoding, error) {
 	// base64 with any padding bits and line breaks, or as an array of
 	// integers. LoadKeyPair validates the key itself.
 	if err := jsonv2.Unmarshal(data, &encoded, storedKeyJSONOptions); err != nil {
+		// Input that is no single JSON value, or that repeats a member,
+		// fails before Unmarshal decodes any of it, and leaves encoded nil.
+		// A member that it refuses then, such as an unknown one, leaves
+		// what it decoded of the others in encoded, before it and after it.
+		encoded.drop()
 		return nil, err
 	}
 	return encoded, nil
 }
 
 // loadStoredKeyEncoding returns the stored key of a decoded encoding, which
-// must have a type and a key, neither longer than the loaders accept.
+// must have a type and a key, neither longer than the loaders accept. The
+// stored key takes the key of the encoding; that of an encoding that it
+// refuses is cleared.
 func loadStoredKeyEncoding(encoded *storedKeyEncoding) (*StoredKey, error) {
 	if len(encoded.Type) == 0 || len(encoded.Key) == 0 {
+		encoded.drop()
 		return nil, ErrInvalidFormat
 	}
-	if err := encoded.checkSize(); err != nil {
+	if err := encoded.checkDecodedSize(); err != nil {
 		return nil, err
 	}
 	return newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key), nil
+}
+
+// checkDecodedSize refuses a decoded encoding as checkSize does, and clears
+// the key of one that it refuses, as that one becomes no stored key.
+func (encoded *storedKeyEncoding) checkDecodedSize() error {
+	if err := encoded.checkSize(); err != nil {
+		encoded.drop()
+		return err
+	}
+	return nil
 }
 
 // checkSize refuses a decoded encoding whose type name is longer than
@@ -445,10 +479,11 @@ func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 	// decodes in the same mode. Decoding into a new encoding, rather than
 	// into sk, leaves sk as it is if decoding fails.
 	if err := storedKeyDecMode.Unmarshal(data, &encoded); err != nil {
+		encoded.drop()
 		return err
 	}
 	if encoded != nil {
-		if err := encoded.checkSize(); err != nil {
+		if err := encoded.checkDecodedSize(); err != nil {
 			return err
 		}
 		*sk = *newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key)
@@ -492,7 +527,7 @@ func (sk *StoredKey) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if encoded != nil {
-		if err := encoded.checkSize(); err != nil {
+		if err := encoded.checkDecodedSize(); err != nil {
 			return err
 		}
 		*sk = *newStoredKey(encoded.Type, encoded.IsPrivate, encoded.Key)

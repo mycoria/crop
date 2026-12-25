@@ -423,6 +423,77 @@ func TestStoredKey_NoCBORData(t *testing.T) {
 	}
 }
 
+// TestStoredKey_RefusedKeyCleared checks that the key of a decoded encoding
+// is cleared when the encoding becomes no stored key, as for a stored key
+// without a type or beyond the bounds of the loaders, so that a private key
+// does not stay in memory because its stored key was refused. It checks
+// loadStoredKeyEncoding, which the loaders call, checkDecodedSize, which the
+// unmarshalers call for the bounds, and drop, which all call after a failed
+// decode. A stored key that loads takes the key as it is.
+func TestStoredKey_RefusedKeyCleared(t *testing.T) {
+	t.Parallel()
+
+	newKey := func(size int) []byte { return bytes.Repeat([]byte{0xA5}, size) }
+
+	for name, encoded := range map[string]*storedKeyEncoding{
+		"no type":            {Key: newKey(32)},
+		"type name too long": {Type: strings.Repeat("A", maxKeyTypeSize+1), Key: newKey(32)},
+		"key too long":       {Type: "A", IsPrivate: true, Key: newKey(maxKeySize + 1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			key := encoded.Key
+			if sk, err := loadStoredKeyEncoding(encoded); !errors.Is(err, ErrInvalidFormat) || sk != nil {
+				t.Fatalf("got %v, %v; want nil, ErrInvalidFormat", sk, err)
+			}
+			if !allZero(key) {
+				t.Fatal("the refused key is not cleared")
+			}
+		})
+	}
+
+	t.Run("checkDecodedSize", func(t *testing.T) {
+		t.Parallel()
+
+		for name, encoded := range map[string]*storedKeyEncoding{
+			"type name too long": {Type: strings.Repeat("A", maxKeyTypeSize+1), Key: newKey(32)},
+			"key too long":       {Type: "A", Key: newKey(maxKeySize + 1)},
+		} {
+			key := encoded.Key
+			if err := encoded.checkDecodedSize(); !errors.Is(err, ErrInvalidFormat) || !allZero(key) {
+				t.Errorf("%s: got %v, cleared %v; want ErrInvalidFormat and a cleared key", name, err, allZero(key))
+			}
+		}
+		atBounds := &storedKeyEncoding{Type: strings.Repeat("A", maxKeyTypeSize), Key: newKey(maxKeySize)}
+		if err := atBounds.checkDecodedSize(); err != nil || !bytes.Equal(atBounds.Key, newKey(maxKeySize)) {
+			t.Errorf("at the bounds: got %v, want the encoding as it was", err)
+		}
+	})
+
+	t.Run("accepted", func(t *testing.T) {
+		t.Parallel()
+
+		encoded := &storedKeyEncoding{Type: "A", IsPrivate: true, Key: newKey(32)}
+		sk, err := loadStoredKeyEncoding(encoded)
+		if err != nil || !bytes.Equal(sk.Key(), newKey(32)) {
+			t.Fatalf("got %v, %v; want the stored key with its key", sk, err)
+		}
+	})
+
+	t.Run("drop", func(t *testing.T) {
+		t.Parallel()
+
+		encoded := &storedKeyEncoding{Type: "A", Key: newKey(32)}
+		key := encoded.Key
+		encoded.drop()
+		if !allZero(key) {
+			t.Fatal("drop does not clear the key")
+		}
+		(*storedKeyEncoding)(nil).drop() // What a decoder leaves if it fails before it decodes.
+	})
+}
+
 // TestStoredKey_FieldSizes checks that every way to load the CBOR or JSON
 // format of a stored key accepts a type name of maxKeyTypeSize bytes with a
 // key of maxKeySize bytes, also a name that JSON writes in six bytes for each
