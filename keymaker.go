@@ -54,6 +54,12 @@ const (
 	keyMakerMaxKeySize = 255 * 64
 )
 
+// errKeyMaterialCleared is returned when the key material of a key maker
+// holds only zeros. As newKeyMaker accepts no such material, its slice was
+// cleared after the key maker was made: by the caller, or by the Burn of
+// another key maker made from the same slice.
+var errKeyMaterialCleared = fmt.Errorf("%w: the key material of the key maker was cleared", ErrZeroKey)
+
 // IsValid returns whether this key maker type is supported.
 func (kmt KeyMakerType) IsValid() bool {
 	switch kmt {
@@ -66,7 +72,12 @@ func (kmt KeyMakerType) IsValid() bool {
 }
 
 // NewKeyMaker creates a new key derivation instance from key material.
-// The key maker uses the key material without copying it, and Burn clears it.
+// The key maker uses the key material without copying it, and Burn clears it:
+// leave the slice to the key maker, and give each key maker a slice of its
+// own. Once the slice holds only zeros, as after the caller cleared it or
+// burned another key maker made from it, deriving keys fails with
+// [ErrZeroKey], as anyone can compute the keys that zeros give; crop cannot
+// detect any other change to the slice, nor one made while it derives a key.
 // The key material must be at least 16 bytes long for BLAKE3 and 32 bytes for
 // HKDF-SHA512, and not all zeros, which is what a cleared buffer holds, e.g. one
 // a burned key maker used. It must also be a secret that nobody can guess, such
@@ -92,6 +103,7 @@ func (kmt KeyMakerType) check() error {
 	return checkAllowed(kmt)
 }
 
+// New is NewKeyMaker.
 func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 	if err := kmt.check(); err != nil {
 		return nil, err
@@ -143,6 +155,8 @@ type KeyMaker interface {
 	// The key length is part of the derivation, so keys of different lengths
 	// are independent. A key is 16 to 16320 bytes long: a shorter length fails
 	// with ErrRequestedKeyLengthTooSmall, a longer one with ErrInvalidKeySize.
+	// A crop key maker fails with ErrZeroKey if its key material holds only
+	// zeros, as after its slice was cleared (see NewKeyMaker).
 	DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error)
 	// DeriveKeyInto writes a derived key directly into dst, whose length must
 	// be within the limits of DeriveKey.
@@ -193,8 +207,9 @@ func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int
 	secretDo(func() {
 		// Clamp negative lengths, on which make panics, and allocate at most
 		// one byte more than the maximum, so that a huge length cannot crash
-		// the process. deriveKeyInto checks for Burn first, then rejects
-		// lengths that are too short or too long.
+		// the process. deriveKeyInto checks for Burn and for cleared key
+		// material first, then rejects lengths that are too short or too
+		// long.
 		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
 		if err = b3km.deriveKeyInto(keyContext, keyParty, dst); err == nil {
 			key = dst
@@ -215,10 +230,14 @@ func (b3km *BLAKE3KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []byt
 	defer b3km.lock.RUnlock()
 
 	// Check for Burn first, so that a burned key maker always fails with
-	// ErrBurned, like the other burnable types.
+	// ErrBurned, like the other burnable types. Then refuse key material
+	// that was cleared under the key maker, which uses the caller's slice:
+	// keys derived from zeros are keys that anyone can compute.
 	switch {
 	case b3km.material == nil:
 		return ErrBurned
+	case allZero(*b3km.material):
+		return errKeyMaterialCleared
 	case len(dst) < keyMakerMinKeySize:
 		return ErrRequestedKeyLengthTooSmall
 	case len(dst) > keyMakerMaxKeySize:
@@ -308,10 +327,13 @@ func (hkm *HKDFSHA512KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []
 	defer hkm.lock.RUnlock()
 
 	// Check for Burn first, so that a burned key maker always fails with
-	// ErrBurned, like the other burnable types.
+	// ErrBurned, like the other burnable types. Then refuse cleared key
+	// material, as BLAKE3KeyMaker does.
 	switch {
 	case hkm.material == nil:
 		return ErrBurned
+	case allZero(*hkm.material):
+		return errKeyMaterialCleared
 	case len(dst) < keyMakerMinKeySize:
 		return ErrRequestedKeyLengthTooSmall
 	case len(dst) > keyMakerMaxKeySize:

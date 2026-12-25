@@ -126,6 +126,10 @@
 //     material. A key maker is no password hash: hash a password with one,
 //     such as Argon2id, and make the key maker from its result, or what the
 //     keys protect is only as safe as the password is hard to guess.
+//   - Leave the key material of a [KeyMaker] to it, and give each key maker a
+//     slice of its own: [NewKeyMaker] uses the slice without copying it, and
+//     Burn clears it. A key maker whose slice holds only zeros refuses to
+//     derive keys, but crop cannot detect any other change to the slice.
 //   - Hash structured data with a [ValueHasher], never by concatenating fields,
 //     with which ("ab", "c") and ("a", "bc") would hash the same.
 //   - Don't rely on a [Challenge] alone. Its response is an unkeyed hash, so it
