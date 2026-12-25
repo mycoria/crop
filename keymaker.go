@@ -147,6 +147,23 @@ func (kmt KeyMakerType) String() string {
 	return string(kmt)
 }
 
+// missingKeyMaker returns whether km is no key maker: a nil KeyMaker, or a
+// nil pointer of one of crop's key makers, which makes a KeyMaker that is not
+// nil and whose methods panic. A nil pointer of another package's type
+// passes, as crop cannot know what its methods do.
+func missingKeyMaker(km KeyMaker) bool {
+	switch km := km.(type) {
+	case nil:
+		return true
+	case *BLAKE3KeyMaker:
+		return km == nil
+	case *HKDFSHA512KeyMaker:
+		return km == nil
+	default:
+		return false
+	}
+}
+
 // KeyMaker derives multiple keys from shared key material.
 type KeyMaker interface {
 	// Type returns the key maker algorithm type.

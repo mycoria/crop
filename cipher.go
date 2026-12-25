@@ -159,7 +159,8 @@ var (
 	errChaCha20Poly1305FIPS140Only = errors.New("ChaCha20-Poly1305 is not allowed in FIPS 140-only mode")
 	// errMessageTooLarge is returned by Seal for a message above its limit.
 	errMessageTooLarge = errors.New("message too large")
-	// errMissingKeyMaker is returned for a nil KeyMaker.
+	// errMissingKeyMaker is returned for a nil KeyMaker, and for a nil
+	// pointer of one of crop's key makers (see missingKeyMaker).
 	errMissingKeyMaker = errors.New("missing key maker")
 
 	// The errors of Open for messages it rejects, made once, as a flood of
@@ -376,7 +377,8 @@ type SessionCipher interface {
 // until then it can derive every key of the session. Its type must be one
 // crop knows, as the cipher's key schedule uses it. It returns
 // [ErrNotAllowed] if the allow list does not allow the cipher type or the key
-// maker's type (see [SetAllowedSuites]).
+// maker's type (see [SetAllowedSuites]), and an error for a nil key maker,
+// also for a nil pointer of one of crop's key makers.
 func NewSessionCipher(ct CipherType, km KeyMaker, keyContext, localParty, remoteParty string, strict bool) (SessionCipher, error) {
 	return ct.NewSession(km, keyContext, localParty, remoteParty, strict)
 }
@@ -396,7 +398,7 @@ func (ct CipherType) newSession(km KeyMaker, keyContext, localParty, remoteParty
 	if err := ct.check(); err != nil {
 		return nil, err
 	}
-	if km == nil {
+	if missingKeyMaker(km) {
 		return nil, errMissingKeyMaker
 	}
 	// The cipher makes key makers of this type for its later key periods: a
@@ -1401,7 +1403,8 @@ func (info *StorageInfo) clone() *StorageInfo {
 // stream that the cipher seals, and the cipher opens only streams with its
 // key ID; with one key, any ID does, such as 0. It returns [ErrNotAllowed] if
 // the allow list does not allow the cipher type or the key maker's type (see
-// [SetAllowedSuites]).
+// [SetAllowedSuites]), and an error for a nil key maker, also for a nil
+// pointer of one of crop's key makers.
 func NewStorageCipher(ct CipherType, km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
 	return ct.NewStorage(km, keyContext, keyID)
 }
@@ -1441,7 +1444,7 @@ func (ct CipherType) newStorage(km KeyMaker, keyContext string, keyID uint8, gcm
 	if err := ct.check(); err != nil {
 		return nil, err
 	}
-	if km == nil {
+	if missingKeyMaker(km) {
 		return nil, errMissingKeyMaker
 	}
 	// The cipher makes a key maker of this type for its stream keys: a

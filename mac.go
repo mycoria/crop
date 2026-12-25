@@ -122,12 +122,13 @@ func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqCheck
 //
 // The derived keys are cleared before returning. It returns [ErrNotAllowed] for
 // a type that the allow list does not allow (see [SetAllowedSuites]), and an
-// error for a nil key maker.
+// error for a nil key maker, also for a nil pointer of one of crop's key
+// makers.
 func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext, localParty, remoteParty string, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	if err := act.check(); err != nil {
 		return nil, err
 	}
-	if km == nil {
+	if missingKeyMaker(km) {
 		return nil, errMissingKeyMaker
 	}
 	if localParty == remoteParty {
