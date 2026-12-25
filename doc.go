@@ -120,7 +120,10 @@
 //     algorithm types return an error for an unknown name.
 //   - Derive every key through a [KeyMaker], with a key context and party
 //     unique to its use: a key maker derives the same key for the same
-//     context, party and length.
+//     context, party and length. Put no secret into a key context or a
+//     party: crop's key makers keep those of the MAC and session keys that
+//     they handed out, and the error for a second use of such keys quotes
+//     them.
 //   - Make a [KeyMaker] only from key material that nobody can guess, such as
 //     a secret from [NewSecret]; the one that a key exchange returns has such
 //     material. A key maker is no password hash: hash a password with one,
