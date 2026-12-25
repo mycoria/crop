@@ -1192,6 +1192,63 @@ func TestRestoreSeq(t *testing.T) {
 	}
 }
 
+// TestRestoreSeq_Closest checks restoreSeq against what it promises, around
+// every edge of its range: the number it returns has the given low 32 bits,
+// and no other number with these bits is closer to the one after highest; of
+// two that are half a window away, it is the higher one, as in RFC 9000, A.3.
+// A number that is 2³² off opens no genuine message.
+func TestRestoreSeq_Closest(t *testing.T) {
+	t.Parallel()
+
+	const window, halfWindow = 1 << 32, 1 << 31
+	distance := func(a, b uint64) uint64 {
+		return max(a, b) - min(a, b)
+	}
+	// near returns the numbers up to 3 from n that the range holds.
+	near := func(n uint64) []uint64 {
+		var numbers []uint64
+		for d := range uint64(4) {
+			if n >= d {
+				numbers = append(numbers, n-d)
+			}
+			if d > 0 && n <= math.MaxUint64-d {
+				numbers = append(numbers, n+d)
+			}
+		}
+		return numbers
+	}
+
+	var checked int
+	for _, edge := range []uint64{0, halfWindow, window, window + halfWindow, 2 * window, 1 << 40, 1 << 63, math.MaxUint64 - window, math.MaxUint64 - halfWindow, math.MaxUint64} {
+		for _, highest := range near(edge) {
+			next := highest
+			if next < math.MaxUint64 {
+				next++
+			}
+			// Low bits around those of the next number, around half a
+			// window from them, and around both ends of the 32 bits.
+			for _, anchor := range []uint64{next, next + halfWindow, 0, window - 1} {
+				for _, n := range near(anchor & (window - 1)) {
+					low := uint32(n & (window - 1))
+					got := restoreSeq(highest, low)
+					d := distance(got, next)
+					switch {
+					case got&(window-1) != uint64(low):
+						t.Fatalf("restoreSeq(%#x, %#x) = %#x, with other low bits", highest, low, got)
+					case got >= window && distance(got-window, next) < d,
+						got <= math.MaxUint64-window && distance(got+window, next) <= d:
+						t.Fatalf("restoreSeq(%#x, %#x) = %#x, which is not the closest to %#x, or the lower of two", highest, low, got, next)
+					}
+					checked++
+				}
+			}
+		}
+	}
+	if checked < 1000 {
+		t.Fatalf("checked %d inputs only", checked)
+	}
+}
+
 // storageInFirst is how many bytes of data the first chunk of a stream
 // without metadata holds: all but the metadata's length.
 const storageInFirst = storageFirstChunkSize - storageInfoLengthSize
