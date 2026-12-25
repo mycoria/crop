@@ -962,6 +962,38 @@ func TestCipher_DerivationFailures(t *testing.T) {
 	}
 }
 
+// TestSessionCipher_ClearsChainKeys checks that the chain keys derived for a
+// session are cleared in the slices that the key maker returned: once the
+// cipher has derived its first keys from them, and when no cipher is made, as
+// the other chain key cannot be derived or holds only zeros.
+func TestSessionCipher_ClearsChainKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		for name, tc := range map[string]struct {
+			failParty, zeroParty string
+			keys                 int
+			want                 error
+		}{
+			"cipher made":            {"", "", 2, nil},
+			"failing open chain key": {ct.String() + " session b", "", 1, ErrBurned},
+			"zero seal chain key":    {"", ct.String() + " session a", 2, ErrZeroKey},
+		} {
+			var keys [][]byte
+			km := keyKeepingKeyMaker{
+				KeyMaker: partyFailingKeyMaker{KeyMaker: newTestKeyMaker(t, KeyMakerTypeHKDFSHA512), failParty: tc.failParty, zeroParty: tc.zeroParty},
+				keys:     &keys,
+			}
+			if _, err := NewSessionCipher(ct, km, "ctx", "a", "b", false); !errors.Is(err, tc.want) {
+				t.Fatalf("%s, %s: got %v, want %v", ct, name, err, tc.want)
+			}
+			if !allCleared(keys, tc.keys) {
+				t.Errorf("%s, %s: %d chain keys derived, want %d, all cleared", ct, name, len(keys), tc.keys)
+			}
+		}
+	}
+}
+
 // TestSessionCipher_AllowListChange checks that a session made while its key
 // maker type was allowed keeps changing key periods after the allow list drops
 // that type, as every object made before a change keeps working, while a new

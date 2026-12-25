@@ -350,6 +350,36 @@ func (km partyFailingKeyMaker) takeSessionChains(chains ...sessionChain) error {
 
 func (partyFailingKeyMaker) isTestKeyMaker() {}
 
+// keyKeepingKeyMaker is a KeyMaker that keeps every key that the embedded
+// KeyMaker derived through it, as a key maker of a caller's can, so that a
+// test can check that whoever asked for the keys cleared them.
+type keyKeepingKeyMaker struct {
+	KeyMaker
+
+	keys *[][]byte
+}
+
+func (km keyKeepingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
+	key, err := km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
+	if err == nil {
+		*km.keys = append(*km.keys, key)
+	}
+	return key, err
+}
+
+// takeSessionChains takes the chains from the embedded key maker, which must
+// be crop's or wrap one, so that session ciphers accept the wrapper.
+func (km keyKeepingKeyMaker) takeSessionChains(chains ...sessionChain) error {
+	return km.KeyMaker.(sessionRegistry).takeSessionChains(chains...)
+}
+
+func (keyKeepingKeyMaker) isTestKeyMaker() {}
+
+// allCleared returns whether there are want keys and each holds only zeros.
+func allCleared(keys [][]byte, want int) bool {
+	return len(keys) == want && !slices.ContainsFunc(keys, func(key []byte) bool { return !allZero(key) })
+}
+
 // flipped returns a copy of b with the lowest bit of b[i] flipped.
 func flipped(b []byte, i int) []byte {
 	b = slices.Clone(b)

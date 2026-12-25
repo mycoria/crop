@@ -694,6 +694,37 @@ func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 	}
 }
 
+// TestNewAuthCodeHandlerFromKeyMaker_ClearsKeys checks that the keys derived
+// for a handler are cleared in the slices that the key maker returned: once
+// the handler is keyed, which copies them, and when the second key cannot be
+// derived.
+func TestNewAuthCodeHandlerFromKeyMaker_ClearsKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		for name, tc := range map[string]struct {
+			failParty string
+			keys      int
+			want      error
+		}{
+			"handler made":       {"", 2, nil},
+			"failing verify key": {typedParties[act][1], 1, ErrBurned},
+		} {
+			var keys [][]byte
+			km := keyKeepingKeyMaker{
+				KeyMaker: partyFailingKeyMaker{KeyMaker: newTestKeyMaker(t, KeyMakerTypeBLAKE3), failParty: tc.failParty},
+				keys:     &keys,
+			}
+			if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "bob", NewLooseSequenceChecker()); !errors.Is(err, tc.want) {
+				t.Fatalf("%s, %s: got %v, want %v", act, name, err, tc.want)
+			}
+			if !allCleared(keys, tc.keys) {
+				t.Errorf("%s, %s: %d keys derived, want %d, all cleared", act, name, len(keys), tc.keys)
+			}
+		}
+	}
+}
+
 // TestNewAuthCodeHandlerFromKeyMaker_SingleUse checks that each of crop's key
 // makers hands out the MAC key of a key context and party once: a second
 // verifier would accept the messages of the first again under its own
