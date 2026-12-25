@@ -79,7 +79,8 @@ func (act MsgAuthCodeType) IsValid() bool {
 // as long as they are in use: with a new one, a handler with the same keys
 // accepts old messages again (see [SequenceChecker]). It returns
 // [ErrNotAllowed] for a type that the allow list does not allow (see
-// [SetAllowedSuites]).
+// [SetAllowedSuites]), and an error for a nil sequence checker, also for a nil
+// pointer of one of crop's sequence checkers.
 func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	return act.New(signKey, verifyKey, seqChecker)
 }
@@ -122,14 +123,21 @@ func NewAuthCodeHandler(act MsgAuthCodeType, signKey, verifyKey []byte, seqCheck
 //
 // The derived keys are cleared before returning. It returns [ErrNotAllowed] for
 // a type that the allow list does not allow (see [SetAllowedSuites]), and an
-// error for a nil key maker, also for a nil pointer of one of crop's key
-// makers.
+// error for a nil key maker or sequence checker, also for a nil pointer of
+// one of crop's key makers or sequence checkers, before it derives a key. A
+// call that fails takes no MAC key of a crop key maker.
 func NewAuthCodeHandlerFromKeyMaker(act MsgAuthCodeType, km KeyMaker, keyContext, localParty, remoteParty string, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
 	if err := act.check(); err != nil {
 		return nil, err
 	}
 	if missingKeyMaker(km) {
 		return nil, errMissingKeyMaker
+	}
+	// Refuse a missing sequence checker before a key is derived, and not
+	// only where the handler is made, so that a call without one asks the
+	// key maker for no key.
+	if missingSequenceChecker(seqChecker) {
+		return nil, errMissingSequenceChecker
 	}
 	if localParty == remoteParty {
 		return nil, errPartiesMustDiffer
@@ -237,6 +245,7 @@ func (act MsgAuthCodeType) check() error {
 	return checkAllowed(act)
 }
 
+// New is NewAuthCodeHandler.
 func (act MsgAuthCodeType) New(signKey, verifyKey []byte, seqChecker SequenceChecker) (h MsgAuthCodeHandler, err error) {
 	secretDo(func() { h, err = act.newHandler(signKey, verifyKey, seqChecker) })
 	return h, err
@@ -247,8 +256,8 @@ func (act MsgAuthCodeType) newHandler(signKey, verifyKey []byte, seqChecker Sequ
 	if err := act.check(); err != nil {
 		return nil, err
 	}
-	if seqChecker == nil {
-		return nil, errors.New("missing sequence checker")
+	if missingSequenceChecker(seqChecker) {
+		return nil, errMissingSequenceChecker
 	}
 
 	// Create handler based on type.

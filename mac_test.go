@@ -399,7 +399,7 @@ func TestNewAuthCodeHandler_Validation(t *testing.T) {
 		{name: "blake3 zero sign key", act: MsgAuthCodeTypeBLAKE3, signKey: make([]byte, 32), verifyKey: otherKey, seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
 		{name: "blake3 zero verify key", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: make([]byte, 32), seqChecker: NewStrictSequenceChecker(), wantErr: ErrZeroKey},
 		{name: "blake3 equal keys", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: bytes.Clone(key), seqChecker: NewStrictSequenceChecker()},
-		{name: "missing sequence checker", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: otherKey},
+		{name: "missing sequence checker", act: MsgAuthCodeTypeBLAKE3, signKey: key, verifyKey: otherKey, wantErr: errMissingSequenceChecker},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -417,6 +417,62 @@ func TestNewAuthCodeHandler_Validation(t *testing.T) {
 				t.Fatalf("expected %v, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+// TestAuthCode_MissingSequenceChecker checks that both constructors of a MAC
+// handler refuse a nil pointer of one of crop's sequence checkers as they
+// refuse a nil SequenceChecker, with an error and no handler: such a pointer
+// makes a SequenceChecker that is not nil, and a handler that panics on its
+// first message. A refused call takes no MAC key of the key maker, and
+// derives none, and a sequence checker that was made passes.
+func TestAuthCode_MissingSequenceChecker(t *testing.T) {
+	t.Parallel()
+
+	for name, seqChecker := range map[string]SequenceChecker{
+		"nil SequenceChecker":        nil,
+		"nil *StrictSequenceChecker": (*StrictSequenceChecker)(nil),
+		"nil *LooseSequenceChecker":  (*LooseSequenceChecker)(nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if !missingSequenceChecker(seqChecker) {
+				t.Fatal("the sequence checker is not missing")
+			}
+			for _, act := range allAuthCodeTypes {
+				handler, err := NewAuthCodeHandler(act, testSignKey, testVerifyKey, seqChecker)
+				if !errors.Is(err, errMissingSequenceChecker) || handler != nil {
+					t.Errorf("%s from keys: got %v, %v; want none, errMissingSequenceChecker", act, handler, err)
+				}
+
+				km := newTestKeyMaker(t, KeyMakerTypeBLAKE3)
+				handler, err = NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "bob", seqChecker)
+				if !errors.Is(err, errMissingSequenceChecker) || handler != nil {
+					t.Errorf("%s from a key maker: got %v, %v; want none, errMissingSequenceChecker", act, handler, err)
+				}
+				if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "bob", NewStrictSequenceChecker()); err != nil {
+					t.Errorf("%s from the key maker again, with a sequence checker: %v", act, err)
+				}
+
+				// A burned key maker fails to derive a key, so its error
+				// would show that the call got that far.
+				burned := newTestKeyMaker(t, KeyMakerTypeBLAKE3)
+				burned.Burn()
+				if _, err := NewAuthCodeHandlerFromKeyMaker(act, burned, "ctx", "alice", "bob", seqChecker); !errors.Is(err, errMissingSequenceChecker) {
+					t.Errorf("%s from a burned key maker: got %v; want errMissingSequenceChecker", act, err)
+				}
+			}
+		})
+	}
+
+	for name, seqChecker := range map[string]SequenceChecker{
+		"strict": NewStrictSequenceChecker(),
+		"loose":  NewLooseSequenceChecker(),
+	} {
+		if missingSequenceChecker(seqChecker) {
+			t.Errorf("%s: a sequence checker that was made is missing", name)
+		}
 	}
 }
 
@@ -644,9 +700,12 @@ func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 // sequence checker, a second signer would number its messages like the first,
 // and the other end of the pair, or any handler that verifies with the key
 // that another signs with, would accept that one's MACs sent back. Other
-// contexts, parties and MAC types stay possible, a handler that is refused or
-// fails takes no keys, the key context and party are kept apart, and a burned
-// key maker fails with its own error. The steps run in order on one key maker.
+// contexts, parties and MAC types stay possible, a handler that is refused
+// and a call without a sequence checker take no keys, the key context and
+// party are kept apart, and a burned key maker fails with its own error. A
+// handler that fails after its keys are derived takes none either, which
+// TestHMACBLAKE3_FIPS140OnlyMode checks. The steps run in order on one key
+// maker.
 func TestNewAuthCodeHandlerFromKeyMaker_SingleUse(t *testing.T) {
 	t.Parallel()
 
@@ -666,7 +725,7 @@ func TestNewAuthCodeHandlerFromKeyMaker_SingleUse(t *testing.T) {
 					keyContext, local, rem string
 					reuse                  bool
 				}{
-					{"first, after a handler that failed took no keys", act, "ctx", "a", "b", false},
+					{"first, after a call without a sequence checker took no keys", act, "ctx", "a", "b", false},
 					{"again", act, "ctx", "a", "b", true},
 					{"second signer", act, "ctx", "a", "c", true},
 					{"second verifier", act, "ctx", "c", "b", true},
@@ -951,8 +1010,11 @@ func TestHMACSHA512_RFC4231(t *testing.T) {
 // TestHMACBLAKE3_FIPS140OnlyMode checks that making an HMAC-BLAKE3 handler
 // fails with an error in Go's FIPS 140-only mode, in which crypto/hmac panics
 // for BLAKE3, so that a peer that picks the MAC type cannot crash the program,
-// and that HMAC-SHA512 still works there. GODEBUG=fips140=only takes effect
-// only at startup, so the test runs itself again in that mode.
+// and that HMAC-SHA512 still works there. The handler fails after its keys
+// are derived, so the test also checks that it takes no MAC keys of its key
+// maker: a call that fails must fail with its own error again when retried,
+// not with ErrCannotReuse. GODEBUG=fips140=only takes effect only at
+// startup, so the test runs itself again in that mode.
 func TestHMACBLAKE3_FIPS140OnlyMode(t *testing.T) {
 	t.Parallel()
 
@@ -986,5 +1048,8 @@ func TestHMACBLAKE3_FIPS140OnlyMode(t *testing.T) {
 		case act == MsgAuthCodeTypeHMACBLAKE3 && (!errors.Is(errKeys, errHMACBLAKE3FIPS140Only) || !errors.Is(errKeyMaker, errHMACBLAKE3FIPS140Only)):
 			t.Errorf("%s: got %v and %v, want errHMACBLAKE3FIPS140Only", act, errKeys, errKeyMaker)
 		}
+	}
+	if _, err := NewAuthCodeHandlerFromKeyMaker(MsgAuthCodeTypeHMACBLAKE3, keyMaker, "test", "a", "b", NewLooseSequenceChecker()); !errors.Is(err, errHMACBLAKE3FIPS140Only) {
+		t.Errorf("%s again, after the handler that failed took no keys: got %v, want errHMACBLAKE3FIPS140Only", MsgAuthCodeTypeHMACBLAKE3, err)
 	}
 }

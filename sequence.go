@@ -1,6 +1,7 @@
 package crop
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 )
@@ -29,6 +30,28 @@ type SequenceChecker interface {
 	// does: it records every number it accepts, so a forged high number would
 	// make it reject the genuine messages that follow.
 	CheckInSequence(n uint64) (ok bool)
+}
+
+// errMissingSequenceChecker is returned for no sequence checker (see
+// missingSequenceChecker).
+var errMissingSequenceChecker = errors.New("missing sequence checker")
+
+// missingSequenceChecker returns whether sc is no sequence checker: a nil
+// SequenceChecker, or a nil pointer of one of crop's sequence checkers, which
+// makes a SequenceChecker that is not nil and whose methods panic, on the
+// first message of a handler that was made with it. A nil pointer of another
+// package's type passes, as crop cannot know what its methods do.
+func missingSequenceChecker(sc SequenceChecker) bool {
+	switch sc := sc.(type) {
+	case nil:
+		return true
+	case *StrictSequenceChecker:
+		return sc == nil
+	case *LooseSequenceChecker:
+		return sc == nil
+	default:
+		return false
+	}
 }
 
 // StrictSequenceChecker only allows sequence numbers higher than the highest
