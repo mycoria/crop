@@ -29,6 +29,48 @@ func TestStoredKey_IsTypeAndFindStoredKeyType(t *testing.T) {
 	}
 }
 
+// TestStoredKey_TypeNameOtherLetters checks that a type name matches in
+// either case of the letters A to Z and with no other letter in the place of
+// one: Unicode folds the long s (U+017F) to s and the Kelvin sign (U+212A) to
+// k, with which a stored key would load as a key of a type under a name that
+// a program comparing bytes does not find the type in.
+func TestStoredKey_TypeNameOtherLetters(t *testing.T) {
+	t.Parallel()
+
+	folding := strings.NewReplacer("S", "\u017f", "s", "\u017f", "K", "\u212a", "k", "\u212a")
+	for _, kpt := range AllKeyPairTypes() {
+		exported, err := mustNewKeyPair(t, kpt).ToPublic().Export()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{strings.ToLower(string(kpt)), strings.ToUpper(string(kpt))} {
+			if kp, err := LoadKeyPair(NewStoredKey(name, false, exported.Key())); err != nil || kp.Type() != kpt {
+				t.Errorf("%q: LoadKeyPair = %v, want a key pair of type %s", name, err, kpt)
+			}
+		}
+		other := folding.Replace(string(kpt))
+		if other == string(kpt) {
+			continue // A name without s or k.
+		}
+		stored := NewStoredKey(other, false, exported.Key())
+		if stored.IsType(string(kpt)) {
+			t.Errorf("%q is taken for the type %s", other, kpt)
+		}
+		if found, ok := FindStoredKeyType(stored, AllKeyPairTypes()); ok {
+			t.Errorf("%q is found as the type %s", other, found)
+		}
+		if kp, err := LoadKeyPair(stored); !errors.Is(err, ErrInvalidKeyPairType) || kp != nil {
+			t.Errorf("%q: LoadKeyPair = %v, %v; want nil, ErrInvalidKeyPairType", other, kp, err)
+		}
+	}
+
+	for _, names := range [][2]string{{"key", "\u212aey"}, {"sign", "\u017fign"}, {"\u00e9", "\u00c9"}, {"ab", "a"}, {"a", "ab"}} {
+		if NewStoredKey(names[1], false, nil).IsType(names[0]) {
+			t.Errorf("%q is taken for the type %q", names[1], names[0])
+		}
+	}
+}
+
 func TestStoredKey_JSONRoundTrip(t *testing.T) {
 	t.Parallel()
 

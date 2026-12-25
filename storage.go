@@ -170,21 +170,49 @@ func (sk *StoredKey) kind() string {
 }
 
 // IsType checks whether the stored key is of the expected type, using case
-// insensitive matching.
+// insensitive matching for the letters A to Z only: every other byte of the
+// two names must be the same.
 func (sk *StoredKey) IsType(expected string) bool {
-	return strings.EqualFold(sk.Type, expected)
+	return equalTypeName(sk.Type, expected)
 }
 
 // FindStoredKeyType finds the type of the given stored key using the given
-// acceptable types, using case insensitive matching.
+// acceptable types, using case insensitive matching as IsType does.
 func FindStoredKeyType[T ~string](sk *StoredKey, acceptable []T) (found T, ok bool) {
 	for _, entry := range acceptable {
-		if strings.EqualFold(sk.Type, string(entry)) {
+		if equalTypeName(sk.Type, string(entry)) {
 			return entry, true
 		}
 	}
 	var zero T
 	return zero, false
+}
+
+// equalTypeName returns whether two type names are the same but for the case
+// of the letters A to Z. It folds no other letter, as Unicode's case folding
+// in strings.EqualFold does: that takes the long s (U+017F) for an s and the
+// Kelvin sign (U+212A) for a k, so that a stored key named
+// "MLDſA65-Ed25519-SHA512" would load as a key of that type, under a name in
+// which a program that compares bytes does not find the type.
+func equalTypeName(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if lowerASCII(a[i]) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// lowerASCII returns the lower case letter of an upper case letter from A to
+// Z, and every other byte as it is.
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
 }
 
 // Text returns the stored key formatted in text format. After Burn, it
