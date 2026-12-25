@@ -2109,6 +2109,44 @@ func TestStorageCipher_ReaderClears(t *testing.T) {
 	}
 }
 
+// TestStorageCipher_ReadAtClears checks that ReadAt of a stream that is not
+// compressed clears the buffer that it opens chunks in, of which the caller
+// gets only what it asked for, when it returns the data and when a chunk does
+// not open.
+func TestStorageCipher_ReadAtClears(t *testing.T) {
+	t.Parallel()
+
+	sc := newStorageCipher(t, CipherTypeChaCha20Poly1305)
+	data := storagePlaintext(2*storageChunkSize + 1)
+	sealed, err := sc.Seal(data, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		sealed []byte
+		want   error
+	}{
+		"to the end": {sealed, nil},
+		// NewReaderAt opens the first and the last chunk: change the one
+		// between them.
+		"to a changed chunk": {flipped(sealed, storageBlockSize+storageBlockSize/2), ErrDecryptionFailed},
+	} {
+		ra, err := sc.NewReaderAt(bytes.NewReader(tc.sealed), int64(len(tc.sealed)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := ra.(*storageReaderAt).stream
+		opened := &recordingAEAD{AEAD: stream.aead}
+		stream.aead = opened
+		if _, err := ra.ReadAt(make([]byte, len(data)), 0); !errors.Is(err, tc.want) {
+			t.Fatalf("%s: ReadAt: %v, want %v", name, err, tc.want)
+		}
+		if !opened.cleared(t) {
+			t.Errorf("%s: ReadAt keeps the plaintext of a chunk", name)
+		}
+	}
+}
+
 // TestStorageCipher_Writer checks the writer's calls around Close and errors:
 // Close of a writer that no data was written to writes a stream of no data,
 // which opens; Write after Close fails; a second Close returns nil; an error
