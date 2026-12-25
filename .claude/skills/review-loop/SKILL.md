@@ -2,7 +2,7 @@
 name: review-loop
 description: Review crop's local changes adversarially and fix the findings that have one obvious fix, round after round, until only decisions are left — then ask about those. Edits files, so start it only when the user asks for /review-loop or another skill invokes it; for a plain review, use /check.
 argument-hint: "[since:<tree>] [scope hint]"
-allowed-tools: AskUserQuestion, Agent, Read, Edit, Write, Grep, Glob, Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(gofmt -l .), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test ./...), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short), Bash(git remote -v)
+allowed-tools: AskUserQuestion, Agent, Read, Edit, Write, Grep, Glob, Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(gofmt -l .), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test ./...), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just modules), Bash(git status --short), Bash(git remote -v)
 ---
 
 # Review loop

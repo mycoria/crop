@@ -2,7 +2,7 @@
 name: check
 description: Review crop's changes before they are pushed — run everything CI runs, then grade the change as REVIEW.md describes. Reports only; fixes only after you confirm.
 argument-hint: "[path or scope hint]"
-allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(gofmt -l .), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short --untracked-files=all), Bash(git remote -v)
+allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(gofmt -l .), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just modules), Bash(git status --short --untracked-files=all), Bash(git remote -v)
 ---
 
 # Check before pushing

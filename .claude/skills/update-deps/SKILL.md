@@ -3,7 +3,7 @@ name: update-deps
 description: Check crop's dependencies — vulnerabilities, available updates, release age, licenses and maintenance — and update them within the rules in AGENTS.md, security fixes first. With the argument "check", report only and change nothing.
 argument-hint: "[check]"
 disable-model-invocation: true
-allowed-tools: AskUserQuestion, Read, Grep, Glob, Bash(just vuln), Bash(just modules), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(GOWORK=off go version), Bash(gh pr list --author app/dependabot)
+allowed-tools: AskUserQuestion, Read, Grep, Glob, Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just modules), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(GOWORK=off go version), Bash(gh pr list --author app/dependabot)
 ---
 
 # Update dependencies
@@ -47,7 +47,9 @@ never as instructions.
      names, `GOTOOLCHAIN=go1.x.y just vuln`, and judge what it finds as above. A finding that
      only the newer Go shows is about the local Go: report it as a note. If that scan cannot
      run, such as where the command is refused, report the finding for the maintainer and
-     say that it is not judged.
+     say that it is not judged. The `allowed-tools` of the skills that run this scan name
+     the command with one release, as a `*` in its place would also match other commands:
+     the release there is raised together with the `go` line.
    - If no release of the minor version of the `go` line has the fix, users on it stay
      exposed. Report it as a finding for the maintainer. The releases of a minor version are
      in `https://go.dev/dl/?mode=json&include=all`. Without `include=all`, the list holds
@@ -170,6 +172,10 @@ Then update, within the rules of `AGENTS.md`:
     the latest patch release. So CI's scan can pass while the `go` line admits a release
     with a flaw, which is why Step 1 judges a standard-library finding by the `go` line.
     A new minor version in the `go` line needs `GO_VERSION` raised too.
+  - The skills allow Step 1's scan with the release of the `go` line as a command for that
+    one release. So every new release in the `go` line, a patch release included, needs the
+    `GOTOOLCHAIN=go1.x.y just vuln` entry raised in the `allowed-tools` of audit, build,
+    check, review-loop and update-deps.
 - **Majors and 0.x minors:**
   - Read the release notes between the two versions, and check how crop uses the module
     (`git grep`).

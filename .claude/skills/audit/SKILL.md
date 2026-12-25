@@ -3,7 +3,7 @@ name: audit
 description: Audit the security of crop as a whole, or of one primitive, rather than a diff. It checks each primitive against the security rules in AGENTS.md, fuzzes longer, and proves the tests catch broken security checks by running them against mutants in an overlay. Reports only.
 argument-hint: "[file or primitive, e.g. mac.go]"
 disable-model-invocation: true
-allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(just vuln), Bash(just cover), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test -race ./...), Bash(GOWORK=off go test -overlay:*), Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(git rev-parse HEAD)
+allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just cover), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test -race ./...), Bash(GOWORK=off go test -overlay:*), Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(git rev-parse HEAD)
 ---
 
 # Security audit
