@@ -111,7 +111,11 @@ const looseSequenceWindow = 64
 // NewLooseSequenceChecker returns a new LooseSequenceChecker.
 func NewLooseSequenceChecker() *LooseSequenceChecker {
 	return &LooseSequenceChecker{
-		inBitMap: fullBitMap, // Start with full bit map.
+		// Start with a full bitmap, as if every number before the first had
+		// been received. No check reads these bits: they stand for numbers
+		// below 0, and the first number accepted marks 0, the highest until
+		// then, as received. They only keep the start on the safe side.
+		inBitMap: fullBitMap,
 	}
 }
 
