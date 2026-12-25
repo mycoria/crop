@@ -129,21 +129,21 @@ func TestX25519_ECDHSharedSecret_MatchBetweenPeers(t *testing.T) {
 }
 
 // TestX25519_MakeKeys_RejectsInvalidMessages checks that MakeKeys fails with
-// ErrInvalidFormat on a message of the wrong length and on a low-order point,
-// which would make the shared secret all zeros, and leaves the key exchange
-// unused.
+// ErrInvalidFormat on a message of the wrong length and on every low-order
+// point, which would make the shared secret all zeros, and leaves the key
+// exchange unused.
 func TestX25519_MakeKeys_RejectsInvalidMessages(t *testing.T) {
 	t.Parallel()
 
-	lowOrderOne := make([]byte, 32)
-	lowOrderOne[0] = 1
-	for name, msg := range map[string][]byte{
-		"empty":          nil,
-		"too short":      make([]byte, 31),
-		"too long":       make([]byte, 33),
-		"low-order zero": make([]byte, 32),
-		"low-order one":  lowOrderOne,
-	} {
+	msgs := map[string][]byte{
+		"empty":     nil,
+		"too short": make([]byte, 31),
+		"too long":  make([]byte, 33),
+	}
+	for name, point := range x25519LowOrderPoints(t) {
+		msgs["low-order point "+name] = point
+	}
+	for name, msg := range msgs {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -580,20 +580,17 @@ func TestXWing_RejectsLowOrderX25519(t *testing.T) {
 	initiatorMsg := mustExchangeMsg(t, initiator)
 	reply := mustReply(t, KeyExchangeTypeMLKEM768X25519, initiatorMsg)
 
-	// The X25519 part is the last 32 bytes of both messages; 0 and 1 are
-	// low-order points.
+	// The X25519 part is the last 32 bytes of both messages.
 	responder := newKeyExchange(t, KeyExchangeTypeMLKEM768X25519, true)
-	for _, lowOrder := range []byte{0, 1} {
+	for pointName, lowOrder := range x25519LowOrderPoints(t) {
 		for name, kx := range map[string]KeyExchange{"responder": responder, "initiator": initiator} {
 			msg := bytes.Clone(initiatorMsg)
 			if kx == initiator {
 				msg = bytes.Clone(reply)
 			}
-			x25519Part := msg[len(msg)-32:]
-			clear(x25519Part)
-			x25519Part[0] = lowOrder
+			copy(msg[len(msg)-32:], lowOrder)
 			if _, err := kx.MakeKeys(msg, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrInvalidFormat) {
-				t.Fatalf("%s: MakeKeys with X25519 point %d = %v, want ErrInvalidFormat", name, lowOrder, err)
+				t.Fatalf("%s: MakeKeys with X25519 point %s = %v, want ErrInvalidFormat", name, pointName, err)
 			}
 		}
 	}
