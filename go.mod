@@ -14,7 +14,7 @@ go 1.27
 require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/fxamacker/cbor/v2 v2.10.0
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/mr-tron/base58 v1.3.1
 	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/zeebo/blake3 v0.3.0
