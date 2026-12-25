@@ -3,7 +3,7 @@ name: audit
 description: Audit the security of crop as a whole, or of one primitive, rather than a diff. It checks each primitive against the security rules in AGENTS.md, fuzzes longer, and proves the tests catch broken security checks by running them against mutants in an overlay. Reports only.
 argument-hint: "[file or primitive, e.g. mac.go]"
 disable-model-invocation: true
-allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(just vuln), Bash(just cover), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test -race ./...), Bash(GOWORK=off go test -overlay:*), Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(git rev-parse HEAD)
+allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just cover), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test -race ./...), Bash(GOWORK=off go test -overlay:*), Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(git rev-parse HEAD)
 ---
 
 # Security audit
@@ -119,8 +119,10 @@ Run `just vuln` only now, after the last mutant run. Its advisories come from th
 vulnerability database, but running it last keeps every advisory out of the context while the
 mutant runs of Step 4 execute code you write without a prompt.
 
-A finding in the standard library is about the local Go when the latest patch release of the
-minor version in the `go` line has the fix, as in `/update-deps`.
+Judge a finding in the standard library as Step 1 of `/update-deps` does. If the `go` line
+of `go.mod` admits a release of its minor version without the fix, crop admits a Go with a
+flaw that it reaches, which is a finding. If only a local Go of a newer minor version lacks
+the fix, it is a note about the local Go.
 
 ## Step 6 — Report
 

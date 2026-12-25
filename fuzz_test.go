@@ -118,32 +118,56 @@ func checkUnmarshalerAgrees(t *testing.T, data []byte, load func([]byte) (*Store
 }
 
 // FuzzLoadKeyFromBytes checks that the binary loader and the CBOR unmarshaler
-// never panic, that they agree, and that every accepted key re-exports and
-// reloads.
+// never panic, that they agree, that every accepted key re-exports and
+// reloads, and that neither fails with io.EOF, which a program that loads
+// keys one after another would take for the end of its input.
 func FuzzLoadKeyFromBytes(f *testing.F) {
 	valid, err := (NewStoredKey("Ed25519", false, []byte{1})).Bytes()
 	if err != nil {
 		f.Fatal(err)
 	}
 	f.Add(valid)
+	f.Add(valid[:len(valid)-1])
 	f.Add([]byte{0xFF})
+	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkKeyRoundTrip(t, data, LoadKeyFromBytes, (*StoredKey).Bytes)
 		checkUnmarshalerAgrees(t, data, LoadKeyFromBytes, cbor.Unmarshal)
+
+		if _, err := LoadKeyFromBytes(data); errors.Is(err, io.EOF) {
+			t.Fatalf("LoadKeyFromBytes(%x) fails with io.EOF: %v", data, err)
+		}
+		if err := new(StoredKey).UnmarshalCBOR(data); errors.Is(err, io.EOF) {
+			t.Fatalf("UnmarshalCBOR(%x) fails with io.EOF: %v", data, err)
+		}
 	})
 }
 
 // FuzzLoadKeyFromJSON checks that the JSON loader and the JSON unmarshaler
-// never panic, that they agree, and that every accepted key re-exports and
-// reloads.
+// never panic, that they agree, that every accepted key re-exports and
+// reloads, and that the loader, which decodes with stricter options than
+// json.Unmarshal, accepts only what json.Unmarshal accepts and reads it alike.
 func FuzzLoadKeyFromJSON(f *testing.F) {
 	f.Add([]byte(`{"t":"Ed25519","k":"AQ=="}`))
 	f.Add([]byte(`{`))
+	f.Add([]byte(`null`))
+	f.Add([]byte(`{"t":"Ed25519","k":"AQ==","k":"Ag=="}`))
+	f.Add([]byte(` { "k" : [1] , "p" : true , "\u0074" : "A" } `))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkKeyRoundTrip(t, data, LoadKeyFromJSON, (*StoredKey).JSON)
 		checkUnmarshalerAgrees(t, data, LoadKeyFromJSON, json.Unmarshal)
+
+		loaded, err := LoadKeyFromJSON(data)
+		if err != nil {
+			return
+		}
+		var plain storedKeyEncoding
+		err = json.Unmarshal(data, &plain)
+		if err != nil || plain.Type != loaded.Type || plain.IsPrivate != loaded.IsPrivate || !bytes.Equal(plain.Key, loaded.Key()) {
+			t.Fatalf("encoding/json decodes %q as %q, %v; want the loader's %q", data, newStoredKey(plain.Type, plain.IsPrivate, plain.Key).Text(), err, loaded.Text())
+		}
 	})
 }
 

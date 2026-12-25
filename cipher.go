@@ -159,7 +159,8 @@ var (
 	errChaCha20Poly1305FIPS140Only = errors.New("ChaCha20-Poly1305 is not allowed in FIPS 140-only mode")
 	// errMessageTooLarge is returned by Seal for a message above its limit.
 	errMessageTooLarge = errors.New("message too large")
-	// errMissingKeyMaker is returned for a nil KeyMaker.
+	// errMissingKeyMaker is returned for a nil KeyMaker, and for a nil
+	// pointer of one of crop's key makers (see missingKeyMaker).
 	errMissingKeyMaker = errors.New("missing key maker")
 
 	// The errors of Open for messages it rejects, made once, as a flood of
@@ -376,7 +377,8 @@ type SessionCipher interface {
 // until then it can derive every key of the session. Its type must be one
 // crop knows, as the cipher's key schedule uses it. It returns
 // [ErrNotAllowed] if the allow list does not allow the cipher type or the key
-// maker's type (see [SetAllowedSuites]).
+// maker's type (see [SetAllowedSuites]), and an error for a nil key maker,
+// also for a nil pointer of one of crop's key makers.
 func NewSessionCipher(ct CipherType, km KeyMaker, keyContext, localParty, remoteParty string, strict bool) (SessionCipher, error) {
 	return ct.NewSession(km, keyContext, localParty, remoteParty, strict)
 }
@@ -396,7 +398,7 @@ func (ct CipherType) newSession(km KeyMaker, keyContext, localParty, remoteParty
 	if err := ct.check(); err != nil {
 		return nil, err
 	}
-	if km == nil {
+	if missingKeyMaker(km) {
 		return nil, errMissingKeyMaker
 	}
 	// The cipher makes key makers of this type for its later key periods: a
@@ -721,6 +723,13 @@ func gcmAdditionalData(buf []byte, seq uint64, additionalData []byte) []byte {
 	return append(buf, additionalData...)
 }
 
+// exceeds returns whether two lengths together exceed the limit. It does not
+// add them: their sum can wrap on a 32-bit platform, and would then pass the
+// limit.
+func exceeds(a, b, limit int) bool {
+	return a > limit || b > limit-a
+}
+
 func (s *sessionCipher) Seal(dst, plaintext, additionalData []byte) ([]byte, uint64, error) {
 	s.sealLock.Lock()
 	defer s.sealLock.Unlock()
@@ -728,8 +737,8 @@ func (s *sessionCipher) Seal(dst, plaintext, additionalData []byte) ([]byte, uin
 	switch {
 	case s.sealKey == nil:
 		return nil, 0, ErrBurned
-	case len(plaintext)+len(additionalData) > sessionMaxMessageSize:
-		return nil, 0, fmt.Errorf("%w: %d bytes with the additional data, the limit is %d", errMessageTooLarge, len(plaintext)+len(additionalData), sessionMaxMessageSize)
+	case exceeds(len(plaintext), len(additionalData), sessionMaxMessageSize):
+		return nil, 0, fmt.Errorf("%w: %d bytes with the additional data, the limit is %d", errMessageTooLarge, uint64(len(plaintext))+uint64(len(additionalData)), sessionMaxMessageSize)
 	case s.sealDone:
 		return nil, 0, ErrLimitReached
 	}
@@ -819,7 +828,7 @@ func (s *sessionCipher) Open(dst, sealed, additionalData []byte) ([]byte, uint64
 		return nil, 0, ErrBurned
 	case len(sealed) < s.Overhead():
 		return nil, 0, errOpenTooShort
-	case len(sealed)+len(additionalData) > sessionMaxMessageSize+s.Overhead():
+	case exceeds(len(sealed), len(additionalData), sessionMaxMessageSize+s.Overhead()):
 		return nil, 0, errOpenTooLong
 	}
 
@@ -1010,9 +1019,10 @@ type StorageCipher interface {
 	// Seal encrypts and authenticates the metadata of info, or none for nil,
 	// and plaintext, authenticates additionalData, and returns the sealed
 	// stream in a new slice. Put into additionalData what identifies the
-	// data, such as its name, so that sealed data cannot be swapped. It fails
-	// for metadata that StorageInfo does not allow, and with ErrBurned after
-	// Burn.
+	// data, such as its name, so that sealed data cannot be swapped; add its
+	// version where an older stream of the same data must not open in its
+	// place. It fails for metadata that StorageInfo does not allow, and with
+	// ErrBurned after Burn.
 	Seal(plaintext, additionalData []byte, info *StorageInfo) ([]byte, error)
 	// Open authenticates and decrypts a sealed stream, and returns its
 	// plaintext in a new slice and its metadata, nil for a stream without
@@ -1084,7 +1094,8 @@ type StorageCipher interface {
 	// ReadAt sees only what it reads: whoever has the key could seal a
 	// compressed stream whose chunks contradict each other or its Size, or do
 	// not decompress, which Open and NewReader reject, and ReadAt only where
-	// it comes across it.
+	// it comes across it. Of such a stream, the bytes that ReadAt returns for
+	// a range can depend on the ranges that it read before.
 	//
 	// It fails with ErrBurned after Burn, and so does ReadAt.
 	NewReaderAt(r io.ReaderAt, size int64, additionalData []byte) (StorageReaderAt, error)
@@ -1136,9 +1147,13 @@ type StorageInfo struct {
 	// Created.
 	Modified time.Time
 	// Name is the data's file name: UTF-8, and neither ".", ".." nor holding
-	// a path separator ("/" or "\") or a NUL byte.
+	// a path separator ("/" or "\") or a NUL byte. It may still be a name
+	// that an operating system gives another meaning, such as on Windows
+	// the reserved NUL or a name with a colon, which names a drive ("C:x")
+	// or a stream of a file ("x:y"); filepath.IsLocal reports these there.
 	Name string
-	// Path is the data's full file path, in UTF-8.
+	// Path is the data's full file path, in UTF-8. Crop checks nothing else:
+	// check it before you write to it, as whoever sealed the stream chose it.
 	Path string
 	// Hash and Digest are a digest of the data that the caller made: crop
 	// neither makes nor checks it. Set both or neither; Digest must have the
@@ -1388,7 +1403,8 @@ func (info *StorageInfo) clone() *StorageInfo {
 // stream that the cipher seals, and the cipher opens only streams with its
 // key ID; with one key, any ID does, such as 0. It returns [ErrNotAllowed] if
 // the allow list does not allow the cipher type or the key maker's type (see
-// [SetAllowedSuites]).
+// [SetAllowedSuites]), and an error for a nil key maker, also for a nil
+// pointer of one of crop's key makers.
 func NewStorageCipher(ct CipherType, km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
 	return ct.NewStorage(km, keyContext, keyID)
 }
@@ -1396,7 +1412,14 @@ func NewStorageCipher(ct CipherType, km KeyMaker, keyContext string, keyID uint8
 // NewStorage is NewStorageCipher.
 func (ct CipherType) NewStorage(km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
 	// fips140.Enabled cannot change while the program runs; see NewSession.
-	return ct.newStorage(km, keyContext, keyID, !fips140.Enabled())
+	s, err := ct.newStorage(km, keyContext, keyID, !fips140.Enabled())
+	if err != nil {
+		// Return no cipher: the nil *storageCipher would make a StorageCipher
+		// that is not nil, which a program that tests the cipher rather than
+		// the error would go on to use.
+		return nil, err
+	}
+	return s, nil
 }
 
 // StorageVersion returns the format version and the key ID of a stream
@@ -1421,7 +1444,7 @@ func (ct CipherType) newStorage(km KeyMaker, keyContext string, keyID uint8, gcm
 	if err := ct.check(); err != nil {
 		return nil, err
 	}
-	if km == nil {
+	if missingKeyMaker(km) {
 		return nil, errMissingKeyMaker
 	}
 	// The cipher makes a key maker of this type for its stream keys: a
@@ -1841,7 +1864,11 @@ func (s *storageCipher) NewWriter(w io.Writer, additionalData []byte, info *Stor
 		if err != nil {
 			return nil, err
 		}
-		return s.newWriter(w, additionalData, encoded)
+		sw, err := s.newWriter(w, additionalData, encoded)
+		if err != nil {
+			return nil, err // No writer, as in NewStorage.
+		}
+		return sw, nil
 	}
 
 	if err := info.check(); err != nil {

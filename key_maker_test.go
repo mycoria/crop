@@ -5,7 +5,9 @@ package crop
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -519,6 +521,142 @@ func TestKeyMakers_Burn(t *testing.T) {
 			if err := km.DeriveKeyInto("ctx", "party", make([]byte, n)); !errors.Is(err, ErrBurned) {
 				t.Fatalf("%s: DeriveKeyInto(len=%d) after Burn = %v; want ErrBurned", v.kmt, n, err)
 			}
+		}
+	}
+}
+
+// TestKeyMakers_ClearedMaterial checks that a key maker of any type refuses
+// to derive keys once its key material holds only zeros, with ErrZeroKey and
+// whatever the length, as do the handlers and ciphers that derive their keys
+// from it: a key maker uses the caller's slice, and anyone can compute the
+// keys that zeros give. The slice is cleared by the caller, or by the Burn of
+// another key maker made from it. Burn then still makes the key maker fail
+// with ErrBurned.
+func TestKeyMakers_ClearedMaterial(t *testing.T) {
+	t.Parallel()
+
+	clearings := map[string]func(t *testing.T, kmt KeyMakerType, material []byte){
+		"the caller clears the slice": func(_ *testing.T, _ KeyMakerType, material []byte) {
+			clear(material)
+		},
+		"another key maker of the slice is burned": func(t *testing.T, kmt KeyMakerType, material []byte) {
+			t.Helper()
+			other, err := NewKeyMaker(kmt, material)
+			if err != nil {
+				t.Fatalf("NewKeyMaker: %v", err)
+			}
+			other.Burn()
+		},
+	}
+
+	for _, v := range allKeyMakers {
+		for name, clearMaterial := range clearings {
+			t.Run(v.kmt.String()+"/"+name, func(t *testing.T) {
+				t.Parallel()
+
+				material := bytes.Clone(testKeyMaterial32)
+				km, err := NewKeyMaker(v.kmt, material)
+				if err != nil {
+					t.Fatalf("NewKeyMaker: %v", err)
+				}
+				if _, err := km.DeriveKey("ctx", "party", 32); err != nil {
+					t.Fatalf("DeriveKey before the material is cleared: %v", err)
+				}
+				clearMaterial(t, v.kmt, material)
+
+				for _, n := range []int{-1, 0, keyMakerMinKeySize - 1, 32, keyMakerMaxKeySize + 1, math.MaxInt} {
+					if key, err := km.DeriveKey("ctx", "party", n); !errors.Is(err, ErrZeroKey) || key != nil {
+						t.Fatalf("DeriveKey(len=%d) from cleared material = %x, %v; want nil, ErrZeroKey", n, key, err)
+					}
+				}
+				for _, n := range []int{0, keyMakerMinKeySize - 1, 32, keyMakerMaxKeySize + 1} {
+					dst := bytes.Repeat([]byte{0xAA}, n)
+					if err := km.DeriveKeyInto("ctx", "party", dst); !errors.Is(err, ErrZeroKey) {
+						t.Fatalf("DeriveKeyInto(len=%d) from cleared material = %v; want ErrZeroKey", n, err)
+					}
+					if !bytes.Equal(dst, bytes.Repeat([]byte{0xAA}, n)) {
+						t.Fatalf("DeriveKeyInto(len=%d) from cleared material wrote to dst", n)
+					}
+				}
+
+				for _, act := range allAuthCodeTypes {
+					handler, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "a", "b", NewStrictSequenceChecker())
+					if !errors.Is(err, ErrZeroKey) || handler != nil {
+						t.Fatalf("%s handler from cleared material = %v, %v; want nil, ErrZeroKey", act, handler, err)
+					}
+				}
+				for _, ct := range allCipherTypes {
+					session, err := NewSessionCipher(ct, km, "ctx "+ct.String(), "a", "b", false)
+					if !errors.Is(err, ErrZeroKey) || session != nil {
+						t.Fatalf("%s session cipher from cleared material = %v, %v; want nil, ErrZeroKey", ct, session, err)
+					}
+					if _, err := NewStorageCipher(ct, km, "ctx", 0); !errors.Is(err, ErrZeroKey) {
+						t.Fatalf("%s storage cipher from cleared material = %v; want ErrZeroKey", ct, err)
+					}
+				}
+
+				km.Burn()
+				if _, err := km.DeriveKey("ctx", "party", 32); !errors.Is(err, ErrBurned) {
+					t.Fatalf("DeriveKey after Burn = %v; want ErrBurned", err)
+				}
+			})
+		}
+	}
+}
+
+// TestKeyMakers_NilPointer checks that everything that takes a KeyMaker
+// refuses a nil pointer of one of crop's key makers as it refuses a nil
+// KeyMaker, with an error and no object: such a pointer makes a KeyMaker
+// that is not nil, whose methods panic. A key maker that was made passes.
+//
+// The nil pointers are those of the types in allKeyMakers, so that a key
+// maker type without a case in missingKeyMaker fails here.
+func TestKeyMakers_NilPointer(t *testing.T) {
+	t.Parallel()
+
+	missing := map[string]KeyMaker{"nil KeyMaker": nil}
+	for _, km := range allKeyMakers {
+		made := newTestKeyMaker(t, km.kmt)
+		// The zero value of a pointer type is its nil pointer.
+		nilPointer, ok := reflect.TypeAssert[KeyMaker](reflect.Zero(reflect.TypeOf(made)))
+		if !ok || reflect.TypeOf(made).Kind() != reflect.Pointer {
+			t.Fatalf("%s: %T is no pointer that is a KeyMaker", km.kmt, made)
+		}
+		missing[fmt.Sprintf("nil %T", made)] = nilPointer
+	}
+	if len(missing) != 1+len(allKeyMakers) {
+		t.Fatalf("got %d missing key makers for %d types", len(missing), len(allKeyMakers))
+	}
+
+	for name, km := range missing {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if !missingKeyMaker(km) {
+				t.Fatal("the key maker is not missing")
+			}
+			for _, act := range allAuthCodeTypes {
+				handler, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "bob", NewStrictSequenceChecker())
+				if !errors.Is(err, errMissingKeyMaker) || handler != nil {
+					t.Errorf("%s handler: got %v, %v; want none, errMissingKeyMaker", act, handler, err)
+				}
+			}
+			for _, ct := range allCipherTypes {
+				session, err := NewSessionCipher(ct, km, "ctx", "alice", "bob", false)
+				if !errors.Is(err, errMissingKeyMaker) || session != nil {
+					t.Errorf("%s session cipher: got %v, %v; want none, errMissingKeyMaker", ct, session, err)
+				}
+				storage, err := NewStorageCipher(ct, km, "ctx", 0)
+				if !errors.Is(err, errMissingKeyMaker) || storage != nil {
+					t.Errorf("%s storage cipher: got %v, %v; want none, errMissingKeyMaker", ct, storage, err)
+				}
+			}
+		})
+	}
+
+	for _, km := range allKeyMakers {
+		if missingKeyMaker(newTestKeyMaker(t, km.kmt)) {
+			t.Errorf("%s: a key maker that was made is missing", km.kmt)
 		}
 	}
 }

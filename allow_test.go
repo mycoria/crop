@@ -80,7 +80,8 @@ type allowListEntryPoint struct {
 
 // allowListEntryPoints returns every entry point that must check the allow
 // list, for every algorithm in the test lists. It makes the stored keys and
-// key maker it needs first, so call it while every algorithm is allowed.
+// exchange messages it needs first, so call it while every algorithm is
+// allowed.
 func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 	t.Helper()
 
@@ -162,10 +163,6 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		add(ch.ct, "ChallengeType.New", func() error { return ignoreValue(ch.ct.New("test", "a", "b")) })
 	}
 
-	keyMaker, err := NewKeyMaker(KeyMakerTypeHKDFSHA512, NewSecret(32))
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, act := range allAuthCodeTypes {
 		add(act, "NewAuthCodeHandler", func() error {
 			return ignoreValue(NewAuthCodeHandler(act, testSignKey, testVerifyKey, NewStrictSequenceChecker()))
@@ -173,7 +170,13 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		add(act, "MsgAuthCodeType.New", func() error {
 			return ignoreValue(act.New(testSignKey, testVerifyKey, NewStrictSequenceChecker()))
 		})
+		// Each try gets a new key maker, made without the allow list check,
+		// as a key maker hands out a MAC key once.
 		add(act, "NewAuthCodeHandlerFromKeyMaker", func() error {
+			keyMaker, err := newKeyMaker(KeyMakerTypeHKDFSHA512, NewSecret(32))
+			if err != nil {
+				return err
+			}
 			return ignoreValue(NewAuthCodeHandlerFromKeyMaker(act, keyMaker, "test", "a", "b", NewStrictSequenceChecker()))
 		})
 	}

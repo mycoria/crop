@@ -55,11 +55,11 @@
 //     also in a copy of a [StoredKey], a CompositeKeyPair or a ValueHasher,
 //     and fmt prints those pointers as addresses. It still prints what is
 //     not secret there, such as public keys, exchange messages, signature
-//     contexts, the key contexts and parties of the session keys that a key
-//     maker handed out, additional data, ciphertext and challenges. It also
-//     reads the fields without the object's lock, so that printing races a
-//     goroutine that uses or burns the object. Give such a struct a Format or
-//     String method of its own.
+//     contexts, the key contexts and parties of the session and MAC keys that
+//     a key maker handed out, additional data, ciphertext and challenges. It
+//     also reads the fields without the object's lock, so that printing races
+//     a goroutine that uses or burns the object. Give such a struct a Format
+//     or String method of its own.
 //   - Not for a copy of an [Ed25519KeyPair], a key exchange, a key maker, a
 //     [HashBasedMAC] or a [HashedContextChallenge]: keep each behind the
 //     pointer that its constructor returns. go vet reports such a copy, as it
@@ -121,6 +121,15 @@
 //   - Derive every key through a [KeyMaker], with a key context and party
 //     unique to its use: a key maker derives the same key for the same
 //     context, party and length.
+//   - Make a [KeyMaker] only from key material that nobody can guess, such as
+//     a secret from [NewSecret]; the one that a key exchange returns has such
+//     material. A key maker is no password hash: hash a password with one,
+//     such as Argon2id, and make the key maker from its result, or what the
+//     keys protect is only as safe as the password is hard to guess.
+//   - Leave the key material of a [KeyMaker] to it, and give each key maker a
+//     slice of its own: [NewKeyMaker] uses the slice without copying it, and
+//     Burn clears it. A key maker whose slice holds only zeros refuses to
+//     derive keys, but crop cannot detect any other change to the slice.
 //   - Hash structured data with a [ValueHasher], never by concatenating fields,
 //     with which ("ab", "c") and ("a", "bc") would hash the same.
 //   - Don't rely on a [Challenge] alone. Its response is an unkeyed hash, so it
@@ -131,6 +140,15 @@
 //     is authenticated, as a [MsgAuthCodeHandler] does. The checker records
 //     every number it accepts, so a forged high number would make it reject
 //     the genuine messages that follow.
+//   - Give the keys of each [MsgAuthCodeHandler] a [SequenceChecker] of their
+//     own, for as long as they are in use, and use new keys after a restart:
+//     with the same keys and a new checker, a handler accepts old messages
+//     again. A crop key maker refuses to key such a second handler; a handler
+//     made from the keys themselves, or from a key maker made again from the
+//     same key material, has no such check. A key maker keeps a record of
+//     the MAC keys it handed out for as long as it lives, so make the
+//     handlers of many connections from a key maker per session or peer, not
+//     from one that lives as long as the program.
 //   - Make each peer's [SessionCipher] of a session from a key maker that
 //     belongs to that session alone, such as the one an authenticated key
 //     exchange returns, with the roles that the key exchange fixes, such as
@@ -141,7 +159,10 @@
 //     that matches [ErrNewKeyNeeded].
 //   - Derive a [StorageCipher]'s key from key material kept for storage, and
 //     put what identifies the item, such as its name, into the additional
-//     data, so that sealed items cannot be swapped. Treat what a
+//     data, so that sealed items cannot be swapped. An older stream of the
+//     same item still opens in the place of a newer one: where whoever can
+//     write to the storage must not bring an old version back, put the
+//     version that you expect into the additional data too. Treat what a
 //     [StorageReader] read as unauthenticated until it returned io.EOF, and
 //     check the name or path of a stream's [StorageInfo] before you write to
 //     it: whoever has the key chooses them.
@@ -157,10 +178,12 @@
 // does the same after it has authenticated the message. crop's key makers key
 // one end of a session only, so that its keys seal and open in one cipher
 // each; a SessionCipher takes no other [KeyMaker], also none that wraps or
-// embeds crop's, as it could not refuse a second cipher on the same keys. A
-// SessionCipher changes keys before one reaches its limit, and a
-// [StorageCipher] keys each stream on its own, changes its key every 64 GiB and
-// seals at most 256 TiB in one.
+// embeds crop's, as it could not refuse a second cipher on the same keys.
+// They also key one MsgAuthCodeHandler with a MAC key, one end of a pair
+// only, and refuse any other; a KeyMaker of another package keys as many as
+// it is asked for. A SessionCipher changes keys before one reaches
+// its limit, and a [StorageCipher] keys each stream on its own, changes its
+// key every 64 GiB and seals at most 256 TiB in one.
 //
 // Burn makes an object unusable, and the calls that can fail return [ErrBurned]
 // afterwards. What it wipes differs:

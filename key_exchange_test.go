@@ -544,8 +544,10 @@ func TestHybridKEM_RejectsInvalidMessages(t *testing.T) {
 }
 
 // TestHybridKEM_RejectsZeroMLKEMKey checks that a responder rejects a public
-// key whose ML-KEM part is all zeros, as a cleared buffer holds, although
-// crypto/hpke accepts it.
+// key whose ML-KEM t̂ is all zeros, as a cleared buffer holds, although
+// crypto/hpke accepts it, and a cleared buffer itself: with ErrZeroKey where
+// its curve part parses, as every X25519 part does, also the low-order point
+// of zeros, and as malformed where zeros are no point of the curve.
 func TestHybridKEM_RejectsZeroMLKEMKey(t *testing.T) {
 	t.Parallel()
 
@@ -556,6 +558,13 @@ func TestHybridKEM_RejectsZeroMLKEMKey(t *testing.T) {
 		clear(zeroed[:responder.(*HybridKEMKeyExchange).mlkemKeySize])
 		if _, err := responder.MakeKeys(zeroed, KeyMakerTypeHKDFSHA512); !errors.Is(err, ErrZeroKey) {
 			t.Fatalf("%s: MakeKeys with a zero ML-KEM key = %v, want ErrZeroKey", kxt, err)
+		}
+		wantCleared := ErrZeroKey
+		if kxt == KeyExchangeTypeMLKEM1024P384 {
+			wantCleared = ErrInvalidFormat // Zeros are no P-384 point.
+		}
+		if _, err := responder.MakeKeys(make([]byte, len(msg)), KeyMakerTypeHKDFSHA512); !errors.Is(err, wantCleared) {
+			t.Fatalf("%s: MakeKeys with a cleared buffer = %v, want %v", kxt, err, wantCleared)
 		}
 		mustMakeKeys(t, responder, msg)
 	}

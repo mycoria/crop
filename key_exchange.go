@@ -159,8 +159,12 @@ type KeyExchange interface {
 	// Otherwise it returns ErrNotAllowed for a key maker type that the allow
 	// list does not allow (see SetAllowedSuites), ErrInvalidFormat for an
 	// exchange message that is malformed or unsafe to use, such as a
-	// low-order point, and ErrZeroKey for a hybrid KEM public key that is
-	// valid except that its ML-KEM part is all zeros.
+	// low-order point, and ErrZeroKey for a hybrid KEM public key that parses
+	// and whose ML-KEM part holds only zeros before its 32-byte seed ρ,
+	// whatever its curve part is. A cleared buffer is such a key for
+	// MLKEM768-X25519, and malformed for MLKEM1024-P384, as zeros are no
+	// P-384 point. It accepts other weak ML-KEM keys; see
+	// HybridKEMKeyExchange.
 	MakeKeys(exchMsg []byte, keyMakerType KeyMakerType) (KeyMaker, error)
 	// Burn makes the key exchange unusable: it fails with ErrBurned
 	// afterwards. Key material is cleared or released for garbage collection
@@ -284,6 +288,15 @@ var errNoReplyYet = errors.New("the responder's exchange message is made by Make
 // get different keys without an error, as a public key and a reply have the
 // same size. Authenticating the exchange catches both.
 //
+// The responder does not detect every weak ML-KEM public key: it rejects only
+// one whose t̂ holds only zeros, as in a cleared buffer. With others, such as
+// one whose polynomials are all the constant 1, anyone can compute the ML-KEM
+// shared secret from the reply, and only the elliptic curve protects the
+// keys. No check can rule this out, as a key made from a seed that others
+// know looks like any other. An initiator that sends such a key could as well
+// publish its private key, and authenticating the exchange catches an
+// attacker who replaces the key.
+//
 // All methods are safe for concurrent use. A zero HybridKEMKeyExchange is
 // unusable, like a burned one: make one with NewKeyExchange or
 // NewKeyExchangeResponder.
@@ -398,9 +411,10 @@ func (hke *HybridKEMKeyExchange) encapsulate(pubKeyMsg []byte) (secret, reply []
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
 	}
-	// NewPublicKey checked the length. Reject an all-zero ML-KEM key, which a
-	// cleared buffer holds and which NewPublicKey accepts, as X25519 rejects
-	// low-order points.
+	// NewPublicKey checked the length. Reject an ML-KEM key whose t̂ is all
+	// zeros, which a cleared buffer holds and which NewPublicKey accepts, as
+	// X25519 rejects low-order points. This catches a mistake, not an attack:
+	// other weak keys pass, as HybridKEMKeyExchange documents.
 	if allZero(pubKeyMsg[:hke.mlkemKeySize]) {
 		return nil, nil, ErrZeroKey
 	}

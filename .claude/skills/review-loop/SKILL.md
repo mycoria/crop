@@ -2,7 +2,7 @@
 name: review-loop
 description: Review crop's local changes adversarially and fix the findings that have one obvious fix, round after round, until only decisions are left — then ask about those. Edits files, so start it only when the user asks for /review-loop or another skill invokes it; for a plain review, use /check.
 argument-hint: "[since:<tree>] [scope hint]"
-allowed-tools: AskUserQuestion, Agent, Read, Edit, Write, Grep, Glob, Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(gofmt -l .), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test ./...), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short), Bash(git remote -v)
+allowed-tools: AskUserQuestion, Agent, Read, Edit, Write, Grep, Glob, Bash(sh .claude/skills/review-loop/snapshot.sh), Bash(gofmt -l .), Bash(GOWORK=off go vet ./...), Bash(GOWORK=off go test ./...), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just modules), Bash(git status --short), Bash(git remote -v)
 ---
 
 # Review loop
@@ -106,15 +106,16 @@ fixable findings were still coming.
 ## Step 2 — Final gate
 
 Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just cover`,
-`just test-secret`, `just fuzz`, `just vuln` and `just modules`.
+`just test-secret`, `just test-386`, `just fuzz`, `just vuln` and `just modules`.
 
 - `just check` would stop at the first failing step, and leave the rest unchecked.
 - A failure with an obvious fix goes back into the loop; any other failure becomes an open
   finding.
-- A `just vuln` finding in the standard library is about the local Go when the latest patch
-  release of the minor version in the `go` line has the fix
-  (`https://go.dev/dl/?mode=json&include=all`), because that release is what CI runs. Report
-  it as a note.
+- A `just vuln` finding in the standard library is about the Go that ran the scan. Judge it
+  as Step 1 of `/update-deps` does. If the `go` line of `go.mod` admits a release of its
+  minor version without the fix, crop admits a Go with a flaw that it reaches: it is an open
+  finding, as only the maintainer raises the `go` line. If only a local Go of a newer minor
+  version lacks the fix, report it as a note about the local Go.
 - Ignore what `gofmt -l .` lists under `.claude/`: the worktrees of other sessions, which git
   ignores and CI never sees.
 

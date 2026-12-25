@@ -405,6 +405,70 @@ func TestSessionCipher_Sizes(t *testing.T) {
 	}
 }
 
+// TestSessionCipher_SizeSumWraps checks that Seal and Open refuse a message
+// and additional data of 1 GiB each: where an int has 32 bits, their lengths
+// add up to a negative number, which would pass the limit as a sum. It runs
+// only there, such as with GOARCH=386, as no two slices are that long
+// together where an int has 64 bits; there, TestExceeds checks the comparison
+// alone.
+func TestSessionCipher_SizeSumWraps(t *testing.T) {
+	t.Parallel()
+
+	if math.MaxInt > math.MaxInt32 {
+		t.Skip("the lengths of two slices wrap no int of 64 bits")
+	}
+	// One slice is both the message and the additional data. Neither call
+	// reads it, so no memory backs it.
+	huge := make([]byte, 1<<30)
+
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			a, b := newSessionPair(t, ct, false)
+			if _, _, err := a.Seal(nil, huge, huge); !errors.Is(err, errMessageTooLarge) {
+				t.Fatalf("Seal: got %v, want errMessageTooLarge", err)
+			}
+			if _, _, err := b.Open(nil, huge, huge); !errors.Is(err, errOpenTooLong) {
+				t.Fatalf("Open: got %v, want errOpenTooLong", err)
+			}
+		})
+	}
+}
+
+// TestExceeds checks that two lengths that together pass the limit are
+// refused, also where their sum wraps, as that of two lengths of 1 GiB does
+// on a 32-bit platform: a wrapped sum is negative, and would pass every limit.
+func TestExceeds(t *testing.T) {
+	t.Parallel()
+
+	const limit = sessionMaxMessageSize
+	for name, tc := range map[string]struct {
+		a, b int
+		want bool
+	}{
+		"both empty":            {0, 0, false},
+		"first at the limit":    {limit, 0, false},
+		"second at the limit":   {0, limit, false},
+		"together at the limit": {limit - 20, 20, false},
+		"together above":        {limit - 20, 21, true},
+		"first above":           {limit + 1, 0, true},
+		"second above":          {0, limit + 1, true},
+		"sum wraps":             {math.MaxInt/2 + 1, math.MaxInt/2 + 1, true},
+		"both the longest":      {math.MaxInt, math.MaxInt, true},
+		"first is the longest":  {math.MaxInt, 0, true},
+		"second is the longest": {0, math.MaxInt, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := exceeds(tc.a, tc.b, limit); got != tc.want {
+				t.Errorf("exceeds(%d, %d, %d) = %t, want %t", tc.a, tc.b, limit, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestSessionCipher_KeyPeriods checks the change of keys: Seal moves to the
 // next key at the first sequence number of a key period, and messages across
 // the change open in any order. Each side clears the chain key once it has
@@ -2138,6 +2202,41 @@ func TestStorageCipher_RandomNonces(t *testing.T) {
 	// once in 2³² streams.
 	if bytes.HasSuffix(sealed[:storageBlockSize+cipherNonceSize], []byte{0, 0, 0, 1}) {
 		t.Error("sealed the second chunk with a counter nonce")
+	}
+}
+
+// TestStorageCipher_NoObjectWithError checks that NewStorageCipher and a
+// storage cipher's NewWriter return a nil interface together with an error,
+// and not one that holds a nil pointer: a program that tests the result for
+// nil, rather than the error, would go on to use it.
+func TestStorageCipher_NoObjectWithError(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		burned := newTestKeyMaker(t, KeyMakerTypeHKDFSHA512)
+		burned.Burn()
+		for name, km := range map[string]KeyMaker{"no key maker": nil, "burned key maker": burned} {
+			if sc, err := NewStorageCipher(ct, km, "ctx", 0); err == nil || sc != nil {
+				t.Errorf("%s, %s: got %v, %v; want no cipher and an error", ct, name, sc, err)
+			}
+		}
+
+		sc := newStorageCipher(t, ct)
+		for infoName, info := range map[string]*StorageInfo{
+			"no metadata": nil,
+			"metadata":    {Name: "a"},
+			"compression": {Compression: CompressionTypeDeflate},
+		} {
+			for writerName, w := range map[string]io.Writer{"no writer": nil, "failing writer": &failingWriter{}} {
+				if sw, err := sc.NewWriter(w, nil, info); err == nil || sw != nil {
+					t.Errorf("%s, %s, %s: got %v, %v; want no writer and an error", ct, infoName, writerName, sw, err)
+				}
+			}
+		}
+	}
+
+	if sc, err := NewStorageCipher("unknown", newTestKeyMaker(t, KeyMakerTypeHKDFSHA512), "ctx", 0); err == nil || sc != nil {
+		t.Errorf("unknown cipher type: got %v, %v; want no cipher and an error", sc, err)
 	}
 }
 

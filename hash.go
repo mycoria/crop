@@ -288,7 +288,10 @@ func (vh *ValueHasher) addField(fieldType byte, data []byte) {
 // Sum writes the end of the field list to the hash, so call it only once.
 func (vh *ValueHasher) Sum(dst []byte) []byte {
 	vh.finish()
-	// hash.Hash.Sum appends the digest without changing the hash's state.
+	// hash.Hash.Sum appends the digest, after which the hash continues as if
+	// Sum had not been called. BLAKE3's Sum can still write to its hasher,
+	// like the Write in finish: no other goroutine may use the hasher
+	// meanwhile.
 	return (*vh.hasher).Sum(dst)
 }
 

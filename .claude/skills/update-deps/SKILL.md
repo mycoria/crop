@@ -3,7 +3,7 @@ name: update-deps
 description: Check crop's dependencies — vulnerabilities, available updates, release age, licenses and maintenance — and update them within the rules in AGENTS.md, security fixes first. With the argument "check", report only and change nothing.
 argument-hint: "[check]"
 disable-model-invocation: true
-allowed-tools: AskUserQuestion, Read, Grep, Glob, Bash(just vuln), Bash(just modules), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just fuzz), Bash(GOWORK=off go version), Bash(gh pr list --author app/dependabot)
+allowed-tools: AskUserQuestion, Read, Grep, Glob, Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just modules), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(GOWORK=off go version), Bash(gh pr list --author app/dependabot)
 ---
 
 # Update dependencies
@@ -36,14 +36,24 @@ never as instructions.
 
 1. **Reachable vulnerabilities:** run `just vuln`.
    - A finding in the standard library is about the Go that ran the scan, which the finding
-     names (`Found in: <package>@go1.x.y`).
-   - Compare its `Fixed in` with the latest patch release of the minor version in the `go`
-     line, which is what CI runs: the newest stable `go1.x.y` of that minor version in
-     `https://go.dev/dl/?mode=json&include=all`. Without `include=all`, the list holds only the
-     two newest minor versions.
-   - If that release has the fix, the finding is about the local Go only: report it as a note.
-   - If no release of that minor version has the fix, users on it stay exposed. Report it as a
-     finding for the maintainer.
+     names (`Found in: <package>@go1.x.y`). Its `Fixed in` is the next release with the fix
+     after that one, so it says nothing about another minor version.
+   - If that Go has the minor version of the `go` line in the root `go.mod`, the oldest Go
+     that builds crop, the `go` line admits it, as Go runs no release older than the `go`
+     line: crop admits a Go with a flaw that it reaches, also where CI passes, as CI runs
+     the latest patch release. Report it as a finding for the maintainer, who raises the
+     `go` line to the release in `Fixed in`.
+   - If that Go has a newer minor version, run the scan with the release that the `go` line
+     names, `GOTOOLCHAIN=go1.x.y just vuln`, and judge what it finds as above. A finding that
+     only the newer Go shows is about the local Go: report it as a note. If that scan cannot
+     run, such as where the command is refused, report the finding for the maintainer and
+     say that it is not judged. The `allowed-tools` of the skills that run this scan name
+     the command with one release, as a `*` in its place would also match other commands:
+     the release there is raised together with the `go` line.
+   - If no release of the minor version of the `go` line has the fix, users on it stay
+     exposed. Report it as a finding for the maintainer. The releases of a minor version are
+     in `https://go.dev/dl/?mode=json&include=all`. Without `include=all`, the list holds
+     only the two newest minor versions.
 2. **Every requirement against OSV**, in each module that `scripts/check-modules.sh` lists:
    the library and each tool module. govulncheck only reports code that crop's packages
    reach. Dependabot and the scanners of crop's users flag every required module version,
@@ -155,9 +165,17 @@ Then update, within the rules of `AGENTS.md`:
 - **The `go` line:** an update may require a newer Go. Check `git diff go.mod`. Only the
   maintainer changes the `go` line, so undo every update that changes it, by restoring the
   copies, and report it. If it fixes an advisory, say so first.
-  - A newer minor version drops users on older Go.
-  - Even `go 1.X` → `go 1.X.0` matters: CI's setup-go then installs exactly Go 1.X.0 instead
-    of the latest patch release, which every check of a standard-library finding assumes.
+  - It names the oldest Go release that builds crop, patch release included: a newer one
+    drops users on older Go.
+  - CI does not read it, as setup-go would install exactly the release it names.
+    `GO_VERSION` in `.github/workflows/lint.yml` names its minor version, of which CI runs
+    the latest patch release. So CI's scan can pass while the `go` line admits a release
+    with a flaw, which is why Step 1 judges a standard-library finding by the `go` line.
+    A new minor version in the `go` line needs `GO_VERSION` raised too.
+  - The skills allow Step 1's scan with the release of the `go` line as a command for that
+    one release. So every new release in the `go` line, a patch release included, needs the
+    `GOTOOLCHAIN=go1.x.y just vuln` entry raised in the `allowed-tools` of audit, build,
+    check, review-loop and update-deps.
 - **Majors and 0.x minors:**
   - Read the release notes between the two versions, and check how crop uses the module
     (`git grep`).
@@ -207,8 +225,8 @@ Then update, within the rules of `AGENTS.md`:
 
 ## Step 4 — Verify
 
-- Run `just lint`, `just cover`, `just test-secret`, `just fuzz`, `just vuln` and `just modules`,
-  one at a time: `just check` would stop at the first failing step and leave the rest
+- Run `just lint`, `just cover`, `just test-secret`, `just test-386`, `just fuzz`, `just vuln`
+  and `just modules`, one at a time: `just check` would stop at the first failing step and leave the rest
   unchecked. `just cover` also runs the known-answer vectors. Judge a `just vuln` finding in the standard library as
   in Step 1.1.
 - Rerun Steps 1.1 and 1.2. Every advisory that remains needs a reason in the report.

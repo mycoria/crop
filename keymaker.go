@@ -54,6 +54,12 @@ const (
 	keyMakerMaxKeySize = 255 * 64
 )
 
+// errKeyMaterialCleared is returned when the key material of a key maker
+// holds only zeros. As newKeyMaker accepts no such material, its slice was
+// cleared after the key maker was made: by the caller, or by the Burn of
+// another key maker made from the same slice.
+var errKeyMaterialCleared = fmt.Errorf("%w: the key material of the key maker was cleared", ErrZeroKey)
+
 // IsValid returns whether this key maker type is supported.
 func (kmt KeyMakerType) IsValid() bool {
 	switch kmt {
@@ -66,11 +72,20 @@ func (kmt KeyMakerType) IsValid() bool {
 }
 
 // NewKeyMaker creates a new key derivation instance from key material.
-// The key maker uses the key material without copying it, and Burn clears it.
+// The key maker uses the key material without copying it, and Burn clears it:
+// leave the slice to the key maker, and give each key maker a slice of its
+// own. Once the slice holds only zeros, as after the caller cleared it or
+// burned another key maker made from it, deriving keys fails with
+// [ErrZeroKey], as anyone can compute the keys that zeros give; crop cannot
+// detect any other change to the slice, nor one made while it derives a key.
 // The key material must be at least 16 bytes long for BLAKE3 and 32 bytes for
 // HKDF-SHA512, and not all zeros, which is what a cleared buffer holds, e.g. one
-// a burned key maker used. It returns [ErrNotAllowed] for a type that the allow
-// list does not allow (see [SetAllowedSuites]).
+// a burned key maker used. It must also be a secret that nobody can guess, such
+// as one from [NewSecret]; crop cannot check that. A key maker is no password
+// hash: it derives keys from a password as fast as from any other key
+// material. Hash a password with a password hash, such as Argon2id, and make
+// the key maker from its result. It returns [ErrNotAllowed] for a type that the
+// allow list does not allow (see [SetAllowedSuites]).
 func NewKeyMaker(kmt KeyMakerType, key []byte) (KeyMaker, error) {
 	return kmt.New(key)
 }
@@ -88,6 +103,7 @@ func (kmt KeyMakerType) check() error {
 	return checkAllowed(kmt)
 }
 
+// New is NewKeyMaker.
 func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 	if err := kmt.check(); err != nil {
 		return nil, err
@@ -131,6 +147,23 @@ func (kmt KeyMakerType) String() string {
 	return string(kmt)
 }
 
+// missingKeyMaker returns whether km is no key maker: a nil KeyMaker, or a
+// nil pointer of one of crop's key makers, which makes a KeyMaker that is not
+// nil and whose methods panic. A nil pointer of another package's type
+// passes, as crop cannot know what its methods do.
+func missingKeyMaker(km KeyMaker) bool {
+	switch km := km.(type) {
+	case nil:
+		return true
+	case *BLAKE3KeyMaker:
+		return km == nil
+	case *HKDFSHA512KeyMaker:
+		return km == nil
+	default:
+		return false
+	}
+}
+
 // KeyMaker derives multiple keys from shared key material.
 type KeyMaker interface {
 	// Type returns the key maker algorithm type.
@@ -139,6 +172,8 @@ type KeyMaker interface {
 	// The key length is part of the derivation, so keys of different lengths
 	// are independent. A key is 16 to 16320 bytes long: a shorter length fails
 	// with ErrRequestedKeyLengthTooSmall, a longer one with ErrInvalidKeySize.
+	// A crop key maker fails with ErrZeroKey if its key material holds only
+	// zeros, as after its slice was cleared (see NewKeyMaker).
 	DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error)
 	// DeriveKeyInto writes a derived key directly into dst, whose length must
 	// be within the limits of DeriveKey.
@@ -159,6 +194,8 @@ type Blake3Keymaker = BLAKE3KeyMaker
 type BLAKE3KeyMaker struct {
 	// sessionChains refuses to hand out a session's keys twice.
 	sessionChains
+	// macKeys refuses to hand out a MAC key twice.
+	macKeys
 
 	// lock keeps Burn from changing the material while deriving keys.
 	lock sync.RWMutex
@@ -187,8 +224,9 @@ func (b3km *BLAKE3KeyMaker) DeriveKey(keyContext, keyParty string, keyLength int
 	secretDo(func() {
 		// Clamp negative lengths, on which make panics, and allocate at most
 		// one byte more than the maximum, so that a huge length cannot crash
-		// the process. deriveKeyInto checks for Burn first, then rejects
-		// lengths that are too short or too long.
+		// the process. deriveKeyInto checks for Burn and for cleared key
+		// material first, then rejects lengths that are too short or too
+		// long.
 		dst := make([]byte, min(max(keyLength, 0), keyMakerMaxKeySize+1))
 		if err = b3km.deriveKeyInto(keyContext, keyParty, dst); err == nil {
 			key = dst
@@ -209,10 +247,14 @@ func (b3km *BLAKE3KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []byt
 	defer b3km.lock.RUnlock()
 
 	// Check for Burn first, so that a burned key maker always fails with
-	// ErrBurned, like the other burnable types.
+	// ErrBurned, like the other burnable types. Then refuse key material
+	// that was cleared under the key maker, which uses the caller's slice:
+	// keys derived from zeros are keys that anyone can compute.
 	switch {
 	case b3km.material == nil:
 		return ErrBurned
+	case allZero(*b3km.material):
+		return errKeyMaterialCleared
 	case len(dst) < keyMakerMinKeySize:
 		return ErrRequestedKeyLengthTooSmall
 	case len(dst) > keyMakerMaxKeySize:
@@ -253,6 +295,8 @@ func (b3km *BLAKE3KeyMaker) Burn() {
 type HKDFSHA512KeyMaker struct {
 	// sessionChains refuses to hand out a session's keys twice.
 	sessionChains
+	// macKeys refuses to hand out a MAC key twice.
+	macKeys
 
 	// lock keeps Burn from changing the material while deriving keys.
 	lock sync.RWMutex
@@ -300,10 +344,13 @@ func (hkm *HKDFSHA512KeyMaker) deriveKeyInto(keyContext, keyParty string, dst []
 	defer hkm.lock.RUnlock()
 
 	// Check for Burn first, so that a burned key maker always fails with
-	// ErrBurned, like the other burnable types.
+	// ErrBurned, like the other burnable types. Then refuse cleared key
+	// material, as BLAKE3KeyMaker does.
 	switch {
 	case hkm.material == nil:
 		return ErrBurned
+	case allZero(*hkm.material):
+		return errKeyMaterialCleared
 	case len(dst) < keyMakerMinKeySize:
 		return ErrRequestedKeyLengthTooSmall
 	case len(dst) > keyMakerMaxKeySize:

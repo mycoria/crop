@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"sync"
@@ -298,6 +299,509 @@ func TestStoredKey_ConcurrentBurn(t *testing.T) {
 	}
 }
 
+// storedKeyLoader is one way to load the CBOR or JSON format of a stored key.
+type storedKeyLoader struct {
+	json    bool
+	marshal func(*StoredKey) ([]byte, error)
+	// load returns the stored key that it loaded or decoded into. Where
+	// keeps is set, it decodes into storedKeyKept, which must stay as it
+	// was if load fails.
+	load  func([]byte) (*StoredKey, error)
+	keeps bool
+}
+
+// storedKeyKept returns the stored key that a storedKeyLoader with keeps
+// decodes into.
+func storedKeyKept() *StoredKey {
+	return NewStoredKey("X", false, []byte{9})
+}
+
+// storedKeyLoaders returns every way to load the CBOR or JSON format of a
+// stored key.
+func storedKeyLoaders() map[string]storedKeyLoader {
+	into := func(decode func(*StoredKey, []byte) error) func([]byte) (*StoredKey, error) {
+		return func(data []byte) (*StoredKey, error) {
+			sk := storedKeyKept()
+			return sk, decode(sk, data)
+		}
+	}
+	return map[string]storedKeyLoader{
+		"LoadKeyFromBytes": {false, (*StoredKey).Bytes, LoadKeyFromBytes, false},
+		"LoadKeyFromJSON":  {true, (*StoredKey).JSON, LoadKeyFromJSON, false},
+		"UnmarshalCBOR":    {false, (*StoredKey).Bytes, into((*StoredKey).UnmarshalCBOR), true},
+		"UnmarshalJSON":    {true, (*StoredKey).JSON, into((*StoredKey).UnmarshalJSON), true},
+		"cbor.Unmarshal":   {false, (*StoredKey).Bytes, into(func(sk *StoredKey, data []byte) error { return cbor.Unmarshal(data, sk) }), true},
+		"json.Unmarshal":   {true, (*StoredKey).JSON, into(func(sk *StoredKey, data []byte) error { return json.Unmarshal(data, sk) }), true},
+	}
+}
+
+// checkKept fails the test if a loader that failed returned a stored key, or
+// changed the stored key that it decodes into.
+func (l storedKeyLoader) checkKept(t *testing.T, sk *StoredKey) {
+	t.Helper()
+	switch {
+	case !l.keeps && sk != nil:
+		t.Errorf("got a stored key of type %.8q", sk.Type)
+	case l.keeps && sk.Text() != storedKeyKept().Text():
+		t.Errorf("the stored key is %.16q, want %q as before", sk.Text(), storedKeyKept().Text())
+	}
+}
+
+// TestStoredKey_EncodingSize checks that every way to load the CBOR or JSON
+// format of a stored key accepts maxKeyEncodingSize bytes and refuses one byte
+// more, although it is a valid encoding of a key that the loader accepts, and
+// that a stored key that is decoded into keeps its key then: a loader without
+// a bound lets a peer that sends a key use up time and memory.
+func TestStoredKey_EncodingSize(t *testing.T) {
+	t.Parallel()
+
+	// encoded returns a stored key of type "AAAA…" in exactly size bytes of a
+	// format, which no regular encoding of a key within maxKeyTypeSize and
+	// maxKeySize reaches. JSON takes white space. CBOR takes its key as an
+	// array of integers, of two bytes each, and a type name that fills the
+	// rest up: one of 24 to 255 bytes has a header of two bytes.
+	const cborKeySize = 8100
+	encoded := func(t *testing.T, json bool, size int) []byte {
+		t.Helper()
+		if json {
+			const start, end = `{"t":"AAAA","k":"AQ=="`, `}`
+			return []byte(start + strings.Repeat(" ", size-len(start)-len(end)) + end)
+		}
+		data := []byte{0xA2, 0x61, 'k', 0x99, cborKeySize >> 8, cborKeySize & 0xFF}
+		data = append(data, bytes.Repeat([]byte{0x18, 0xFF}, cborKeySize)...)
+		name, err := cbor.Marshal(strings.Repeat("A", size-len(data)-4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append(append(data, 0x61, 't'), name...)
+		if len(data) != size {
+			t.Fatalf("encoding of %d bytes: got %d bytes", size, len(data))
+		}
+		return data
+	}
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			wantKey := []byte{1}
+			if !l.json {
+				wantKey = bytes.Repeat([]byte{0xFF}, cborKeySize)
+			}
+			sk, err := l.load(encoded(t, l.json, maxKeyEncodingSize))
+			if err != nil || !strings.HasPrefix(sk.Type, "AAAA") || !bytes.Equal(sk.Key(), wantKey) {
+				t.Fatalf("at the bound: got %v, want the stored key", err)
+			}
+
+			sk, err = l.load(encoded(t, l.json, maxKeyEncodingSize+1))
+			if !errors.Is(err, ErrInvalidFormat) {
+				t.Fatalf("one byte above the bound: got %v, want ErrInvalidFormat", err)
+			}
+			l.checkKept(t, sk)
+		})
+	}
+}
+
+// TestStoredKey_NoCBORData checks that LoadKeyFromBytes and UnmarshalCBOR
+// refuse no input with ErrInvalidFormat, and not with the io.EOF that CBOR's
+// decoder returns for it: a program that loads keys one after another would
+// take io.EOF for the end of its input, not for a key that failed to load. A
+// stored key that is decoded into stays as it was.
+func TestStoredKey_NoCBORData(t *testing.T) {
+	t.Parallel()
+
+	loaders := storedKeyLoaders()
+	for _, name := range []string{"LoadKeyFromBytes", "UnmarshalCBOR"} {
+		for _, data := range [][]byte{nil, {}} {
+			l := loaders[name]
+			sk, err := l.load(data)
+			if !errors.Is(err, ErrInvalidFormat) || errors.Is(err, io.EOF) {
+				t.Fatalf("%s(%#v) = %v; want ErrInvalidFormat and not io.EOF", name, data, err)
+			}
+			l.checkKept(t, sk)
+		}
+	}
+}
+
+// TestStoredKey_MalformedCBOR checks that LoadKeyFromBytes and UnmarshalCBOR
+// refuse input that is not one well-formed CBOR data item within the
+// decoder's limits with an error of crop's own, which holds nothing of the
+// input. The decoder's error prints the bytes of a length that does not fit
+// an int as a number, which can be bytes of a key, in an error that programs
+// log. A stored key that is decoded into stays as it was.
+func TestStoredKey_MalformedCBOR(t *testing.T) {
+	t.Parallel()
+
+	valid, err := NewStoredKey("A", true, []byte{1, 2, 3}).Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	// 0x5B, 0x7B, 0x9B and 0xBB start a byte string, a text, an array and a
+	// map with a length of eight bytes. Where an int has 32 bits, the decoder
+	// reads only the low four of them. In this length, the top bit is set in
+	// the first byte and in the fifth, so that it is negative as an int of
+	// either size, which the decoder refuses as too large and prints. 0x5A
+	// starts a byte string with a length of four bytes that fits no int of
+	// 32 bits; where an int has 64 bits, the decoder refuses it as input
+	// that ends early. 0x9A starts an array with a length of four bytes.
+	length := []byte{0xFF, 1, 2, 3, 0x84, 5, 6, 7}
+	inputs := map[string][]byte{
+		"byte string length beyond an int": append([]byte{0x5B}, length...),
+		"text length beyond an int":        append([]byte{0x7B}, length...),
+		"array length beyond an int":       append([]byte{0x9B}, length...),
+		"map length beyond an int":         append([]byte{0xBB}, length...),
+		"length beyond an int of 32 bits":  {0x5A, 0xFF, 1, 2, 3},
+		"simple value that takes one byte": {0xF8, 0x17},
+		"reserved bits in the first byte":  {0x1C},
+		"break without an indefinite item": {0xFF},
+		"input that ends early":            valid[:len(valid)-1],
+		"data after the key":               append(bytes.Clone(valid), 0xF6),
+		"nesting beyond the decoder's":     append(bytes.Repeat([]byte{0x81}, 64), 0x00),
+		"more elements than the decoder's": {0x9A, 0x7F, 0xFF, 0xFF, 0xFF},
+		"a key inside a length":            append([]byte{0xA1, 0x61, 'k', 0x5B}, bytes.Repeat([]byte{0xA5}, 32)...),
+	}
+
+	loaders := storedKeyLoaders()
+	for _, name := range []string{"LoadKeyFromBytes", "UnmarshalCBOR"} {
+		for inputName, data := range inputs {
+			t.Run(name+"/"+inputName, func(t *testing.T) {
+				t.Parallel()
+
+				l := loaders[name]
+				sk, err := l.load(data)
+				if !errors.Is(err, errMalformedCBOR) || !errors.Is(err, ErrInvalidFormat) {
+					t.Fatalf("got %v; want errMalformedCBOR", err)
+				}
+				if err.Error() != errMalformedCBOR.Error() {
+					t.Fatalf("the error says %q, which is more than %q", err, errMalformedCBOR)
+				}
+				l.checkKept(t, sk)
+			})
+		}
+	}
+}
+
+// TestStoredKey_RefusedKeyCleared checks that the key of a decoded encoding
+// is cleared when the encoding becomes no stored key, as for a stored key
+// without a type or beyond the bounds of the loaders, so that a private key
+// does not stay in memory because its stored key was refused. It checks
+// loadStoredKeyEncoding, which the loaders call, checkDecodedSize, which the
+// unmarshalers call for the bounds, and drop, which all call after a failed
+// decode. A stored key that loads takes the key as it is.
+func TestStoredKey_RefusedKeyCleared(t *testing.T) {
+	t.Parallel()
+
+	newKey := func(size int) []byte { return bytes.Repeat([]byte{0xA5}, size) }
+
+	for name, encoded := range map[string]*storedKeyEncoding{
+		"no type":            {Key: newKey(32)},
+		"type name too long": {Type: strings.Repeat("A", maxKeyTypeSize+1), Key: newKey(32)},
+		"key too long":       {Type: "A", IsPrivate: true, Key: newKey(maxKeySize + 1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			key := encoded.Key
+			if sk, err := loadStoredKeyEncoding(encoded); !errors.Is(err, ErrInvalidFormat) || sk != nil {
+				t.Fatalf("got %v, %v; want nil, ErrInvalidFormat", sk, err)
+			}
+			if !allZero(key) {
+				t.Fatal("the refused key is not cleared")
+			}
+		})
+	}
+
+	t.Run("checkDecodedSize", func(t *testing.T) {
+		t.Parallel()
+
+		for name, encoded := range map[string]*storedKeyEncoding{
+			"type name too long": {Type: strings.Repeat("A", maxKeyTypeSize+1), Key: newKey(32)},
+			"key too long":       {Type: "A", Key: newKey(maxKeySize + 1)},
+		} {
+			key := encoded.Key
+			if err := encoded.checkDecodedSize(); !errors.Is(err, ErrInvalidFormat) || !allZero(key) {
+				t.Errorf("%s: got %v, cleared %v; want ErrInvalidFormat and a cleared key", name, err, allZero(key))
+			}
+		}
+		atBounds := &storedKeyEncoding{Type: strings.Repeat("A", maxKeyTypeSize), Key: newKey(maxKeySize)}
+		if err := atBounds.checkDecodedSize(); err != nil || !bytes.Equal(atBounds.Key, newKey(maxKeySize)) {
+			t.Errorf("at the bounds: got %v, want the encoding as it was", err)
+		}
+	})
+
+	t.Run("accepted", func(t *testing.T) {
+		t.Parallel()
+
+		encoded := &storedKeyEncoding{Type: "A", IsPrivate: true, Key: newKey(32)}
+		sk, err := loadStoredKeyEncoding(encoded)
+		if err != nil || !bytes.Equal(sk.Key(), newKey(32)) {
+			t.Fatalf("got %v, %v; want the stored key with its key", sk, err)
+		}
+	})
+
+	t.Run("drop", func(t *testing.T) {
+		t.Parallel()
+
+		encoded := &storedKeyEncoding{Type: "A", Key: newKey(32)}
+		key := encoded.Key
+		encoded.drop()
+		if !allZero(key) {
+			t.Fatal("drop does not clear the key")
+		}
+		(*storedKeyEncoding)(nil).drop() // What a decoder leaves if it fails before it decodes.
+	})
+}
+
+// TestStoredKey_FieldSizes checks that every way to load the CBOR or JSON
+// format of a stored key accepts a type name of maxKeyTypeSize bytes with a
+// key of maxKeySize bytes, also a name that JSON writes in six bytes for each
+// of its own, and refuses one byte more of either: the two bounds keep the
+// encoding of every stored key that a loader accepted within what the loader
+// accepts, so that a stored key that loaded once loads again. The encoders
+// refuse one byte more of either too, with ErrInvalidFormat, and a type name
+// that is not UTF-8, which the formats do not hold as it is: a program that
+// stored such a key and kept no other copy could not load it again. A stored
+// key that is refused keeps its key.
+func TestStoredKey_FieldSizes(t *testing.T) {
+	t.Parallel()
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			newKey := func(typeSize, keySize int) *StoredKey {
+				return NewStoredKey(strings.Repeat("<", typeSize), true, bytes.Repeat([]byte{0xFF}, keySize))
+			}
+			// encoded returns the encoding as a stored key writes it, also
+			// for the sizes that a stored key refuses to encode.
+			encoded := func(typeSize, keySize int) []byte {
+				sk := newKey(typeSize, keySize)
+				encoding := &storedKeyEncoding{Type: sk.Type, IsPrivate: sk.IsPrivate, Key: sk.Key()}
+				marshal := cbor.Marshal
+				if l.json {
+					marshal = json.Marshal
+				}
+				data, err := marshal(encoding)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+
+			sk, err := l.load(encoded(maxKeyTypeSize, maxKeySize))
+			if err != nil || len(sk.Type) != maxKeyTypeSize || !sk.IsPrivate || len(sk.Key()) != maxKeySize {
+				t.Fatalf("at the bounds: got %v, want the stored key", err)
+			}
+			// What the loader accepted, the stored key encodes to the same
+			// bytes again.
+			if again, err := l.marshal(sk); err != nil || !bytes.Equal(again, encoded(maxKeyTypeSize, maxKeySize)) {
+				t.Fatalf("at the bounds: the stored key does not encode as before: %v", err)
+			}
+
+			for name, sizes := range map[string][2]int{
+				"type name": {maxKeyTypeSize + 1, maxKeySize},
+				"key":       {maxKeyTypeSize, maxKeySize + 1},
+			} {
+				sk, err := l.load(encoded(sizes[0], sizes[1]))
+				if !errors.Is(err, ErrInvalidFormat) {
+					t.Fatalf("%s one byte above its bound: got %v, want ErrInvalidFormat", name, err)
+				}
+				l.checkKept(t, sk)
+
+				refused := newKey(sizes[0], sizes[1])
+				if data, err := l.marshal(refused); !errors.Is(err, ErrInvalidFormat) || data != nil {
+					t.Fatalf("encoding a %s one byte above its bound: got %d bytes, %v; want none, ErrInvalidFormat", name, len(data), err)
+				}
+				if !bytes.Equal(refused.Key(), bytes.Repeat([]byte{0xFF}, sizes[1])) {
+					t.Fatalf("encoding a %s one byte above its bound changed the key of the stored key", name)
+				}
+			}
+
+			notUTF8 := NewStoredKey("A\xffB", true, []byte{1})
+			if data, err := l.marshal(notUTF8); !errors.Is(err, ErrInvalidFormat) || data != nil {
+				t.Fatalf("encoding a type name that is not UTF-8: got %q, %v; want none, ErrInvalidFormat", data, err)
+			}
+			if notUTF8.Text() != "A\xffB:private:2" {
+				t.Fatalf("the text format of a type name that is not UTF-8: got %q", notUTF8.Text())
+			}
+		})
+	}
+}
+
+// TestStoredKey_ErrorsQuoteNoValue checks that no way to load the CBOR or JSON
+// format of a stored key returns an error that quotes a value of the input.
+// The decoders print a number that does not fit its field: a byte of the key
+// where a program wrote the key as an array of numbers, in an error that
+// programs log, and a bignum in more digits than the input has bytes. The
+// error still names what kind of value fits no field.
+func TestStoredKey_ErrorsQuoteNoValue(t *testing.T) {
+	t.Parallel()
+
+	// Each input holds a number that fits no field, whose digits are the
+	// marker that the error must not hold. 0x61 starts a text of one byte.
+	cborKey := func(key ...byte) []byte {
+		return append([]byte{0xA2, 0x61, 't', 0x61, 'A', 0x61, 'k'}, key...)
+	}
+	type input struct {
+		data   []byte
+		marker string
+	}
+	inputs := map[bool]map[string]input{
+		true: {
+			"negative":  {[]byte(`{"t":"A","p":true,"k":[12,-91,7]}`), "91"},
+			"fraction":  {[]byte(`{"t":"A","p":true,"k":[12,37.75]}`), "37"},
+			"too large": {[]byte(`{"t":"A","p":true,"k":[12,4711]}`), "4711"},
+			"long":      {[]byte(`{"t":"A","p":true,"k":[12,` + strings.Repeat("5", 600) + `]}`), "555"},
+		},
+		false: {
+			"too large":       {cborKey(0x82, 0x0C, 0x19, 0x12, 0x67), "4711"},
+			"64 bits":         {cborKey(0x81, 0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF), "18446744073709551615"},
+			"bignum":          {cborKey(0x81, 0xC2, 0x49, 1, 2, 3, 4, 5, 6, 7, 8, 9), "18591708106338011145"},
+			"negative bignum": {cborKey(0x81, 0xC3, 0x49, 1, 2, 3, 4, 5, 6, 7, 8, 9), "18591708106338011146"},
+		},
+	}
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			for name, in := range inputs[l.json] {
+				sk, err := l.load(in.data)
+				if err == nil {
+					t.Fatalf("%s: got no error", name)
+				}
+				l.checkKept(t, sk)
+				if strings.Contains(err.Error(), in.marker) {
+					t.Errorf("%s: the error quotes the value: %.120q", name, err)
+				}
+				if !strings.Contains(err.Error(), "cannot unmarshal") {
+					t.Errorf("%s: the error does not say what fits no field: %.120q", name, err)
+				}
+			}
+		})
+	}
+}
+
+// TestStoredKey_TypeNameNotUTF8 checks that no way to load the CBOR or JSON
+// format of a stored key returns a type name that is not UTF-8, which the
+// encoders of both formats refuse to write: a program could then not store
+// again the key that it loaded. CBOR refuses such a name, as a text and as a
+// byte string, and JSON reads U+FFFD for each invalid byte.
+func TestStoredKey_TypeNameNotUTF8(t *testing.T) {
+	t.Parallel()
+
+	// The type "A\xff" and the key 01. 0x62 starts a text of two bytes, 0x42
+	// a byte string of two.
+	refused := map[string][]byte{
+		"text":        {0xA2, 0x61, 't', 0x62, 'A', 0xFF, 0x61, 'k', 0x41, 1},
+		"byte string": {0xA2, 0x61, 't', 0x42, 'A', 0xFF, 0x61, 'k', 0x41, 1},
+	}
+	replaced := []byte("{\"t\":\"A\xff\",\"k\":\"AQ==\"}")
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if l.json {
+				sk, err := l.load(replaced)
+				if err != nil || sk.Type != "A\uFFFD" {
+					t.Fatalf("got %v and the type %+q, want the type \"A\\ufffd\"", err, sk.Type)
+				}
+				if _, err := l.marshal(sk); err != nil {
+					t.Fatalf("the loaded key does not encode: %v", err)
+				}
+				return
+			}
+			for name, data := range refused {
+				sk, err := l.load(data)
+				if err == nil {
+					t.Fatalf("a type name as a %s that is not UTF-8: got no error", name)
+				}
+				l.checkKept(t, sk)
+			}
+		})
+	}
+}
+
+// TestStoredKey_StrictFields checks that every way to load the CBOR or JSON
+// format of a stored key refuses a repeated field, an unknown field and a
+// field name in another case, and leaves a stored key that is decoded into as
+// it was. CBOR's default mode takes the first of a repeated field and
+// encoding/json the last, and encoding/json matches names without regard to
+// case: two programs could read different keys from the same data.
+func TestStoredKey_StrictFields(t *testing.T) {
+	t.Parallel()
+
+	// A CBOR map of the type "A" and the key 01, which the cases extend.
+	// 0x61 starts a text of one byte, 0x41 a byte string of one.
+	cborKey := []byte{0x61, 't', 0x61, 'A', 0x61, 'k', 0x41, 1}
+	cborMap := func(header byte, more ...byte) []byte {
+		return append(append([]byte{header}, cborKey...), more...)
+	}
+
+	refused := map[bool]map[string][]byte{
+		true: {
+			"repeated key":          []byte(`{"t":"A","k":"AQ==","k":"Ag=="}`),
+			"repeated type":         []byte(`{"t":"A","t":"B","k":"AQ=="}`),
+			"repeated private":      []byte(`{"t":"A","p":true,"p":false,"k":"AQ=="}`),
+			"repeated after null":   []byte(`{"t":"A","k":null,"k":"AQ=="}`),
+			"repeated as an escape": []byte(`{"t":"A","k":"AQ==","\u006b":"Ag=="}`),
+			"upper case":            []byte(`{"t":"A","K":"AQ=="}`),
+			"both cases":            []byte(`{"t":"A","k":"AQ==","K":"Ag=="}`),
+			"Kelvin sign":           []byte(`{"t":"A","\u212a":"AQ=="}`),
+			"unknown":               []byte(`{"t":"A","k":"AQ==","x":1}`),
+			"unknown without name":  []byte(`{"t":"A","k":"AQ==","":1}`),
+			"array":                 []byte(`["A","AQ=="]`),
+			"string":                []byte(`"A"`),
+			"number":                []byte(`1`),
+			"true":                  []byte(`true`),
+			"second value":          []byte(`{"t":"A","k":"AQ=="}{}`),
+			"unfinished":            []byte(`{"t":"A","k":"AQ=="`),
+			"unfinished member":     []byte(`{"t":"A","k":`),
+			"empty":                 {},
+		},
+		false: {
+			"repeated key":           cborMap(0xA3, 0x61, 'k', 0x41, 2),
+			"repeated type":          cborMap(0xA3, 0x61, 't', 0x61, 'B'),
+			"repeated private":       cborMap(0xA4, 0x61, 'p', 0xF5, 0x61, 'p', 0xF4),
+			"repeated, of any size":  cborMap(0xBF, 0x61, 'k', 0x41, 2, 0xFF),
+			"upper case":             {0xA2, 0x61, 't', 0x61, 'A', 0x61, 'K', 0x41, 1},
+			"both cases":             cborMap(0xA3, 0x61, 'K', 0x41, 2),
+			"unknown":                cborMap(0xA3, 0x61, 'x', 1),
+			"unknown with a number":  cborMap(0xA3, 1, 1),
+			"unknown without a name": cborMap(0xA3, 0x60, 1),
+		},
+	}
+	// Other encodings of the fields still load.
+	accepted := map[bool][]byte{
+		true:  []byte(` { "k" : "AQ==" , "p" : null , "\u0074" : "A" } `),
+		false: {0xBF, 0x61, 'k', 0x41, 1, 0x61, 'p', 0xF6, 0x61, 't', 0x61, 'A', 0xFF},
+	}
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sk, err := l.load(accepted[l.json])
+			if err != nil || sk.Text() != "A:public:2" {
+				t.Fatalf("other encoding: got %v, want the stored key", err)
+			}
+			for name, data := range refused[l.json] {
+				sk, err := l.load(data)
+				// The unmarshalers return the errors of their decoders.
+				if err == nil || !l.keeps && !errors.Is(err, ErrInvalidFormat) {
+					t.Fatalf("%s: got %v, want an error, of the loaders ErrInvalidFormat", name, err)
+				}
+				// JSON that ends early is no regular end of a stream.
+				if l.json && errors.Is(err, io.EOF) {
+					t.Fatalf("%s: got %v, want no io.EOF", name, err)
+				}
+				l.checkKept(t, sk)
+			}
+		})
+	}
+}
+
 func TestLoadKey_RejectsInvalidData(t *testing.T) {
 	t.Parallel()
 
@@ -325,6 +829,7 @@ func TestLoadKey_RejectsInvalidData(t *testing.T) {
 		"bytes trailing data": func() (*StoredKey, error) { return LoadKeyFromBytes(append(valid, 0)) },
 		"json invalid":        func() (*StoredKey, error) { return LoadKeyFromJSON([]byte("{")) },
 		"json empty type":     func() (*StoredKey, error) { return LoadKeyFromJSON([]byte(`{"k":"AQ=="}`)) },
+		"json null":           func() (*StoredKey, error) { return LoadKeyFromJSON([]byte("null")) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

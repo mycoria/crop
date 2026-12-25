@@ -501,6 +501,8 @@ var formatExempt = map[string]string{ //nolint:gosec // Maps type names to reaso
 	"KeyMakerType":          "names an algorithm",
 	"KeyPairType":           "names an algorithm",
 	"LooseSequenceChecker":  "holds sequence numbers",
+	"macKey":                "names a MAC key and its use",
+	"macKeys":               "records which MAC keys a key maker handed out",
 	"MsgAuthCodeType":       "names an algorithm",
 	"sessionChain":          "names the keys of a session direction",
 	"sessionChains":         "records which session keys a key maker handed out",

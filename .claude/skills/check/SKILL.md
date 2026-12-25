@@ -2,7 +2,7 @@
 name: check
 description: Review crop's changes before they are pushed — run everything CI runs, then grade the change as REVIEW.md describes. Reports only; fixes only after you confirm.
 argument-hint: "[path or scope hint]"
-allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(gofmt -l .), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short --untracked-files=all), Bash(git remote -v)
+allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(gofmt -l .), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(just vuln), Bash(GOTOOLCHAIN=go1.27.5 just vuln), Bash(just modules), Bash(git status --short --untracked-files=all), Bash(git remote -v)
 ---
 
 # Check before pushing
@@ -27,17 +27,19 @@ Scope hint: `$ARGUMENTS`, e.g. a file to focus on.
 ## Step 2 — Run the checks
 
 Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just cover`,
-`just test-secret`, `just fuzz`, `just vuln` and `just modules`.
+`just test-secret`, `just test-386`, `just fuzz`, `just vuln` and `just modules`.
 
 - Don't run `just check`: it stops at the first failing step, while CI runs the remaining
   steps after a failure.
 - Show only the failing output. Each file that `gofmt -l .` lists, and each failure, is a 🔴
   finding. Ignore what `gofmt -l .` lists under `.claude/`: the worktrees of other sessions,
   which git ignores and CI never sees.
-- Except a `just vuln` finding in the standard library. It is about the local Go when the
-  latest patch release of the minor version in the `go` line has the fix
-  (`https://go.dev/dl/?mode=json&include=all`), because that release is what CI runs. Report it as a
-  note about the local Go.
+- Except a `just vuln` finding in the standard library, which is about the Go that ran the
+  scan. Judge it as Step 1 of `/update-deps` does. If the `go` line of `go.mod` admits a
+  release of its minor version without the fix, crop admits a Go with a flaw that it
+  reaches: report it as a finding about the `go` line, which only the maintainer raises. If
+  only a local Go of a newer minor version lacks the fix, report it as a note about the
+  local Go.
 
 ## Step 3 — Review
 

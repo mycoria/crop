@@ -1,11 +1,25 @@
 package crop
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 )
 
-// SequenceChecker checks sequence numbers and mitigates replay attacks.
+// SequenceChecker checks sequence numbers and mitigates replay attacks. It
+// numbers the messages to one peer and records the numbers received from it.
+//
+// Give the two keys of a [MsgAuthCodeHandler] one checker, use it for nothing
+// else, and keep it for as long as the keys are in use:
+//
+//   - With a new checker, a handler with the same keys accepts old messages
+//     again. A crop key maker refuses to key a second handler with the same
+//     keys (see [NewAuthCodeHandlerFromKeyMaker]); nothing refuses one made
+//     from the keys themselves, or from a key maker made again. crop's
+//     checkers keep their state in memory only, so a program that restarts
+//     needs new keys.
+//   - A checker that handlers for several peers share takes the numbers of one
+//     peer for replays of another's, and rejects genuine messages.
 type SequenceChecker interface {
 	// NextOutSequence returns the next sequence number for an outgoing message.
 	NextOutSequence() uint64
@@ -16,6 +30,28 @@ type SequenceChecker interface {
 	// does: it records every number it accepts, so a forged high number would
 	// make it reject the genuine messages that follow.
 	CheckInSequence(n uint64) (ok bool)
+}
+
+// errMissingSequenceChecker is returned for no sequence checker (see
+// missingSequenceChecker).
+var errMissingSequenceChecker = errors.New("missing sequence checker")
+
+// missingSequenceChecker returns whether sc is no sequence checker: a nil
+// SequenceChecker, or a nil pointer of one of crop's sequence checkers, which
+// makes a SequenceChecker that is not nil and whose methods panic, on the
+// first message of a handler that was made with it. A nil pointer of another
+// package's type passes, as crop cannot know what its methods do.
+func missingSequenceChecker(sc SequenceChecker) bool {
+	switch sc := sc.(type) {
+	case nil:
+		return true
+	case *StrictSequenceChecker:
+		return sc == nil
+	case *LooseSequenceChecker:
+		return sc == nil
+	default:
+		return false
+	}
 }
 
 // StrictSequenceChecker only allows sequence numbers higher than the highest
