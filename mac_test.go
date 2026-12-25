@@ -13,6 +13,7 @@ import (
 	mathRand "math/rand"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -494,6 +495,33 @@ func TestAuthCode_RejectsNonCanonicalSequence(t *testing.T) {
 	}
 	if err := verifier.Verify("ctx", []byte("data"), mac); err != nil {
 		t.Fatalf("expected original mac to verify, got: %v", err)
+	}
+}
+
+// TestAuthCode_RejectsUnreadableSequence checks that Verify refuses a MAC
+// whose sequence number cannot be read, as too short and before the number's
+// size is used: no MAC, a MAC that ends within the number, and one whose
+// number is above 64 bits, for which the size read is no index into the MAC.
+func TestAuthCode_RejectsUnreadableSequence(t *testing.T) {
+	t.Parallel()
+
+	// More bytes than a nonce and the longest checksum take, so that only the
+	// number is wrong.
+	rest := make([]byte, 128)
+	for _, act := range allAuthCodeTypes {
+		_, verifier := newMACPair(t, act, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+		for name, mac := range map[string][]byte{
+			"no MAC":                 nil,
+			"one byte of a number":   {0x80},
+			"nine bytes of a number": bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64-1),
+			"number above 64 bits":   slices.Concat(bytes.Repeat([]byte{0xFF}, binary.MaxVarintLen64), rest),
+			"number of 11 bytes":     slices.Concat(bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64), []byte{0x01}, rest),
+		} {
+			err := verifier.Verify("ctx", []byte("data"), mac)
+			if !errors.Is(err, ErrAuthCodeInvalid) || !strings.Contains(err.Error(), "too short") {
+				t.Errorf("%s, %s: got %v, want ErrAuthCodeInvalid as too short", act, name, err)
+			}
+		}
 	}
 }
 
