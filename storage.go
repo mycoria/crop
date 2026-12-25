@@ -312,9 +312,10 @@ var errMalformedCBOR = fmt.Errorf("%w: CBOR data is not one well-formed item wit
 // LoadKeyFromBytes loads a stored key from the binary format: a CBOR map with
 // the fields "t", "p" and "k", each at most once and no other. It fails with
 // ErrInvalidFormat for no input, for more than 16 KiB of it, which it does not
-// decode, and for a type name of more than 256 bytes or a key of more than
-// 8 KiB. Its error for input that is not well-formed CBOR tells no more than
-// that, as the decoder's would quote the input.
+// decode, for a stored key without a type name or without a key, which Bytes
+// encodes all the same, and for a type name of more than 256 bytes or a key of
+// more than 8 KiB. Its error for input that is not well-formed CBOR tells no
+// more than that, as the decoder's would quote the input.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	if err := checkKeyEncodingSize("CBOR", data); err != nil {
 		return nil, err
@@ -382,7 +383,9 @@ func (sk *StoredKey) JSON() ([]byte, error) {
 // LoadKeyFromJSON loads a stored key from json: an object with the members
 // "t", "p" and "k", each at most once and no other. It fails with
 // ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
-// and for a type name of more than 256 bytes or a key of more than 8 KiB.
+// for a stored key without a type name or without a key, which JSON encodes
+// all the same, and for a type name of more than 256 bytes or a key of more
+// than 8 KiB.
 func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
 	if err := checkKeyEncodingSize("JSON", data); err != nil {
 		return nil, err
