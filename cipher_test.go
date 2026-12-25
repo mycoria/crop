@@ -533,6 +533,34 @@ func TestSessionCipher_KeyPeriods(t *testing.T) {
 	}
 }
 
+// TestSessionCipher_SequenceNumberZero checks that Open refuses a message
+// with the sequence number 0, which Seal gives to no message, for that
+// reason and before it looks for a key: the key period of 0 is the last one,
+// as the number before 0 wraps.
+func TestSessionCipher_SequenceNumberZero(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		for _, strict := range []bool{false, true} {
+			t.Run(cipherTestCase(ct, strict), func(t *testing.T) {
+				t.Parallel()
+
+				a, b := newSessionPair(t, ct, strict)
+				for name, pair := range map[string][2]SessionCipher{"a to b": {a, b}, "b to a": {b, a}} {
+					sealed, _, err := pair[0].Seal(nil, []byte("m"), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					clear(sealed[:SessionSeqSize])
+					if _, _, err := pair[1].Open(nil, sealed, nil); !errors.Is(err, errOpenSeqZero) {
+						t.Errorf("%s: got %v, want %v", name, err, errOpenSeqZero)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestSessionCipher_PreviousKeyBurned checks that the receiver keeps the
 // previous key period's key only while its replay check can still accept a
 // message under it, and then burns it, so that a later compromise does not
