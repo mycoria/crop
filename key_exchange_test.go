@@ -5,6 +5,8 @@ package crop
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/mlkem"
+	"crypto/mlkem/mlkemtest"
 	"errors"
 	"slices"
 	"sync"
@@ -596,6 +598,76 @@ func TestXWing_RejectsLowOrderX25519(t *testing.T) {
 	}
 	mustMakeKeys(t, responder, initiatorMsg)
 	mustMakeKeys(t, initiator, reply)
+}
+
+// TestHybridKEM_WeakMLKEMKeys pins what HybridKEMKeyExchange documents of the
+// weak ML-KEM public keys that a responder does not detect: it accepts a key
+// whose polynomials are all the constant 1, and anyone computes the ML-KEM
+// shared secret from its reply alone, so that only the curve protects the
+// keys. The message read from the reply's ciphertext, without a private key,
+// encapsulates to that ciphertext again, and so to its shared secret.
+func TestHybridKEM_WeakMLKEMKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, kxt := range hybridKEMTypes {
+		// The constant 1 is the pair (1, 0) in t̂, of 12 bits each.
+		weak := mustExchangeMsg(t, newKeyExchange(t, kxt, false))
+		for i := 0; i < newHybridKEMKeyExchange(kxt).mlkemKeySize; i += 3 {
+			copy(weak[i:], []byte{1, 0, 0})
+		}
+		responder := newKeyExchange(t, kxt, true)
+		if _, err := responder.MakeKeys(weak, KeyMakerTypeHKDFSHA512); err != nil {
+			t.Fatalf("%s: MakeKeys with a weak ML-KEM key = %v, which is documented to pass", kxt, err)
+		}
+		reply := mustExchangeMsg(t, responder)
+
+		// Both messages start with their ML-KEM part. A coefficient of v has
+		// 4 bits in ML-KEM-768 and 5 in ML-KEM-1024.
+		var secret, ciphertext, again []byte
+		var err error
+		if kxt == KeyExchangeTypeMLKEM1024P384 {
+			var key *mlkem.EncapsulationKey1024
+			if key, err = mlkem.NewEncapsulationKey1024(weak[:mlkem.EncapsulationKeySize1024]); err == nil {
+				ciphertext = reply[:mlkem.CiphertextSize1024]
+				secret, again, err = mlkemtest.Encapsulate1024(key, mlkemMessageForSmallKey(ciphertext, 5))
+			}
+		} else {
+			var key *mlkem.EncapsulationKey768
+			if key, err = mlkem.NewEncapsulationKey768(weak[:mlkem.EncapsulationKeySize768]); err == nil {
+				ciphertext = reply[:mlkem.CiphertextSize768]
+				secret, again, err = mlkemtest.Encapsulate768(key, mlkemMessageForSmallKey(ciphertext, 4))
+			}
+		}
+		if err != nil || len(secret) != mlkem.SharedKeySize || !bytes.Equal(again, ciphertext) {
+			t.Fatalf("%s: the message read from the reply does not give its ML-KEM ciphertext again: %v", kxt, err)
+		}
+	}
+}
+
+// mlkemMessageForSmallKey returns the message that an ML-KEM ciphertext
+// encapsulates, read from the ciphertext alone, which works for a public key
+// with a small t, such as the constant 1. The ciphertext ends with v, of 256
+// coefficients of the given bits: the message's bit times half the modulus,
+// plus t times small numbers and a small error (FIPS 203, Algorithm 14), so
+// with a small t, a coefficient nearer to half the modulus than to 0 is a 1.
+func mlkemMessageForSmallKey(ciphertext []byte, bits int) []byte {
+	v := ciphertext[len(ciphertext)-256*bits/8:]
+	msg := make([]byte, 32)
+	for i := range 256 {
+		// The bits of a coefficient follow those of the one before it, the
+		// low ones first.
+		var c int
+		for b := range bits {
+			pos := i*bits + b
+			c |= int(v[pos/8]>>(pos%8)&1) << b
+		}
+		// Of the 2^bits steps around the modulus, the middle half is nearer
+		// to half of it.
+		if quarter := 1 << (bits - 2); c >= quarter && c < 3*quarter {
+			msg[i/8] |= 1 << (i % 8)
+		}
+	}
+	return msg
 }
 
 // TestHybridKEM_UndetectedChanges pins what a KEM key exchange cannot detect,
