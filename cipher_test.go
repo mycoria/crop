@@ -561,6 +561,60 @@ func TestSessionCipher_SequenceNumberZero(t *testing.T) {
 	}
 }
 
+// TestSessionCipher_ReplacedKeysBurned checks that a session burns a key once
+// a change of key periods replaces it, so that a later compromise does not
+// reveal the messages under it: Seal the key that it sealed with, and Open the
+// previous key that a loose session still holds for late messages, when the
+// next change comes before the replay window has passed that key.
+func TestSessionCipher_ReplacedKeysBurned(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			a, b := newSessionPair(t, ct, false)
+			sa, sb := a.(*sessionCipher), b.(*sessionCipher)
+			seal := func(seq uint64) []byte {
+				setNextSealSeq(t, a, seq)
+				sealed, _, err := a.Seal(nil, []byte("m"), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return sealed
+			}
+			open := func(sealed []byte) {
+				if _, _, err := b.Open(nil, sealed, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			burned := func(key *sessionKey) bool {
+				return key.aead == nil && allZero(key.iv[:])
+			}
+
+			// The last message of key period 0, and the first ones of the
+			// key periods 1 and 2.
+			sealKey := sa.sealKey
+			last0, first1 := seal(sa.periodStart(1)-1), seal(sa.periodStart(1))
+			if sa.sealKey.period != 1 || !burned(sealKey) {
+				t.Fatalf("sealing in key period %d, key of period 0 burned: %t", sa.sealKey.period, burned(sealKey))
+			}
+			first2 := seal(sa.periodStart(2))
+
+			openKey := sb.openKey
+			open(last0)
+			open(first1)
+			if sb.openPrev != openKey || burned(openKey) {
+				t.Fatal("test setup: the receiver must still hold the key of key period 0")
+			}
+			open(first2)
+			if sb.openKey.period != 2 || !burned(openKey) {
+				t.Fatalf("opening in key period %d, key of period 0 burned: %t", sb.openKey.period, burned(openKey))
+			}
+		})
+	}
+}
+
 // TestSessionCipher_PreviousKeyBurned checks that the receiver keeps the
 // previous key period's key only while its replay check can still accept a
 // message under it, and then burns it, so that a later compromise does not
