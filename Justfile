@@ -34,6 +34,10 @@ test-coverage:
 test-secret:
     @GOEXPERIMENT=runtimesecret go test ./...
 
+# Run the tests on 386, where an int has 32 bits; needs a machine that runs linux/386 binaries, as linux/amd64 does, or an emulator
+test-386:
+    @GOARCH=386 go test ./...
+
 # Run every fuzz target briefly (override the time per target with FUZZTIME=30s)
 fuzz:
     @sh scripts/fuzz.sh
@@ -66,6 +70,6 @@ clean:
     @echo "Cleaning..."
     @rm -f coverage.out coverage.html
 
-# Run everything CI runs, without changing files: lint (with the format check), tests, tests with the runtime/secret experiment, fuzzing, vulnerability scan and module checks
-check: lint cover test-secret fuzz vuln modules
+# Run everything CI runs, without changing files: lint (with the format check), tests, tests with the runtime/secret experiment, tests on 386, fuzzing, vulnerability scan and module checks
+check: lint cover test-secret test-386 fuzz vuln modules
     @echo "All checks passed!"

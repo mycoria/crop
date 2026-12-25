@@ -2,7 +2,7 @@
 name: check
 description: Review crop's changes before they are pushed — run everything CI runs, then grade the change as REVIEW.md describes. Reports only; fixes only after you confirm.
 argument-hint: "[path or scope hint]"
-allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(gofmt -l .), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short --untracked-files=all), Bash(git remote -v)
+allowed-tools: AskUserQuestion, Agent, Read, Grep, Glob, Bash(gofmt -l .), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(just vuln), Bash(just modules), Bash(git status --short --untracked-files=all), Bash(git remote -v)
 ---
 
 # Check before pushing
@@ -27,7 +27,7 @@ Scope hint: `$ARGUMENTS`, e.g. a file to focus on.
 ## Step 2 — Run the checks
 
 Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just cover`,
-`just test-secret`, `just fuzz`, `just vuln` and `just modules`.
+`just test-secret`, `just test-386`, `just fuzz`, `just vuln` and `just modules`.
 
 - Don't run `just check`: it stops at the first failing step, while CI runs the remaining
   steps after a failure.

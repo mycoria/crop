@@ -119,6 +119,16 @@ jobs:
           GOEXPERIMENT: runtimesecret
         run: go test ./...
 
+      # Test again on 386, where an int has 32 bits: lengths wrap or truncate
+      # there that fit on 64 bits, and TestSessionCipher_SizeSumWraps runs
+      # only there. The runner runs the 386 test binary itself. Without the
+      # race detector, which 386 does not have.
+      - name: Run tests on 386
+        if: ${{ !cancelled() && steps.modcache.outcome == 'success' }}
+        env:
+          GOARCH: "386"
+        run: go test ./...
+
       # Briefly fuzz every fuzz target, with the same loop as `just fuzz`.
       - name: Run fuzz smoke test
         id: fuzz

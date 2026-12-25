@@ -3,7 +3,7 @@ name: update-deps
 description: Check crop's dependencies — vulnerabilities, available updates, release age, licenses and maintenance — and update them within the rules in AGENTS.md, security fixes first. With the argument "check", report only and change nothing.
 argument-hint: "[check]"
 disable-model-invocation: true
-allowed-tools: AskUserQuestion, Read, Grep, Glob, Bash(just vuln), Bash(just modules), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just fuzz), Bash(GOWORK=off go version), Bash(gh pr list --author app/dependabot)
+allowed-tools: AskUserQuestion, Read, Grep, Glob, Bash(just vuln), Bash(just modules), Bash(just lint), Bash(just cover), Bash(just test-secret), Bash(just test-386), Bash(just fuzz), Bash(GOWORK=off go version), Bash(gh pr list --author app/dependabot)
 ---
 
 # Update dependencies
@@ -219,8 +219,8 @@ Then update, within the rules of `AGENTS.md`:
 
 ## Step 4 — Verify
 
-- Run `just lint`, `just cover`, `just test-secret`, `just fuzz`, `just vuln` and `just modules`,
-  one at a time: `just check` would stop at the first failing step and leave the rest
+- Run `just lint`, `just cover`, `just test-secret`, `just test-386`, `just fuzz`, `just vuln`
+  and `just modules`, one at a time: `just check` would stop at the first failing step and leave the rest
   unchecked. `just cover` also runs the known-answer vectors. Judge a `just vuln` finding in the standard library as
   in Step 1.1.
 - Rerun Steps 1.1 and 1.2. Every advisory that remains needs a reason in the report.
