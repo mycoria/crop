@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -299,17 +300,38 @@ func checkKeyEncodingSize(format string, data []byte) error {
 // failed to load.
 var errNoCBORKey = fmt.Errorf("%w: no CBOR data", ErrInvalidFormat)
 
+// errMalformedCBOR is returned for a CBOR format that is not one well-formed
+// data item within the decoder's limits, in place of the decoder's error,
+// which quotes the input: of a length that does not fit an int the bytes, up
+// to eight, as a number, and a simple value or the bits of an item's first
+// byte that it refuses. These can be bytes of a key, and errors are logged.
+// So the error does not tell what is wrong with the input, such as that it
+// ends early or that data follows the key.
+var errMalformedCBOR = fmt.Errorf("%w: CBOR data is not one well-formed item within the decoder's limits", ErrInvalidFormat)
+
 // LoadKeyFromBytes loads a stored key from the binary format: a CBOR map with
 // the fields "t", "p" and "k", each at most once and no other. It fails with
 // ErrInvalidFormat for no input, for more than 16 KiB of it, which it does not
 // decode, and for a type name of more than 256 bytes or a key of more than
-// 8 KiB.
+// 8 KiB. Its error for input that is not well-formed CBOR tells no more than
+// that, as the decoder's would quote the input.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	if err := checkKeyEncodingSize("CBOR", data); err != nil {
 		return nil, err
 	}
 	if len(data) == 0 {
 		return nil, errNoCBORKey
+	}
+	// Wellformed runs the check that Unmarshal begins with, in the same
+	// mode: that the input is one well-formed data item within the mode's
+	// limits, with no data after it. Its error quotes the input, so return
+	// crop's own for it (see errMalformedCBOR). Unmarshal repeats the check,
+	// which passes then, and so fails only for what it decodes. Where an
+	// int has 32 bits, the decoder reads only the low 32 bits of a length
+	// of eight bytes, in this check as when it decodes, and so accepts
+	// input there that it refuses where an int has 64 bits.
+	if storedKeyDecMode.Wellformed(data) != nil {
+		return nil, errMalformedCBOR
 	}
 	var encoded storedKeyEncoding
 	// Unmarshal refuses repeated and unknown fields and field names in
@@ -323,9 +345,30 @@ func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 		// others in encoded: the key before an unknown field, and also the
 		// key after a type name that is no text.
 		encoded.drop()
-		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidFormat, cborErrorWithoutValue(err))
 	}
 	return loadStoredKeyEncoding(&encoded)
+}
+
+// cborErrorWithoutValue returns an error of CBOR's decoder without the value
+// that it quotes of the input. For an integer that does not fit its field,
+// the decoder prints the integer: a byte of the key where a program wrote the
+// key as an array of integers, and for a bignum more digits than the input
+// has bytes. Errors are logged, and must hold no secret. The error keeps its
+// type, the kind of the value and the field.
+//
+// The decoder's errors still quote the name of a repeated field. Its errors
+// for input that is not well-formed quote more of the input, and never get
+// here: the loaders check for such input first (see errMalformedCBOR).
+func cborErrorWithoutValue(err error) error {
+	if typeErr, ok := errors.AsType[*cbor.UnmarshalTypeError](err); ok {
+		return &cbor.UnmarshalTypeError{
+			CBORType:        typeErr.CBORType,
+			GoType:          typeErr.GoType,
+			StructFieldName: typeErr.StructFieldName,
+		}
+	}
+	return err
 }
 
 // JSON returns the stored key as json. It fails with ErrBurned after Burn,
@@ -377,7 +420,8 @@ var storedKeyJSONOptions = jsonv2.JoinOptions(
 // decodeStoredKeyJSON decodes the JSON format of a stored key into a new
 // encoding, and returns nil for null. It fails for a repeated or an unknown
 // member (see storedKeyJSONOptions) and for data after the stored key, and
-// then clears what it decoded of a key.
+// then clears what it decoded of a key. Its error for a value that does not
+// fit its member names no value of the input (see jsonErrorWithoutValue).
 func decodeStoredKeyJSON(data []byte) (*storedKeyEncoding, error) {
 	var encoded *storedKeyEncoding // Stays nil for null.
 	// Unmarshal reads the data in place, without a copy of the whole; what
@@ -392,9 +436,28 @@ func decodeStoredKeyJSON(data []byte) (*storedKeyEncoding, error) {
 		// A member that it refuses then, such as an unknown one, leaves
 		// what it decoded of the others in encoded, before it and after it.
 		encoded.drop()
-		return nil, err
+		return nil, jsonErrorWithoutValue(err)
 	}
 	return encoded, nil
+}
+
+// jsonErrorWithoutValue returns an error of JSON's decoder without the value
+// that it quotes of the input, as cborErrorWithoutValue does. For a number
+// that does not fit its field, the decoder names the value as, say,
+// "number -91": a byte of the key where a program wrote the key as an array
+// of numbers, and as long as the input lets a number be. The error keeps its
+// type, the kind of the value and the field.
+//
+// Other errors of the decoder still quote the input: the name of an unknown
+// member, and for input that is no JSON, the character at which it stops, or
+// an escape sequence in a string that is none, of up to six bytes.
+func jsonErrorWithoutValue(err error) error {
+	if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		withoutValue := *typeErr
+		withoutValue.Value, _, _ = strings.Cut(typeErr.Value, " ")
+		return &withoutValue
+	}
+	return err
 }
 
 // loadStoredKeyEncoding returns the stored key of a decoded encoding, which
@@ -489,9 +552,11 @@ func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
 // key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil stored
 // key, such as the nil pointer that a caller's struct embeds, and with
 // ErrInvalidFormat for no input, for more than 16 KiB of it, which it does
-// not decode, and for a type name of more than 256 bytes or a key of more
-// than 8 KiB. As LoadKeyFromBytes does, it fails for a field that is repeated
-// or unknown.
+// not decode, for input that is not well-formed CBOR, and for a type name of
+// more than 256 bytes or a key of more than 8 KiB. As LoadKeyFromBytes does,
+// it fails for a field that is repeated or unknown. A CBOR decoder that
+// calls it has checked its input before, and returns its own error for input
+// that is not well-formed, which can quote the input.
 func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
 		return err
@@ -502,13 +567,20 @@ func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 	if len(data) == 0 {
 		return errNoCBORKey
 	}
+	// As in LoadKeyFromBytes. A decoder of the caller's that calls this
+	// method has checked its whole input before, and returns its own error
+	// for input that is not well-formed; this check then fails only for
+	// what that decoder's mode allows beyond the limits of this one.
+	if storedKeyDecMode.Wellformed(data) != nil {
+		return errMalformedCBOR
+	}
 	var encoded *storedKeyEncoding // Stays nil for null and undefined.
 	// Unmarshal accepts the encodings that LoadKeyFromBytes accepts, as it
 	// decodes in the same mode. Decoding into a new encoding, rather than
 	// into sk, leaves sk as it is if decoding fails.
 	if err := storedKeyDecMode.Unmarshal(data, &encoded); err != nil {
 		encoded.drop()
-		return err
+		return cborErrorWithoutValue(err)
 	}
 	if encoded != nil {
 		if err := encoded.checkDecodedSize(); err != nil {

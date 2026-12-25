@@ -423,6 +423,64 @@ func TestStoredKey_NoCBORData(t *testing.T) {
 	}
 }
 
+// TestStoredKey_MalformedCBOR checks that LoadKeyFromBytes and UnmarshalCBOR
+// refuse input that is not one well-formed CBOR data item within the
+// decoder's limits with an error of crop's own, which holds nothing of the
+// input. The decoder's error prints the bytes of a length that does not fit
+// an int as a number, which can be bytes of a key, in an error that programs
+// log. A stored key that is decoded into stays as it was.
+func TestStoredKey_MalformedCBOR(t *testing.T) {
+	t.Parallel()
+
+	valid, err := NewStoredKey("A", true, []byte{1, 2, 3}).Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	// 0x5B, 0x7B, 0x9B and 0xBB start a byte string, a text, an array and a
+	// map with a length of eight bytes. Where an int has 32 bits, the decoder
+	// reads only the low four of them. In this length, the top bit is set in
+	// the first byte and in the fifth, so that it is negative as an int of
+	// either size, which the decoder refuses as too large and prints. 0x5A
+	// starts a byte string with a length of four bytes that fits no int of
+	// 32 bits; where an int has 64 bits, the decoder refuses it as input
+	// that ends early. 0x9A starts an array with a length of four bytes.
+	length := []byte{0xFF, 1, 2, 3, 0x84, 5, 6, 7}
+	inputs := map[string][]byte{
+		"byte string length beyond an int": append([]byte{0x5B}, length...),
+		"text length beyond an int":        append([]byte{0x7B}, length...),
+		"array length beyond an int":       append([]byte{0x9B}, length...),
+		"map length beyond an int":         append([]byte{0xBB}, length...),
+		"length beyond an int of 32 bits":  {0x5A, 0xFF, 1, 2, 3},
+		"simple value that takes one byte": {0xF8, 0x17},
+		"reserved bits in the first byte":  {0x1C},
+		"break without an indefinite item": {0xFF},
+		"input that ends early":            valid[:len(valid)-1],
+		"data after the key":               append(bytes.Clone(valid), 0xF6),
+		"nesting beyond the decoder's":     append(bytes.Repeat([]byte{0x81}, 64), 0x00),
+		"more elements than the decoder's": {0x9A, 0x7F, 0xFF, 0xFF, 0xFF},
+		"a key inside a length":            append([]byte{0xA1, 0x61, 'k', 0x5B}, bytes.Repeat([]byte{0xA5}, 32)...),
+	}
+
+	loaders := storedKeyLoaders()
+	for _, name := range []string{"LoadKeyFromBytes", "UnmarshalCBOR"} {
+		for inputName, data := range inputs {
+			t.Run(name+"/"+inputName, func(t *testing.T) {
+				t.Parallel()
+
+				l := loaders[name]
+				sk, err := l.load(data)
+				if !errors.Is(err, errMalformedCBOR) || !errors.Is(err, ErrInvalidFormat) {
+					t.Fatalf("got %v; want errMalformedCBOR", err)
+				}
+				if err.Error() != errMalformedCBOR.Error() {
+					t.Fatalf("the error says %q, which is more than %q", err, errMalformedCBOR)
+				}
+				l.checkKept(t, sk)
+			})
+		}
+	}
+}
+
 // TestStoredKey_RefusedKeyCleared checks that the key of a decoded encoding
 // is cleared when the encoding becomes no stored key, as for a stored key
 // without a type or beyond the bounds of the loaders, so that a private key
@@ -565,6 +623,60 @@ func TestStoredKey_FieldSizes(t *testing.T) {
 			}
 			if notUTF8.Text() != "A\xffB:private:2" {
 				t.Fatalf("the text format of a type name that is not UTF-8: got %q", notUTF8.Text())
+			}
+		})
+	}
+}
+
+// TestStoredKey_ErrorsQuoteNoValue checks that no way to load the CBOR or JSON
+// format of a stored key returns an error that quotes a value of the input.
+// The decoders print a number that does not fit its field: a byte of the key
+// where a program wrote the key as an array of numbers, in an error that
+// programs log, and a bignum in more digits than the input has bytes. The
+// error still names what kind of value fits no field.
+func TestStoredKey_ErrorsQuoteNoValue(t *testing.T) {
+	t.Parallel()
+
+	// Each input holds a number that fits no field, whose digits are the
+	// marker that the error must not hold. 0x61 starts a text of one byte.
+	cborKey := func(key ...byte) []byte {
+		return append([]byte{0xA2, 0x61, 't', 0x61, 'A', 0x61, 'k'}, key...)
+	}
+	type input struct {
+		data   []byte
+		marker string
+	}
+	inputs := map[bool]map[string]input{
+		true: {
+			"negative":  {[]byte(`{"t":"A","p":true,"k":[12,-91,7]}`), "91"},
+			"fraction":  {[]byte(`{"t":"A","p":true,"k":[12,37.75]}`), "37"},
+			"too large": {[]byte(`{"t":"A","p":true,"k":[12,4711]}`), "4711"},
+			"long":      {[]byte(`{"t":"A","p":true,"k":[12,` + strings.Repeat("5", 600) + `]}`), "555"},
+		},
+		false: {
+			"too large":       {cborKey(0x82, 0x0C, 0x19, 0x12, 0x67), "4711"},
+			"64 bits":         {cborKey(0x81, 0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF), "18446744073709551615"},
+			"bignum":          {cborKey(0x81, 0xC2, 0x49, 1, 2, 3, 4, 5, 6, 7, 8, 9), "18591708106338011145"},
+			"negative bignum": {cborKey(0x81, 0xC3, 0x49, 1, 2, 3, 4, 5, 6, 7, 8, 9), "18591708106338011146"},
+		},
+	}
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			for name, in := range inputs[l.json] {
+				sk, err := l.load(in.data)
+				if err == nil {
+					t.Fatalf("%s: got no error", name)
+				}
+				l.checkKept(t, sk)
+				if strings.Contains(err.Error(), in.marker) {
+					t.Errorf("%s: the error quotes the value: %.120q", name, err)
+				}
+				if !strings.Contains(err.Error(), "cannot unmarshal") {
+					t.Errorf("%s: the error does not say what fits no field: %.120q", name, err)
+				}
 			}
 		})
 	}
