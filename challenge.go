@@ -108,12 +108,17 @@ type Challenge interface {
 // purpose and the contexts can make it. It only authenticates a peer if the
 // purpose or a context holds a secret shared by the peers, or if the
 // challenge and the response are exchanged over an authenticated channel.
+//
+// A zero HashedContextChallenge is unusable: GetChallenge returns no
+// challenge, and CheckResponse and MakeResponse fail. Make one with
+// NewChallenge.
 type HashedContextChallenge struct {
 	challengeType ChallengeType
 	hash          Hash
 	challengeData []byte
 	// secrets is behind a pointer, so that fmt prints only its address where
-	// it calls no Format method (see the package documentation).
+	// it calls no Format method (see the package documentation). It is nil
+	// only in a zero HashedContextChallenge.
 	secrets *challengeSecrets
 
 	// answeredLock guards answered, which makes the challenge single-use.
@@ -147,10 +152,20 @@ func (hcc *HashedContextChallenge) GetChallenge() []byte {
 	return bytes.Clone(hcc.challengeData)
 }
 
+// errChallengeNotMade is returned by a zero HashedContextChallenge, which no
+// constructor made.
+var errChallengeNotMade = errors.New("challenge was not made by NewChallenge")
+
 func (hcc *HashedContextChallenge) CheckResponse(data []byte) error {
 	hcc.answeredLock.Lock()
 	defer hcc.answeredLock.Unlock()
 
+	// Refuse a zero challenge: it has no hash to check a response with, and
+	// its empty challenge, purpose and contexts are what anyone knows, so a
+	// response to it would prove nothing.
+	if hcc.secrets == nil {
+		return errChallengeNotMade
+	}
 	if hcc.answered {
 		return ErrCannotReuse
 	}
@@ -166,9 +181,17 @@ func (hcc *HashedContextChallenge) CheckResponse(data []byte) error {
 }
 
 func (hcc *HashedContextChallenge) MakeResponse(challenge []byte) (response []byte, err error) {
+	// A zero challenge has no hash, purpose or contexts to make a response
+	// from. secrets never changes, so reading it needs no lock.
+	if hcc.secrets == nil {
+		return nil, errChallengeNotMade
+	}
 	return hcc.makeHash(challenge, true), nil
 }
 
+// makeHash returns the response to input: the one that the challenge expects
+// to its own challenge, or with reverse the one that it gives to a peer's.
+// Its callers refuse a zero challenge, which has no hash and no secrets.
 func (hcc *HashedContextChallenge) makeHash(input []byte, reverse bool) []byte {
 	vh := NewValueHasher(hcc.hash.New())
 

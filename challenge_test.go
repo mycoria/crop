@@ -355,6 +355,47 @@ func TestHashedContextChallenge_SingleUse(t *testing.T) {
 	}
 }
 
+// TestHashedContextChallenge_ZeroValue checks that a zero
+// HashedContextChallenge returns errors instead of panicking, and accepts no
+// response: its challenge, purpose and contexts are empty, so anyone can make
+// the response that a hash of them gives. The responses are checked in order
+// on one challenge.
+func TestHashedContextChallenge_ZeroValue(t *testing.T) {
+	t.Parallel()
+
+	var hcc HashedContextChallenge
+	if hcc.Type() != "" {
+		t.Errorf("Type = %q, want none", hcc.Type())
+	}
+	if challenge := hcc.GetChallenge(); len(challenge) != 0 {
+		t.Errorf("GetChallenge = %x, want none", challenge)
+	}
+	if _, err := hcc.MakeResponse(make([]byte, 32)); !errors.Is(err, errChallengeNotMade) {
+		t.Errorf("MakeResponse = %v, want errChallengeNotMade", err)
+	}
+
+	// What an attacker would send: nothing, and for each hash zeros of its
+	// size and the response to an empty challenge with an empty purpose and
+	// empty contexts.
+	hashes := []Hash{BLAKE3, SHA512}
+	responses := make([][]byte, 0, 2+2*len(hashes))
+	responses = append(responses, nil, []byte{})
+	for _, h := range hashes {
+		vh := NewValueHasher(h.New())
+		vh.AddString("hashed context challenge")
+		vh.AddString("")
+		vh.AddString("")
+		vh.AddString("")
+		vh.Add(nil)
+		responses = append(responses, make([]byte, h.New().Size()), vh.Sum(nil))
+	}
+	for _, response := range responses {
+		if err := hcc.CheckResponse(response); !errors.Is(err, errChallengeNotMade) {
+			t.Errorf("CheckResponse(%x) = %v, want errChallengeNotMade", response, err)
+		}
+	}
+}
+
 // TestNewChallenge_RejectsEqualContexts checks that the contexts must differ, as
 // the response to a challenge with equal contexts is the one its creator
 // expects, so it can be answered by sending it back to its creator.
