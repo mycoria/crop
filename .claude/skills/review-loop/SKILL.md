@@ -111,10 +111,11 @@ Run what CI runs, one command at a time: `gofmt -l .`, `just lint`, `just cover`
 - `just check` would stop at the first failing step, and leave the rest unchecked.
 - A failure with an obvious fix goes back into the loop; any other failure becomes an open
   finding.
-- A `just vuln` finding in the standard library is about the local Go when the latest patch
-  release of the minor version in the `go` line has the fix
-  (`https://go.dev/dl/?mode=json&include=all`), because that release is what CI runs. Report
-  it as a note.
+- A `just vuln` finding in the standard library is about the Go that ran the scan. Judge it
+  as Step 1 of `/update-deps` does. If the `go` line of `go.mod` admits a release of its
+  minor version without the fix, crop admits a Go with a flaw that it reaches: it is an open
+  finding, as only the maintainer raises the `go` line. If only a local Go of a newer minor
+  version lacks the fix, report it as a note about the local Go.
 - Ignore what `gofmt -l .` lists under `.claude/`: the worktrees of other sessions, which git
   ignores and CI never sees.
 
