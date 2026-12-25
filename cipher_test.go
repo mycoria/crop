@@ -2205,6 +2205,41 @@ func TestStorageCipher_RandomNonces(t *testing.T) {
 	}
 }
 
+// TestStorageCipher_NoObjectWithError checks that NewStorageCipher and a
+// storage cipher's NewWriter return a nil interface together with an error,
+// and not one that holds a nil pointer: a program that tests the result for
+// nil, rather than the error, would go on to use it.
+func TestStorageCipher_NoObjectWithError(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		burned := newTestKeyMaker(t, KeyMakerTypeHKDFSHA512)
+		burned.Burn()
+		for name, km := range map[string]KeyMaker{"no key maker": nil, "burned key maker": burned} {
+			if sc, err := NewStorageCipher(ct, km, "ctx", 0); err == nil || sc != nil {
+				t.Errorf("%s, %s: got %v, %v; want no cipher and an error", ct, name, sc, err)
+			}
+		}
+
+		sc := newStorageCipher(t, ct)
+		for infoName, info := range map[string]*StorageInfo{
+			"no metadata": nil,
+			"metadata":    {Name: "a"},
+			"compression": {Compression: CompressionTypeDeflate},
+		} {
+			for writerName, w := range map[string]io.Writer{"no writer": nil, "failing writer": &failingWriter{}} {
+				if sw, err := sc.NewWriter(w, nil, info); err == nil || sw != nil {
+					t.Errorf("%s, %s, %s: got %v, %v; want no writer and an error", ct, infoName, writerName, sw, err)
+				}
+			}
+		}
+	}
+
+	if sc, err := NewStorageCipher("unknown", newTestKeyMaker(t, KeyMakerTypeHKDFSHA512), "ctx", 0); err == nil || sc != nil {
+		t.Errorf("unknown cipher type: got %v, %v; want no cipher and an error", sc, err)
+	}
+}
+
 // errFailingWriter is the error of a failingWriter.
 var errFailingWriter = errors.New("failing writer")
 

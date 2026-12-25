@@ -1409,7 +1409,14 @@ func NewStorageCipher(ct CipherType, km KeyMaker, keyContext string, keyID uint8
 // NewStorage is NewStorageCipher.
 func (ct CipherType) NewStorage(km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
 	// fips140.Enabled cannot change while the program runs; see NewSession.
-	return ct.newStorage(km, keyContext, keyID, !fips140.Enabled())
+	s, err := ct.newStorage(km, keyContext, keyID, !fips140.Enabled())
+	if err != nil {
+		// Return no cipher: the nil *storageCipher would make a StorageCipher
+		// that is not nil, which a program that tests the cipher rather than
+		// the error would go on to use.
+		return nil, err
+	}
+	return s, nil
 }
 
 // StorageVersion returns the format version and the key ID of a stream
@@ -1854,7 +1861,11 @@ func (s *storageCipher) NewWriter(w io.Writer, additionalData []byte, info *Stor
 		if err != nil {
 			return nil, err
 		}
-		return s.newWriter(w, additionalData, encoded)
+		sw, err := s.newWriter(w, additionalData, encoded)
+		if err != nil {
+			return nil, err // No writer, as in NewStorage.
+		}
+		return sw, nil
 	}
 
 	if err := info.check(); err != nil {
