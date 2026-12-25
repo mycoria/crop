@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/mr-tron/base58"
@@ -73,7 +74,8 @@ func (encoded *storedKeyEncoding) drop() {
 // and a field name in another case fail. CBOR's default mode takes the first
 // of a repeated field and encoding/json the last, so that two programs could
 // read different keys from the same data. The other options are cbor's
-// defaults, which bound nesting and the number of elements.
+// defaults, which bound nesting and the number of elements, and refuse a type
+// name that is no text or not UTF-8, as the encoders of a stored key do.
 var storedKeyDecMode = mustDecMode(cbor.DecOptions{
 	DupMapKey:         cbor.DupMapKeyEnforcedAPF,
 	ExtraReturnErrors: cbor.ExtraDecErrorUnknownField,
@@ -82,10 +84,12 @@ var storedKeyDecMode = mustDecMode(cbor.DecOptions{
 
 // NewStoredKey returns a stored key of the type that holds a copy of the key,
 // a private key if private is set. It checks neither: LoadKeyPair does. Nor
-// does it bound them: Text, Bytes and JSON encode a stored key of any size,
-// while the loaders refuse more than 4096 bytes of text, and of the CBOR and
-// JSON formats a type name of more than 256 bytes and a key of more than
-// 8 KiB, several times what the supported key pairs need.
+// does it bound them, as the formats do: Bytes, JSON and the CBOR and JSON
+// marshalers fail for a type name of more than 256 bytes or a key of more
+// than 8 KiB, several times what the supported key pairs need, which their
+// loaders refuse, and for a type name that is not UTF-8. Text has no error to
+// return, and encodes a stored key of any size, of which LoadKeyFromText
+// refuses more than 4096 bytes.
 func NewStoredKey(keyType string, private bool, key []byte) *StoredKey {
 	return newStoredKey(keyType, private, bytes.Clone(key))
 }
@@ -183,7 +187,8 @@ func FindStoredKeyType[T ~string](sk *StoredKey, acceptable []T) (found T, ok bo
 }
 
 // Text returns the stored key formatted in text format. After Burn, it
-// encodes no key.
+// encodes no key. It encodes a stored key of any size, also one whose text
+// LoadKeyFromText refuses as longer than 4096 bytes.
 func (sk *StoredKey) Text() string {
 	var encoded string
 	_ = sk.useKey(func(key []byte) error { // Fails only after Burn.
@@ -251,7 +256,9 @@ func LoadKeyFromText(text string) (*StoredKey, error) {
 }
 
 // Bytes returns the stored key formatted in binary format. It fails with
-// ErrBurned after Burn.
+// ErrBurned after Burn, and with ErrInvalidFormat for a type name of more
+// than 256 bytes or one that is not UTF-8, and for a key of more than 8 KiB,
+// none of which LoadKeyFromBytes loads.
 func (sk *StoredKey) Bytes() ([]byte, error) {
 	return sk.MarshalCBOR()
 }
@@ -269,7 +276,9 @@ const maxKeyEncodingSize = 16 * 1024
 // name of 25 bytes and a key of 2725 bytes. They keep every encoding of a
 // stored key that a loader accepted within maxKeyEncodingSize, so that the
 // loader accepts it again: JSON, the longest, writes a byte of a type name in
-// up to six bytes, such as "<", and three bytes of a key in four.
+// up to six bytes, such as "<", and three bytes of a key in four. The CBOR
+// and JSON encoders refuse a longer type name or key too, and a type name
+// that is not UTF-8, of which JSON would write each invalid byte in three.
 const (
 	maxKeyTypeSize = 256
 	maxKeySize     = 8 * 1024
@@ -319,7 +328,10 @@ func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	return loadStoredKeyEncoding(&encoded)
 }
 
-// JSON returns the stored key as json. It fails with ErrBurned after Burn.
+// JSON returns the stored key as json. It fails with ErrBurned after Burn,
+// and with ErrInvalidFormat for a type name of more than 256 bytes or one
+// that is not UTF-8, which JSON cannot hold as it is, and for a key of more
+// than 8 KiB, which LoadKeyFromJSON refuses.
 func (sk *StoredKey) JSON() ([]byte, error) {
 	return sk.MarshalJSON()
 }
@@ -410,8 +422,9 @@ func (encoded *storedKeyEncoding) checkDecodedSize() error {
 	return nil
 }
 
-// checkSize refuses a decoded encoding whose type name is longer than
-// maxKeyTypeSize or whose key is longer than maxKeySize.
+// checkSize refuses an encoding whose type name is longer than maxKeyTypeSize
+// or whose key is longer than maxKeySize, a decoded one or one that is about
+// to be written. It only reads the encoding.
 func (encoded *storedKeyEncoding) checkSize() error {
 	switch {
 	case len(encoded.Type) > maxKeyTypeSize:
@@ -423,10 +436,23 @@ func (encoded *storedKeyEncoding) checkSize() error {
 }
 
 // encoding returns the encoding of the stored key, its key included, to f,
-// which must not keep it. It fails with ErrBurned after Burn.
+// which must not keep it. It fails with ErrBurned after Burn, and with
+// ErrInvalidFormat for what the loaders do not load again: a type name or a
+// key that is longer than they accept, and a type name that is not UTF-8,
+// which CBOR's decoder refuses and JSON writes with U+FFFD for each invalid
+// byte, as another name. A program that stored such a key and kept no other
+// copy could not load it again. The key is the stored key's own, and stays as
+// it is.
 func (sk *StoredKey) encoding(f func(encoded *storedKeyEncoding) error) error {
 	return sk.useKey(func(key []byte) error {
-		return f(&storedKeyEncoding{Type: sk.Type, IsPrivate: sk.IsPrivate, Key: key})
+		encoded := &storedKeyEncoding{Type: sk.Type, IsPrivate: sk.IsPrivate, Key: key}
+		if err := encoded.checkSize(); err != nil {
+			return err
+		}
+		if !utf8.ValidString(encoded.Type) {
+			return fmt.Errorf("%w: key type name is not UTF-8", ErrInvalidFormat)
+		}
+		return f(encoded)
 	})
 }
 
@@ -443,7 +469,9 @@ func (sk *StoredKey) checkDecodeInto() error {
 
 // MarshalCBOR encodes the stored key, its key included, as Bytes does, also
 // where CBOR encodes a StoredKey inside a value of the caller's, in CBOR's
-// default mode. It fails with ErrBurned after Burn.
+// default mode. It fails as Bytes does: with ErrBurned after Burn, for a
+// type name or a key beyond the loaders' bounds, and for a type name that is
+// not UTF-8.
 func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
 	err = sk.encoding(func(encoded *storedKeyEncoding) (err error) {
 		// Marshal writes the fields in their order, without the zero ones;
@@ -493,7 +521,8 @@ func (sk *StoredKey) UnmarshalCBOR(data []byte) error {
 
 // MarshalJSON encodes the stored key, its key included, as JSON does, also
 // where encoding/json encodes a StoredKey inside a value of the caller's. It
-// fails with ErrBurned after Burn.
+// fails as JSON does: with ErrBurned after Burn, for a type name or a key
+// beyond the loaders' bounds, and for a type name that is not UTF-8.
 func (sk StoredKey) MarshalJSON() (data []byte, err error) {
 	err = sk.encoding(func(encoded *storedKeyEncoding) (err error) {
 		// Marshal writes Key in base64; the result holds a private key as

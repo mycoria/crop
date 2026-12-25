@@ -499,7 +499,11 @@ func TestStoredKey_RefusedKeyCleared(t *testing.T) {
 // key of maxKeySize bytes, also a name that JSON writes in six bytes for each
 // of its own, and refuses one byte more of either: the two bounds keep the
 // encoding of every stored key that a loader accepted within what the loader
-// accepts, so that a stored key that loaded once loads again.
+// accepts, so that a stored key that loaded once loads again. The encoders
+// refuse one byte more of either too, with ErrInvalidFormat, and a type name
+// that is not UTF-8, which the formats do not hold as it is: a program that
+// stored such a key and kept no other copy could not load it again. A stored
+// key that is refused keeps its key.
 func TestStoredKey_FieldSizes(t *testing.T) {
 	t.Parallel()
 
@@ -507,8 +511,19 @@ func TestStoredKey_FieldSizes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
+			newKey := func(typeSize, keySize int) *StoredKey {
+				return NewStoredKey(strings.Repeat("<", typeSize), true, bytes.Repeat([]byte{0xFF}, keySize))
+			}
+			// encoded returns the encoding as a stored key writes it, also
+			// for the sizes that a stored key refuses to encode.
 			encoded := func(typeSize, keySize int) []byte {
-				data, err := l.marshal(NewStoredKey(strings.Repeat("<", typeSize), true, bytes.Repeat([]byte{0xFF}, keySize)))
+				sk := newKey(typeSize, keySize)
+				encoding := &storedKeyEncoding{Type: sk.Type, IsPrivate: sk.IsPrivate, Key: sk.Key()}
+				marshal := cbor.Marshal
+				if l.json {
+					marshal = json.Marshal
+				}
+				data, err := marshal(encoding)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -525,13 +540,70 @@ func TestStoredKey_FieldSizes(t *testing.T) {
 				t.Fatalf("at the bounds: the stored key does not encode as before: %v", err)
 			}
 
-			for name, data := range map[string][]byte{
-				"type name": encoded(maxKeyTypeSize+1, maxKeySize),
-				"key":       encoded(maxKeyTypeSize, maxKeySize+1),
+			for name, sizes := range map[string][2]int{
+				"type name": {maxKeyTypeSize + 1, maxKeySize},
+				"key":       {maxKeyTypeSize, maxKeySize + 1},
 			} {
-				sk, err := l.load(data)
+				sk, err := l.load(encoded(sizes[0], sizes[1]))
 				if !errors.Is(err, ErrInvalidFormat) {
 					t.Fatalf("%s one byte above its bound: got %v, want ErrInvalidFormat", name, err)
+				}
+				l.checkKept(t, sk)
+
+				refused := newKey(sizes[0], sizes[1])
+				if data, err := l.marshal(refused); !errors.Is(err, ErrInvalidFormat) || data != nil {
+					t.Fatalf("encoding a %s one byte above its bound: got %d bytes, %v; want none, ErrInvalidFormat", name, len(data), err)
+				}
+				if !bytes.Equal(refused.Key(), bytes.Repeat([]byte{0xFF}, sizes[1])) {
+					t.Fatalf("encoding a %s one byte above its bound changed the key of the stored key", name)
+				}
+			}
+
+			notUTF8 := NewStoredKey("A\xffB", true, []byte{1})
+			if data, err := l.marshal(notUTF8); !errors.Is(err, ErrInvalidFormat) || data != nil {
+				t.Fatalf("encoding a type name that is not UTF-8: got %q, %v; want none, ErrInvalidFormat", data, err)
+			}
+			if notUTF8.Text() != "A\xffB:private:2" {
+				t.Fatalf("the text format of a type name that is not UTF-8: got %q", notUTF8.Text())
+			}
+		})
+	}
+}
+
+// TestStoredKey_TypeNameNotUTF8 checks that no way to load the CBOR or JSON
+// format of a stored key returns a type name that is not UTF-8, which the
+// encoders of both formats refuse to write: a program could then not store
+// again the key that it loaded. CBOR refuses such a name, as a text and as a
+// byte string, and JSON reads U+FFFD for each invalid byte.
+func TestStoredKey_TypeNameNotUTF8(t *testing.T) {
+	t.Parallel()
+
+	// The type "A\xff" and the key 01. 0x62 starts a text of two bytes, 0x42
+	// a byte string of two.
+	refused := map[string][]byte{
+		"text":        {0xA2, 0x61, 't', 0x62, 'A', 0xFF, 0x61, 'k', 0x41, 1},
+		"byte string": {0xA2, 0x61, 't', 0x42, 'A', 0xFF, 0x61, 'k', 0x41, 1},
+	}
+	replaced := []byte("{\"t\":\"A\xff\",\"k\":\"AQ==\"}")
+
+	for name, l := range storedKeyLoaders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if l.json {
+				sk, err := l.load(replaced)
+				if err != nil || sk.Type != "A\uFFFD" {
+					t.Fatalf("got %v and the type %+q, want the type \"A\\ufffd\"", err, sk.Type)
+				}
+				if _, err := l.marshal(sk); err != nil {
+					t.Fatalf("the loaded key does not encode: %v", err)
+				}
+				return
+			}
+			for name, data := range refused {
+				sk, err := l.load(data)
+				if err == nil {
+					t.Fatalf("a type name as a %s that is not UTF-8: got no error", name)
 				}
 				l.checkKept(t, sk)
 			}
