@@ -547,10 +547,11 @@ func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
 
 // UnmarshalCBOR decodes a stored key that MarshalCBOR encoded into the stored
 // key, which it replaces as a whole, so that copies made before keep the
-// previous key. It leaves the stored key as it is for CBOR null and
-// undefined, as CBOR does for a struct. It checks neither the type nor the
-// key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil stored
-// key, such as the nil pointer that a caller's struct embeds, and with
+// previous key. It does not clear that key, which stays in memory: to clear
+// it, burn a copy made before. It leaves the stored key as it is for CBOR
+// null and undefined, as CBOR does for a struct. It checks neither the type
+// nor the key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil
+// stored key, such as the nil pointer that a caller's struct embeds, and with
 // ErrInvalidFormat for no input, for more than 16 KiB of it, which it does
 // not decode, for input that is not well-formed CBOR, and for a type name of
 // more than 256 bytes or a key of more than 8 KiB. As LoadKeyFromBytes does,
@@ -607,13 +608,14 @@ func (sk StoredKey) MarshalJSON() (data []byte, err error) {
 
 // UnmarshalJSON decodes a stored key that MarshalJSON encoded into the stored
 // key, which it replaces as a whole, so that copies made before keep the
-// previous key. It leaves the stored key as it is for null, as encoding/json
-// expects. It checks neither the type nor the key: LoadKeyPair does. It fails
-// with ErrBurned after Burn, for a nil stored key, such as the nil pointer
-// that a caller's struct embeds, and with ErrInvalidFormat for more than
-// 16 KiB of input, which it does not decode, and for a type name of more than
-// 256 bytes or a key of more than 8 KiB. As LoadKeyFromJSON does, it fails for
-// a member that is repeated or unknown.
+// previous key. It does not clear that key, which stays in memory: to clear
+// it, burn a copy made before. It leaves the stored key as it is for null, as
+// encoding/json expects. It checks neither the type nor the key: LoadKeyPair
+// does. It fails with ErrBurned after Burn, for a nil stored key, such as the
+// nil pointer that a caller's struct embeds, and with ErrInvalidFormat for
+// more than 16 KiB of input, which it does not decode, and for a type name of
+// more than 256 bytes or a key of more than 8 KiB. As LoadKeyFromJSON does, it
+// fails for a member that is repeated or unknown.
 func (sk *StoredKey) UnmarshalJSON(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
 		return err

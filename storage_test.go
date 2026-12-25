@@ -265,6 +265,41 @@ func TestStoredKey_EncodedInValue(t *testing.T) {
 	}
 }
 
+// TestStoredKey_DecodeKeepsPreviousKey checks that decoding into a stored key
+// leaves the key that it replaces as it is, in memory and for a copy made
+// before, and that Burn of that copy clears it and leaves the decoded key: a
+// program that decodes private keys into one stored key clears the earlier
+// ones only this way.
+func TestStoredKey_DecodeKeepsPreviousKey(t *testing.T) {
+	t.Parallel()
+
+	previous, next := []byte("the previous key"), []byte("the next key")
+	for name, tc := range map[string]struct {
+		encode func(*StoredKey) ([]byte, error)
+		decode func(*StoredKey, []byte) error
+	}{
+		"cbor": {(*StoredKey).Bytes, (*StoredKey).UnmarshalCBOR},
+		"json": {(*StoredKey).JSON, (*StoredKey).UnmarshalJSON},
+	} {
+		data, err := tc.encode(NewStoredKey("Ed25519", true, next))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := NewStoredKey("Ed25519", true, previous)
+		held, before := *stored.secret.key, *stored
+		if err := tc.decode(stored, data); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(held, previous) || !bytes.Equal(before.Key(), previous) {
+			t.Errorf("%s: decoding cleared the previous key, which a copy still holds", name)
+		}
+		before.Burn()
+		if !allZero(held) || !bytes.Equal(stored.Key(), next) {
+			t.Errorf("%s: after Burn of the copy, previous key cleared: %t, decoded key %q", name, allZero(held), stored.Key())
+		}
+	}
+}
+
 // TestStoredKey_ConcurrentBurn runs Burn alongside every method that reads
 // the key, so that the race detector reports a Burn that clears a key while
 // it is encoded or loaded.
