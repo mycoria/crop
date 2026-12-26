@@ -6,7 +6,7 @@
 //   - signatures: [KeyPair];
 //   - message authentication with replay protection: [MsgAuthCodeHandler] and
 //     [SequenceChecker];
-//   - challenge-response: [Challenge];
+//   - challenge-response with a shared secret: [KeyedChallenge];
 //   - authenticated encryption: [SessionCipher] for sessions and
 //     [StorageCipher] for data at rest ([CipherType]);
 //   - key storage: [StoredKey].
@@ -16,7 +16,9 @@
 // classical algorithms only; [Default] is its deprecated alias. [LiteV1] and
 // [SolidV1] pair post-quantum algorithms with classical ones, so that their
 // key exchanges and signatures stay secure against quantum computers: LiteV1
-// for light devices with a 128-bit target, SolidV1 with a 256-bit target.
+// for light devices with a 128-bit target, SolidV1 with a 256-bit target. A
+// suite also makes the objects, such as with SolidV1.NewKeyPair(). Each of its
+// New methods has a constructor of the same name that takes the algorithm.
 //
 // By default, crop accepts only post-quantum hybrid key exchanges and
 // signatures: its allow list starts with the algorithms of LiteV1 and SolidV1
@@ -50,20 +52,20 @@
 //     interface holds, and with a verb that a pointer does not take, such as
 //     %s or %q, also of one that a pointer points to, but it follows no
 //     further pointer. So crop keeps its keys, key material, nonces,
-//     plaintext, the state of a ValueHasher's hash and the purpose and
-//     contexts of a challenge at least two pointers away from such a field,
-//     also in a copy of a [StoredKey], a CompositeKeyPair or a ValueHasher,
-//     and fmt prints those pointers as addresses. It still prints what is
-//     not secret there, such as public keys, exchange messages, signature
-//     contexts, the key contexts and parties of the session and MAC keys that
-//     a key maker handed out, additional data, ciphertext and challenges. It
-//     also reads the fields without the object's lock, so that printing races
-//     a goroutine that uses or burns the object. Give such a struct a Format
+//     plaintext and the state of a ValueHasher's hash at least two pointers
+//     away from such a field, also in a copy of a [StoredKey], a
+//     CompositeKeyPair or a ValueHasher, and fmt prints those pointers as
+//     addresses. It still prints what is not secret there, such as public
+//     keys, exchange messages, signature contexts, the key contexts and
+//     parties of the session and MAC keys that a key maker handed out,
+//     additional data, ciphertext, and challenges with their IDs. It also
+//     reads the fields without the object's lock, so that printing races a
+//     goroutine that uses or burns the object. Give such a struct a Format
 //     or String method of its own.
 //   - Not for a copy of an [Ed25519KeyPair], a key exchange, a key maker, a
-//     [HashBasedMAC] or a [HashedContextChallenge]: keep each behind the
-//     pointer that its constructor returns. go vet reports such a copy, as it
-//     copies a lock.
+//     [HashBasedMAC] or a [KeyedChallenge]: keep each behind the pointer that
+//     its constructor returns. go vet reports such a copy, as it copies a
+//     lock.
 //   - Not for encoders: encoding/json, and so log/slog's JSON handler, encodes
 //     a StoredKey with its key, and a package that reads unexported fields,
 //     through reflect or unsafe, reads the keys too.
@@ -135,10 +137,12 @@
 //     derive keys, but crop cannot detect any other change to the slice.
 //   - Hash structured data with a [ValueHasher], never by concatenating fields,
 //     with which ("ab", "c") and ("a", "bc") would hash the same.
-//   - Don't rely on a [Challenge] alone. Its response is an unkeyed hash, so it
-//     authenticates a peer only if the purpose or a context holds a secret the
-//     peers share, or if the challenge and the response travel over an
-//     authenticated channel.
+//   - Verify whom a side of a [KeyedChallenge] proves to, such as with a
+//     signature or through TLS, and use the name that you verified as the
+//     remote ID, never a role such as "server", or an attacker between two
+//     honest peers can be accepted by both. Use a random secret, never a
+//     password or PIN. The type's documentation says what else a response does
+//     not show.
 //   - Check a sequence number with a [SequenceChecker] only once its message
 //     is authenticated, as a [MsgAuthCodeHandler] does. The checker records
 //     every number it accepts, so a forged high number would make it reject
@@ -176,17 +180,18 @@
 //     that stream is compressed.
 //
 // Single-use objects enforce their limits: a [KeyExchange] makes keys once, a
-// [Challenge] accepts one response, a [MsgAuthCodeHandler] accepts each
-// sequence number once, after it has checked the MAC, and a [SessionCipher]
-// does the same after it has authenticated the message. crop's key makers key
-// one end of a session only, so that its keys seal and open in one cipher
-// each; a SessionCipher takes no other [KeyMaker], also none that wraps or
-// embeds crop's, as it could not refuse a second cipher on the same keys.
-// They also key one MsgAuthCodeHandler with a MAC key, one end of a pair
-// only, and refuse any other; a KeyMaker of another package keys as many as
-// it is asked for. A SessionCipher changes keys before one reaches
-// its limit, and a [StorageCipher] keys each stream on its own, changes its
-// key every 64 GiB and seals at most 256 TiB in one.
+// [KeyedChallenge] makes one response and accepts one, both with the same
+// peer, a [MsgAuthCodeHandler] accepts each sequence number once, after it has
+// checked the MAC, and a [SessionCipher] does the same after it has
+// authenticated the message. crop's key makers key one end of a session only,
+// so that its keys seal and open in one cipher each; a SessionCipher takes no
+// other [KeyMaker], also none that wraps or embeds crop's, as it could not
+// refuse a second cipher on the same keys. They also key one
+// MsgAuthCodeHandler with a MAC key, one end of a pair only, and refuse any
+// other; a KeyMaker of another package keys as many as it is asked for. A
+// SessionCipher changes keys before one reaches its limit, and a
+// [StorageCipher] keys each stream on its own, changes its key every 64 GiB
+// and seals at most 256 TiB in one.
 //
 // Burn makes an object unusable, and the calls that can fail return [ErrBurned]
 // afterwards. What it wipes differs:
@@ -199,6 +204,8 @@
 //   - A [KeyExchange] and a [MsgAuthCodeHandler] only drop their references to
 //     the keys, as neither crypto/ecdh, crypto/hpke nor the hash packages can
 //     clear a private key or a hash state.
+//   - A [KeyedChallenge] clears the key that was derived for it, and drops its
+//     challenge.
 //   - A [SessionCipher] clears its chain keys and nonce IVs, and drops its
 //     AEADs; a [StorageCipher] clears its key material, and its writers and
 //     readers fail too. crypto/cipher cannot clear an AEAD's key schedule,
@@ -209,18 +216,19 @@
 //
 // Built with GOEXPERIMENT=runtimesecret, crop makes its keys inside
 // runtime/secret's Do: it generates keys and [NewSecret]'s secrets, loads and
-// exchanges keys, derives keys, makes MAC handlers, and keys each key period
-// of a [SessionCipher] and of each stream of a [StorageCipher] there. On
-// linux/amd64 and linux/arm64, Do erases the registers and the stack that
-// these used, and the garbage collector erases what they allocated once it is
-// unreachable, also the keys that Burn can only drop and the key schedules of
-// AEADs and keyed hashes: drop an object after Burn. Do makes deriving a key
-// several times slower, and a storage cipher pays it for each stream, so also
-// for each item that it seals or opens at once. Signing, verifying, MACs,
-// challenges and the messages and chunks of ciphers run outside Do, as do the
-// keys of a [StoredKey], and Go does not erase what they or a caller's own
-// copies of keys leave in memory, such as the buffer that DeriveKeyInto writes
-// a key into.
+// exchanges keys, derives keys, makes MAC handlers and challenges, and keys
+// each key period of a [SessionCipher] and of each stream of a [StorageCipher]
+// there. On linux/amd64 and linux/arm64, Do erases the registers and the stack
+// that these used, and the garbage collector erases what they allocated once
+// it is unreachable, also the keys that Burn can only drop and the key
+// schedules of AEADs and keyed hashes: drop an object after Burn. Do makes
+// deriving a key several times slower, and a storage cipher pays it for each
+// stream, so also for each item that it seals or opens at once, and a
+// challenge for each response that it makes or checks. Signing, verifying,
+// MACs and the messages and chunks of ciphers run outside Do, as do the keys
+// of a [StoredKey], and Go does not erase what they or a caller's own copies
+// of keys leave in memory, such as the buffer that DeriveKeyInto writes a key
+// into.
 //
 // Even a cleared key may leave copies in memory that Go cannot reach.
 package crop

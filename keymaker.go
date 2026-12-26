@@ -111,10 +111,11 @@ func (kmt KeyMakerType) New(keyMaterial []byte) (KeyMaker, error) {
 	return newKeyMaker(kmt, keyMaterial)
 }
 
-// newKeyMaker is New without the allow list check, for the key makers that a
-// SessionCipher makes for its later key periods: the session was allowed when
-// it was made, and keeps working after the allow list changes, as every other
-// object does.
+// newKeyMaker is New without the allow list check, for the key makers that
+// other objects make: of a type that they checked themselves, or as a part of
+// their own algorithm. A SessionCipher makes some for its later key periods:
+// the session was allowed when it was made, and keeps working after the allow
+// list changes, as every other object does.
 func newKeyMaker(kmt KeyMakerType, keyMaterial []byte) (KeyMaker, error) {
 	minKeySize := keyMakerMinKeySize
 	if kmt == KeyMakerTypeHKDFSHA512 {

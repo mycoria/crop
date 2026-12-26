@@ -14,7 +14,7 @@ type Algorithm interface {
 	String() string
 	IsValid() bool
 	// algorithmFamily names the family, so that names repeated across
-	// families stay apart: "BLAKE3" is a key maker and a MAC.
+	// families stay apart: "BLAKE3" is a key maker, a challenge and a MAC.
 	algorithmFamily() string
 }
 
@@ -34,12 +34,7 @@ type allowedKey struct {
 
 // keyOf returns the allow list key of an algorithm of one of the algorithm
 // types.
-// The two names of the BLAKE3 challenge share a key, as they are one
-// algorithm.
 func keyOf(alg Algorithm) allowedKey {
-	if alg == ChallengeTypeContextHashBl3 {
-		alg = ChallengeTypeContextHashBLAKE3
-	}
 	return allowedKey{family: alg.algorithmFamily(), name: alg.String()}
 }
 

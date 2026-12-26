@@ -71,8 +71,8 @@ type secretHolder struct {
 // secretHolders returns an object of every type that holds secrets, for every
 // algorithm in the test lists, so that a new algorithm is tested too: key
 // pairs, also configured ones, and their stored keys; key exchanges in both
-// roles, and the key makers they make; key makers; MAC handlers; challenges;
-// value hashers; session ciphers; storage ciphers with their writers, readers
+// roles, and the key makers they make; key makers; keyed challenges; MAC
+// handlers; value hashers; session ciphers; storage ciphers with their writers, readers
 // and ReaderAts, and the writers and readers of compressed streams; and zero
 // values. A new type of an existing family fails the helpers that pick its
 // secrets until they know it; a new family needs cases here, which
@@ -103,6 +103,7 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 	// Zero values hold no secret, but must print alike.
 	add("zero CompositeKeyPair", &CompositeKeyPair{}, "")
 	add("zero HybridKEMKeyExchange", &HybridKEMKeyExchange{}, "")
+	add("zero KeyedChallenge", &KeyedChallenge{}, "")
 	add("zero StoredKey", StoredKey{}, `"", public`)
 	add("zero ValueHasher", ValueHasher{}, "<nil>")
 
@@ -149,6 +150,11 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 		add("key maker "+string(km.kmt), maker, string(km.kmt), material)
 	}
 
+	for _, ct := range allChallengeTypes {
+		challenge := newChallengeSide(t, ct, NewSecret(32), "a", ProveFirst)
+		add("keyed challenge "+string(ct), challenge, string(ct), keyMakerMaterial(t, challenge.keys))
+	}
+
 	for _, act := range allAuthCodeTypes {
 		signKey, verifyKey := NewSecret(macDerivedKeySize), NewSecret(macDerivedKeySize)
 		handler, err := NewAuthCodeHandler(act, signKey, verifyKey, NewStrictSequenceChecker())
@@ -158,16 +164,6 @@ func secretHolders(t *testing.T) map[string]secretHolder {
 		// An HMAC holds its keys XORed with the inner and outer pads.
 		add("MAC "+string(act), handler, string(act), signKey, verifyKey,
 			xorBytes(signKey, 0x36), xorBytes(signKey, 0x5c), xorBytes(verifyKey, 0x36), xorBytes(verifyKey, 0x5c))
-	}
-
-	for _, ch := range allChallengeTypes {
-		// The purpose or a context holds the secret that the peers share.
-		purpose, requester, responder := NewSecret(32), NewSecret(32), NewSecret(32)
-		challenge, err := NewChallenge(ch.ct, string(purpose), string(requester), string(responder))
-		if err != nil {
-			t.Fatalf("%s: NewChallenge: %v", ch.ct, err)
-		}
-		add("challenge "+string(ch.ct), challenge, string(ch.ct), purpose, requester, responder)
 	}
 
 	// A value hasher holds the state of its hash: HMAC's holds the key XORed
@@ -487,8 +483,7 @@ func TestFormatHidesSecrets(t *testing.T) {
 // reason.
 var formatExempt = map[string]string{ //nolint:gosec // Maps type names to reasons, not to credentials.
 	"allowedKey":            "names an algorithm",
-	"challengeSecrets":      "holds a challenge's purpose and contexts, but only behind the pointer of a HashedContextChallenge",
-	"ChallengeType":         "names an algorithm",
+	"ChallengeContext":      "holds a purpose, an ID and an order, which are not secret",
 	"CipherType":            "names an algorithm",
 	"CompositePublicKey":    "holds a public key",
 	"compositeKeys":         "holds keys, but only behind the pointer of a CompositeKeyPair",
@@ -500,10 +495,12 @@ var formatExempt = map[string]string{ //nolint:gosec // Maps type names to reaso
 	"KeyExchangeType":       "names an algorithm",
 	"KeyMakerType":          "names an algorithm",
 	"KeyPairType":           "names an algorithm",
+	"ChallengeType":         "names an algorithm",
 	"LooseSequenceChecker":  "holds sequence numbers",
 	"macKey":                "names a MAC key and its use",
 	"macKeys":               "records which MAC keys a key maker handed out",
 	"MsgAuthCodeType":       "names an algorithm",
+	"ProofOrder":            "names an order",
 	"sessionChain":          "names the keys of a session direction",
 	"sessionChains":         "records which session keys a key maker handed out",
 	"sessionKey":            "holds a key, but only behind the pointers of a sessionCipher",

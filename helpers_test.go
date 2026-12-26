@@ -45,8 +45,8 @@ func everyAlgorithm() []Algorithm {
 	for _, kpt := range AllKeyPairTypes() {
 		algorithms = append(algorithms, kpt)
 	}
-	for _, ch := range allChallengeTypes {
-		algorithms = append(algorithms, ch.ct)
+	for _, ct := range allChallengeTypes {
+		algorithms = append(algorithms, ct)
 	}
 	for _, act := range allAuthCodeTypes {
 		algorithms = append(algorithms, act)
@@ -84,6 +84,9 @@ var allKeyExchangeTypes = []KeyExchangeType{KeyExchangeTypeX25519, KeyExchangeTy
 // cover them all.
 var compositeKeyPairTypes = []KeyPairType{KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521}
 
+// allChallengeTypes lists every challenge type.
+var allChallengeTypes = []ChallengeType{ChallengeTypeBLAKE3, ChallengeTypeHKDFSHA512}
+
 // allKeyMakers lists every key maker type with the minimum size of its key
 // material, for the tests that cover them all.
 var allKeyMakers = []struct {
@@ -92,16 +95,6 @@ var allKeyMakers = []struct {
 }{
 	{KeyMakerTypeBLAKE3, keyMakerMinKeySize},
 	{KeyMakerTypeHKDFSHA512, hkdfSHA512MinKeySize},
-}
-
-// allChallengeTypes lists every challenge type with the size of its response.
-var allChallengeTypes = []struct {
-	ct           ChallengeType
-	responseSize int
-}{
-	{ChallengeTypeContextHashBLAKE3, 32},
-	{ChallengeTypeContextHashBl3, 32},
-	{ChallengeTypeContextHashSHA512, 64},
 }
 
 // compositeKeysOf returns the keys of a composite key pair.
@@ -153,22 +146,6 @@ func mustWithOptions(tb testing.TB, kp KeyPair, opts SignatureOptions) KeyPair {
 		tb.Fatalf("%s: WithSignatureOptions: %v", kp.Type(), err)
 	}
 	return configured
-}
-
-// newChallengePair creates a requester's challenge and the matching
-// responder's, with the contexts swapped.
-func newChallengePair(t *testing.T, ct ChallengeType) (requester, responder Challenge) {
-	t.Helper()
-
-	requester, err := NewChallenge(ct, "auth", "alice", "bob")
-	if err != nil {
-		t.Fatalf("%s: NewChallenge requester: %v", ct, err)
-	}
-	responder, err = NewChallenge(ct, "auth", "bob", "alice")
-	if err != nil {
-		t.Fatalf("%s: NewChallenge responder: %v", ct, err)
-	}
-	return requester, responder
 }
 
 // newKeyExchange creates a key exchange of the type in the given role.
@@ -305,6 +282,47 @@ func newSessionPairFrom(tb testing.TB, ct CipherType, strict bool, material []by
 		tb.Fatal(err)
 	}
 	return a, b
+}
+
+// testPurpose is the purpose of the keyed challenges in tests.
+const testPurpose = "test challenge"
+
+// newChallengeSide returns one side of a keyed challenge for testPurpose.
+func newChallengeSide(tb testing.TB, ct ChallengeType, secret []byte, localID string, order ProofOrder) *KeyedChallenge {
+	tb.Helper()
+
+	return newChallengeSideFor(tb, ct, secret, ChallengeContext{Purpose: testPurpose, LocalID: localID, Order: order})
+}
+
+// newChallengeSideFor is newChallengeSide for any context.
+func newChallengeSideFor(tb testing.TB, ct ChallengeType, secret []byte, ctx ChallengeContext) *KeyedChallenge {
+	tb.Helper()
+
+	kc, err := NewKeyedChallenge(ct, secret, ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return kc
+}
+
+// mustRespond makes a response and fails the test on error.
+func mustRespond(tb testing.TB, kc *KeyedChallenge, remoteID string, challenge []byte) []byte {
+	tb.Helper()
+
+	response, err := kc.MakeResponse(remoteID, challenge)
+	if err != nil {
+		tb.Fatalf("MakeResponse for %q: %v", remoteID, err)
+	}
+	return response
+}
+
+// mustAccept checks a genuine response and fails the test on error.
+func mustAccept(tb testing.TB, kc *KeyedChallenge, remoteID string, response []byte) {
+	tb.Helper()
+
+	if err := kc.CheckResponse(remoteID, response); err != nil {
+		tb.Fatalf("CheckResponse of %q: %v", remoteID, err)
+	}
 }
 
 // testKeyMaterial32 is key material that every key maker type accepts. Pass

@@ -54,7 +54,7 @@ import (
 func main() {
 	msg := []byte("release v1.2.3")
 
-	signer, err := crop.NewKeyPair(crop.SolidV1.KeyPairType())
+	signer, err := crop.SolidV1.NewKeyPair()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -98,7 +98,7 @@ with a full key exchange and message authentication between two peers.
 | encrypt stored data, from small items to large streams | [`StorageCipher`](https://pkg.go.dev/github.com/mycoria/crop#StorageCipher) |
 | authenticate messages, with replay protection | [`MsgAuthCodeHandler`](https://pkg.go.dev/github.com/mycoria/crop#MsgAuthCodeHandler) |
 | derive keys | [`KeyMaker`](https://pkg.go.dev/github.com/mycoria/crop#KeyMaker) |
-| run a challenge-response, with a shared secret or over an authenticated channel | [`Challenge`](https://pkg.go.dev/github.com/mycoria/crop#Challenge) |
+| prove to a peer that you know a shared secret, without sending it | [`KeyedChallenge`](https://pkg.go.dev/github.com/mycoria/crop#KeyedChallenge) |
 | hash data, or several fields without mixing them up | [`Hash`](https://pkg.go.dev/github.com/mycoria/crop#Hash), [`ValueHasher`](https://pkg.go.dev/github.com/mycoria/crop#ValueHasher) |
 | store and load keys | [`StoredKey`](https://pkg.go.dev/github.com/mycoria/crop#StoredKey) |
 
@@ -108,6 +108,10 @@ A `Suite` names the algorithms that a protocol uses together. A suite never chan
 algorithms come as a new suite. If you are unsure, use `SolidV1`, and `LiteV1` on CPUs without
 AES instructions. If you switch suites later, you need new keys, and stored data has to be
 sealed again.
+
+A suite also makes what uses its algorithms, such as a key pair with `crop.SolidV1.NewKeyPair()`.
+If you need a single algorithm, pass its type to the constructor instead:
+`crop.NewKeyPair(crop.KeyPairTypeMLDSA87ECDSAP521)`.
 
 - **`LiteV1`** is for light devices. Its cipher, ChaCha20-Poly1305, is fast and constant-time
   even without AES instructions, but not FIPS 140-approved.
@@ -124,7 +128,7 @@ sealed again.
 | Key exchange | `MLKEM768-X25519` (X-Wing) | `MLKEM1024-P384` | X25519 |
 | Key derivation | HKDF-SHA512 | HKDF-SHA512 | BLAKE3 |
 | Signatures | `MLDSA65-Ed25519-SHA512` (RFC 10073) | `MLDSA87-ECDSA-P521-SHA512` (RFC 10073) | Ed25519 |
-| Challenge-response | SHA-512 | SHA-512 | BLAKE3 |
+| Challenge-response | HKDF-SHA512 | HKDF-SHA512 | BLAKE3 |
 | MAC | HMAC-SHA512 | HMAC-SHA512 | HMAC-BLAKE3 |
 | Cipher | ChaCha20-Poly1305 | AES-256-GCM | ChaCha20-Poly1305 |
 | Exchange messages (initiator / responder) | 1216 / 1120 bytes | 1665 / 1665 bytes | 32 / 32 bytes |

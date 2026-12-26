@@ -2,8 +2,8 @@ package crop
 
 // Known-answer vectors pinning the wire formats of the value hasher, the key
 // derivation, the key material of the key exchange, the MAC and the keys
-// derived for it, the challenge response, the stored key encodings, and the
-// session and storage ciphers with their key schedules.
+// derived for it, the responses of a keyed challenge, the stored key
+// encodings, and the session and storage ciphers with their key schedules.
 // They double as cross-implementation vectors: other implementations must
 // produce exactly these bytes. A mismatch means the format changed: fix the
 // code, never the vector. Changing an existing vector, and retracting the
@@ -266,23 +266,36 @@ func TestVectors_MsgAuthCode(t *testing.T) {
 	}
 }
 
-func TestVectors_ChallengeResponse(t *testing.T) {
+// TestVectors_KeyedChallenge pins the responses of a keyed challenge for both
+// challenge types and for every order that a side can prove in, as the number
+// of the order is part of the response.
+func TestVectors_KeyedChallenge(t *testing.T) {
 	t.Parallel()
 
-	// The responder answers the requester's challenge, so its contexts are
-	// swapped: its own context is "bob", the requester's is "alice".
-	responder, err := NewChallenge(ChallengeTypeContextHashBl3, "vector purpose", "bob", "alice")
-	if err != nil {
-		t.Fatalf("NewChallenge: %v", err)
-	}
 	challenge := mustHex(t, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
-	response, err := responder.MakeResponse(challenge)
-	if err != nil {
-		t.Fatalf("MakeResponse: %v", err)
-	}
-	want := "9a115f191aed6292b4bb532d19ca05f6dfeb256859a72921170e2d2a596b51c0"
-	if !bytes.Equal(response, mustHex(t, want)) {
-		t.Fatalf("vector mismatch\n got: %x\nwant: %s", response, want)
+	for _, tc := range []struct {
+		ct    ChallengeType
+		order ProofOrder
+		want  string
+	}{
+		{ChallengeTypeBLAKE3, ProveFirst, "969d09ec3fe792dbde4e08478142b57c9b7f5d6df09d02ac1fcbc4f1c9995b64"},
+		{ChallengeTypeBLAKE3, ProveSecond, "c585071d5e15cd2c1d5329de14a78962b61464f0f186a0bad5cdbee209971fe3"},
+		{ChallengeTypeBLAKE3, ProveOnly, "d6eda427a7870631a3171c43d54bd6d2e5c095fcbce2f7ffdcd78e3019a037e9"},
+		{ChallengeTypeHKDFSHA512, ProveFirst, "d100cadf64e3b9d5c2f720d31d3c13ed5a92694dddb62668f96d75c437a67703"},
+		{ChallengeTypeHKDFSHA512, ProveSecond, "b36e7d63f7b3df7bde873037e440387bdd77a689818e2800462513c58f504bd5"},
+		{ChallengeTypeHKDFSHA512, ProveOnly, "e48bb3cc20c928393e6e03d3738b8ac7d37a9258813eaec5f5468bd19e973a7a"},
+	} {
+		side := func(localID string, order ProofOrder) *KeyedChallenge {
+			return newChallengeSideFor(t, tc.ct, []byte("crop key maker vector material!!"), ChallengeContext{Purpose: "vector purpose", LocalID: localID, Order: order})
+		}
+		alice := side("alice", tc.order)
+		if tc.order == ProveSecond {
+			// Bob must prove first.
+			mustAccept(t, alice, "bob", mustRespond(t, side("bob", ProveFirst), "alice", alice.GetChallenge()))
+		}
+		if got := mustRespond(t, alice, "bob", challenge); !bytes.Equal(got, mustHex(t, tc.want)) {
+			t.Errorf("%s, order %d: vector mismatch\n got: %x\nwant: %s", tc.ct, tc.order, got, tc.want)
+		}
 	}
 }
 
@@ -455,27 +468,6 @@ func TestVectors_Ed25519StoredKey(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// TestVectors_ChallengeResponseSHA512 pins the response of the SHA-512
-// challenge, with the inputs of TestVectors_ChallengeResponse.
-func TestVectors_ChallengeResponseSHA512(t *testing.T) {
-	t.Parallel()
-
-	responder, err := NewChallenge(ChallengeTypeContextHashSHA512, "vector purpose", "bob", "alice")
-	if err != nil {
-		t.Fatalf("NewChallenge: %v", err)
-	}
-	challenge := mustHex(t, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
-	response, err := responder.MakeResponse(challenge)
-	if err != nil {
-		t.Fatalf("MakeResponse: %v", err)
-	}
-	want := "7346f4564e916d1a88699518e012afb044d3a7024af8e080aca9ac150e3702b6" +
-		"f1a09ff44616fea7d475c1638297746ec2097b3e4c5704f6f57645b22276c1bd"
-	if !bytes.Equal(response, mustHex(t, want)) {
-		t.Fatalf("vector mismatch\n got: %x\nwant: %s", response, want)
 	}
 }
 

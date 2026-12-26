@@ -6,7 +6,6 @@ package crop_test
 import (
 	"bytes"
 	"crypto/subtle"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -29,11 +28,11 @@ func Example() {
 	// exchange is open to a man in the middle. With signatures, each peer signs
 	// both exchange messages, the identity of the other peer and a context
 	// unique to the protocol with its KeyPair (see the package documentation).
-	alice, err := crop.NewKeyExchange(suite.KeyExchangeType())
+	alice, err := suite.NewKeyExchange()
 	if err != nil {
 		log.Fatal(err)
 	}
-	bob, err := crop.NewKeyExchangeResponder(suite.KeyExchangeType())
+	bob, err := suite.NewKeyExchangeResponder()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -60,11 +59,11 @@ func Example() {
 
 	// Each peer derives its MAC handler, passing its own name as the local
 	// party, so that the two directions use different keys.
-	aliceMAC, err := crop.NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), aliceKeys, "example chat", "alice", "bob", crop.NewStrictSequenceChecker())
+	aliceMAC, err := suite.NewAuthCodeHandlerFromKeyMaker(aliceKeys, "example chat", "alice", "bob", crop.NewStrictSequenceChecker())
 	if err != nil {
 		log.Fatal(err)
 	}
-	bobMAC, err := crop.NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), bobKeys, "example chat", "bob", "alice", crop.NewStrictSequenceChecker())
+	bobMAC, err := suite.NewAuthCodeHandlerFromKeyMaker(bobKeys, "example chat", "bob", "alice", crop.NewStrictSequenceChecker())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -128,7 +127,7 @@ func ExampleNewKeyPair() {
 // A private key is saved and loaded back. Burn each stored key once its key is
 // encoded or loaded, so that the private key does not stay in memory.
 func ExampleStoredKey_Burn() {
-	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	signer, err := crop.SolidV1.NewKeyPair()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -170,7 +169,7 @@ func ExampleStoredKey_Burn() {
 // Key and NewStoredKey copy the key: clear each copy, and burn each stored
 // key, once the key is used.
 func ExampleNewStoredKey() {
-	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	signer, err := crop.SolidV1.NewKeyPair()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -341,36 +340,104 @@ func ExampleWithSignatureOptions() {
 	// valid without context: false
 }
 
-// A peer proves to another that it knows the secret they share, without sending
-// the secret. For mutual authentication, run it in both directions.
-func ExampleNewChallenge() {
-	// The response is an unkeyed hash, so it only proves knowledge of a secret
-	// that is part of the purpose or a context. The secret must be long and
-	// random: anyone who sees a challenge and its response can test guesses.
-	secret := hex.EncodeToString(crop.NewSecret(32)) // e.g. agreed when pairing
-	purpose := "unlock " + secret
+// Two nodes prove to each other that both know the secret of their network,
+// without sending it. The node that connected proves first, so that a stranger
+// who connects to a node gets no proof from it.
+func ExampleNewKeyedChallenge() {
+	// Every node of the network has the same secret. It must be random: whoever
+	// sees a challenge and its response can test guesses of a weak one.
+	networkSecret := crop.NewSecret(32)
 
-	// Each side passes its own context first.
-	door, err := crop.NewChallenge(crop.LiteV1.ChallengeType(), purpose, "door", "phone")
-	if err != nil {
-		log.Fatal(err)
+	// Each node makes its side when the connection opens.
+	newSide := func(localID string, order crop.ProofOrder) *crop.KeyedChallenge {
+		side, err := crop.LiteV1.NewKeyedChallenge(networkSecret, crop.ChallengeContext{
+			Purpose: "example.com network membership v1", // the same on both sides
+			LocalID: localID,                             // a name that no other node has
+			Order:   order,
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		return side
 	}
-	phone, err := crop.NewChallenge(crop.LiteV1.ChallengeType(), purpose, "phone", "door")
-	if err != nil {
-		log.Fatal(err)
-	}
+	alice := newSide("alice", crop.ProveFirst) // connects to bob
+	defer alice.Burn()
+	bob := newSide("bob", crop.ProveSecond)
+	defer bob.Burn()
 
-	// The door sends its challenge, the phone responds.
-	response, err := phone.MakeResponse(door.GetChallenge())
+	// Both send their challenge. The names that they use for each other from
+	// here on must be verified, such as by signatures over these messages:
+	// see KeyedChallenge.
+	aliceChallenge, bobChallenge := alice.GetChallenge(), bob.GetChallenge()
+
+	// Bob proves nothing yet, whoever asks.
+	_, err := bob.MakeResponse("alice", aliceChallenge)
+	fmt.Println("bob proves before alice:", err == nil)
+
+	// Alice proves that she knows the secret, and bob checks it.
+	response, err := alice.MakeResponse("bob", bobChallenge)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println("response accepted:", door.CheckResponse(response) == nil)
-	fmt.Println("replay accepted:", door.CheckResponse(response) == nil)
+	fmt.Println("bob accepts alice:", bob.CheckResponse("alice", response) == nil)
+
+	// Then bob proves it too.
+	response, err = bob.MakeResponse("alice", aliceChallenge)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("alice accepts bob:", alice.CheckResponse("bob", response) == nil)
 
 	// Output:
-	// response accepted: true
-	// replay accepted: false
+	// bob proves before alice: false
+	// bob accepts alice: true
+	// alice accepts bob: true
+}
+
+// A new device proves to a server that it has the secret that it was given for
+// its enrolment. The server proves nothing with the secret: the device knows it
+// from its TLS certificate.
+func ExampleNewKeyedChallenge_oneWay() {
+	// The server keeps a random secret for each device, and the device has its
+	// own.
+	secrets := map[string][]byte{"device-17": crop.NewSecret(32), "device-18": crop.NewSecret(32)}
+
+	newSide := func(secret []byte, localID string, order crop.ProofOrder) *crop.KeyedChallenge {
+		side, err := crop.LiteV1.NewKeyedChallenge(secret, crop.ChallengeContext{
+			Purpose: "example.com device enrolment v1",
+			LocalID: localID,
+			Order:   order,
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		return side
+	}
+
+	// The device connects and sends its name. The server looks up the secret
+	// of that name, and sends a challenge.
+	name := "device-17"
+	server := newSide(secrets[name], "enrol.example.com", crop.CheckOnly)
+	defer server.Burn()
+	challenge := server.GetChallenge()
+
+	// The device uses the server name that TLS verified, so that its response
+	// is worth nothing to any other server.
+	device := newSide(secrets["device-17"], "device-17", crop.ProveOnly)
+	defer device.Burn()
+	response, err := device.MakeResponse("enrol.example.com", challenge)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Only device-17 has this secret, so the name is proved too. With one
+	// secret for all devices, each could claim the name of any other.
+	fmt.Println("enrolled:", server.CheckResponse(name, response) == nil)
+	fmt.Println("replayed:", server.CheckResponse(name, response) == nil)
+
+	// Output:
+	// enrolled: true
+	// replayed: false
 }
 
 // A key maker derives independent keys for different purposes from the same
