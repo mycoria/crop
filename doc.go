@@ -16,7 +16,9 @@
 // classical algorithms only; [Default] is its deprecated alias. [LiteV1] and
 // [SolidV1] pair post-quantum algorithms with classical ones, so that their
 // key exchanges and signatures stay secure against quantum computers: LiteV1
-// for light devices with a 128-bit target, SolidV1 with a 256-bit target.
+// for light devices with a 128-bit target, SolidV1 with a 256-bit target. A
+// suite also makes the objects, such as with SolidV1.NewKeyPair(). Each of its
+// New methods has a constructor of the same name that takes the algorithm.
 //
 // By default, crop accepts only post-quantum hybrid key exchanges and
 // signatures: its allow list starts with the algorithms of LiteV1 and SolidV1

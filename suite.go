@@ -86,6 +86,11 @@ var SolidV1 = Suite{
 
 // Suite defines a collection of cryptographic algorithms to be used together.
 //
+// Each New method is the constructor of the same name with the suite's
+// algorithm: crop.SolidV1.NewKeyPair() is
+// crop.NewKeyPair(crop.SolidV1.KeyPairType()). What else a constructor checks,
+// copies and returns, its own documentation says.
+//
 // ClassicV1, LiteV1, SolidV1 and Default are variables only because Go has no
 // constant structs: never assign to them. Peers that name a suite, and
 // DefaultAllowedSuites, rely on their algorithms.
@@ -126,6 +131,57 @@ func (s Suite) MsgAuthCodeType() MsgAuthCodeType {
 // CipherType returns the authenticated encryption algorithm type for this suite.
 func (s Suite) CipherType() CipherType {
 	return s.cipher
+}
+
+// NewKeyExchange is [NewKeyExchange] with the suite's key exchange type. Pass
+// KeyMakerType to its MakeKeys.
+func (s Suite) NewKeyExchange() (KeyExchange, error) {
+	return NewKeyExchange(s.keyExchange)
+}
+
+// NewKeyExchangeResponder is [NewKeyExchangeResponder] with the suite's key
+// exchange type. Pass KeyMakerType to its MakeKeys.
+func (s Suite) NewKeyExchangeResponder() (KeyExchange, error) {
+	return NewKeyExchangeResponder(s.keyExchange)
+}
+
+// NewKeyMaker is [NewKeyMaker] with the suite's key maker type. The key maker
+// uses the key material without copying it, and its Burn clears it.
+func (s Suite) NewKeyMaker(key []byte) (KeyMaker, error) {
+	return NewKeyMaker(s.keyMaker, key)
+}
+
+// NewKeyPair is [NewKeyPair] with the suite's key pair type.
+func (s Suite) NewKeyPair() (KeyPair, error) {
+	return NewKeyPair(s.keyPair)
+}
+
+// NewAuthCodeHandler is [NewAuthCodeHandler] with the suite's MAC type.
+func (s Suite) NewAuthCodeHandler(signKey, verifyKey []byte, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
+	return NewAuthCodeHandler(s.msgAuthCode, signKey, verifyKey, seqChecker)
+}
+
+// NewAuthCodeHandlerFromKeyMaker is [NewAuthCodeHandlerFromKeyMaker] with the
+// suite's MAC type.
+func (s Suite) NewAuthCodeHandlerFromKeyMaker(km KeyMaker, keyContext, localParty, remoteParty string, seqChecker SequenceChecker) (MsgAuthCodeHandler, error) {
+	return NewAuthCodeHandlerFromKeyMaker(s.msgAuthCode, km, keyContext, localParty, remoteParty, seqChecker)
+}
+
+// NewSessionCipher is [NewSessionCipher] with the suite's cipher type.
+func (s Suite) NewSessionCipher(km KeyMaker, keyContext, localParty, remoteParty string, strict bool) (SessionCipher, error) {
+	return NewSessionCipher(s.cipher, km, keyContext, localParty, remoteParty, strict)
+}
+
+// NewStorageCipher is [NewStorageCipher] with the suite's cipher type.
+func (s Suite) NewStorageCipher(km KeyMaker, keyContext string, keyID uint8) (StorageCipher, error) {
+	return NewStorageCipher(s.cipher, km, keyContext, keyID)
+}
+
+// NewKeyedChallenge is [NewKeyedChallenge] with the suite's challenge type.
+// Suites with the same challenge type accept each other's responses: a
+// response does not show which suite the peer uses.
+func (s Suite) NewKeyedChallenge(secret []byte, ctx ChallengeContext) (*KeyedChallenge, error) {
+	return NewKeyedChallenge(s.challenge, secret, ctx)
 }
 
 // algorithms returns the suite's algorithms, one of each family.

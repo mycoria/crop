@@ -1,6 +1,8 @@
 package crop
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -63,6 +65,98 @@ func TestSuites_WorkTogether(t *testing.T) {
 	}
 }
 
+// TestSuite_New checks that the New methods of a suite make what the
+// constructors of the same names make for the suite's algorithms. Each pair has
+// one side of either, with arguments that differ, so that a method that mixed
+// them up would fail. checkSuiteWorks does the same for the other New methods.
+func TestSuite_New(t *testing.T) {
+	t.Parallel()
+
+	for name, s := range map[string]Suite{"ClassicV1": ClassicV1, "LiteV1": LiteV1, "SolidV1": SolidV1} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fail := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			initiator, err := s.NewKeyExchange()
+			fail(err)
+			responder, err := s.NewKeyExchangeResponder()
+			fail(err)
+			if initiator.Type() != s.KeyExchangeType() || responder.Type() != s.KeyExchangeType() {
+				t.Errorf("key exchanges have the types %s and %s", initiator.Type(), responder.Type())
+			}
+			// The responder's reply exists only once it made its keys.
+			responderKeys := mustMakeKeys(t, responder, mustExchangeMsg(t, initiator))
+			initiatorKeys := mustMakeKeys(t, initiator, mustExchangeMsg(t, responder))
+			if !bytes.Equal(mustDeriveKey(t, initiatorKeys), mustDeriveKey(t, responderKeys)) {
+				t.Error("the key exchanges agree on no key")
+			}
+
+			kp, err := s.NewKeyPair()
+			fail(err)
+			if kp.Type() != s.KeyPairType() {
+				t.Errorf("the key pair has the type %s", kp.Type())
+			}
+
+			km, err := s.NewKeyMaker(bytes.Clone(testKeyMaterial32))
+			fail(err)
+			if km.Type() != s.KeyMakerType() || !bytes.Equal(mustDeriveKey(t, km), mustDeriveKey(t, newTestKeyMaker(t, s.KeyMakerType()))) {
+				t.Errorf("the key maker of type %s derives other keys", km.Type())
+			}
+
+			signerSeq := NewStrictSequenceChecker()
+			signer, err := s.NewAuthCodeHandler(testSignKey, testVerifyKey, signerSeq)
+			fail(err)
+			verifier, err := NewAuthCodeHandler(s.MsgAuthCodeType(), testVerifyKey, testSignKey, NewStrictSequenceChecker())
+			fail(err)
+			fail(verifier.Verify("ctx", []byte("data"), mustSign(t, signer, "ctx", []byte("data"))))
+			if next := signerSeq.NextOutSequence(); next != 2 {
+				t.Errorf("the MAC handler does not use the sequence checker that it is given: next is %d, want 2", next)
+			}
+
+			sealer, err := s.NewStorageCipher(km, "suite storage", 7)
+			fail(err)
+			opener, err := NewStorageCipher(s.CipherType(), newTestKeyMaker(t, s.KeyMakerType()), "suite storage", 7)
+			fail(err)
+			sealed, err := sealer.Seal([]byte("data"), nil, nil)
+			fail(err)
+			if opened, _, err := opener.Open(sealed, nil); err != nil || string(opened) != "data" {
+				t.Errorf("storage cipher: opened %q, %v", opened, err)
+			}
+		})
+	}
+}
+
+// TestSuite_NewSessionCipher_Strict checks that a session cipher that a suite
+// makes is as strict as asked: only a strict one refuses a message that comes
+// after a later one.
+func TestSuite_NewSessionCipher_Strict(t *testing.T) {
+	t.Parallel()
+
+	for _, strict := range []bool{true, false} {
+		a, errA := LiteV1.NewSessionCipher(newTestKeyMaker(t, KeyMakerTypeHKDFSHA512), "strict test", "a", "b", strict)
+		b, errB := LiteV1.NewSessionCipher(newTestKeyMaker(t, KeyMakerTypeHKDFSHA512), "strict test", "b", "a", strict)
+		if err := errors.Join(errA, errB); err != nil {
+			t.Fatal(err)
+		}
+		first, _, err1 := a.Seal(nil, []byte("first"), nil)
+		second, _, err2 := a.Seal(nil, []byte("second"), nil)
+		if err := errors.Join(err1, err2); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := b.Open(nil, second, nil); err != nil {
+			t.Fatalf("strict %t: the second message: %v", strict, err)
+		}
+		if _, _, err := b.Open(nil, first, nil); (err != nil) != strict {
+			t.Errorf("strict %t: the first message after the second: got %v", strict, err)
+		}
+	}
+}
+
 // TestSuites_WorkUnderDefaultAllowList checks that the default suites work
 // under the default allow list, which every program starts with. The other
 // tests run under TestMain's list, which allows every algorithm, so they miss
@@ -81,7 +175,9 @@ func TestSuites_WorkUnderDefaultAllowList(t *testing.T) { //nolint:paralleltest 
 
 // checkSuiteWorks runs the algorithms of the suite together, as a protocol
 // does: a key exchange, MACs and session ciphers from its keys, a
-// challenge-response, and a signature over the exchange messages.
+// challenge-response, and a signature over the exchange messages. Alice names
+// the suite's algorithms and Bob starts from the suite, which must make no
+// difference.
 func checkSuiteWorks(t *testing.T, suite Suite) {
 	t.Helper()
 
@@ -102,19 +198,24 @@ func checkSuiteWorks(t *testing.T, suite Suite) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobMAC, err := NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), bobKeys, "suite test", "bob", "alice", NewStrictSequenceChecker())
+	bobSeq := NewStrictSequenceChecker()
+	bobMAC, err := suite.NewAuthCodeHandlerFromKeyMaker(bobKeys, "suite test", "bob", "alice", bobSeq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := bobMAC.Verify("hello", []byte("hi bob"), mustSign(t, aliceMAC, "hello", []byte("hi bob"))); err != nil {
 		t.Fatalf("MAC from the shared keys does not verify: %v", err)
 	}
+	mustSign(t, bobMAC, "hello", []byte("hi alice"))
+	if next := bobSeq.NextOutSequence(); next != 2 {
+		t.Errorf("the MAC handler does not use the sequence checker that it is given: next is %d, want 2", next)
+	}
 
 	aliceCipher, err := NewSessionCipher(suite.CipherType(), aliceKeys, "suite test", "alice", "bob", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobCipher, err := NewSessionCipher(suite.CipherType(), bobKeys, "suite test", "bob", "alice", false)
+	bobCipher, err := suite.NewSessionCipher(bobKeys, "suite test", "bob", "alice", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +229,13 @@ func checkSuiteWorks(t *testing.T, suite Suite) {
 
 	secret := NewSecret(32)
 	aliceChallenge := newChallengeSide(t, suite.ChallengeType(), secret, "alice", CheckOnly)
-	bobChallenge := newChallengeSide(t, suite.ChallengeType(), secret, "bob", ProveOnly)
+	bobChallenge, err := suite.NewKeyedChallenge(secret, ChallengeContext{Purpose: testPurpose, LocalID: "bob", Order: ProveOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bobChallenge.Type() != suite.ChallengeType() {
+		t.Errorf("the challenge has the type %s", bobChallenge.Type())
+	}
 	mustAccept(t, aliceChallenge, "bob", mustRespond(t, bobChallenge, "alice", aliceChallenge.GetChallenge()))
 
 	signer := mustNewKeyPair(t, suite.KeyPairType())

@@ -161,7 +161,7 @@ type ChallengeContext struct {
 //     with keys, such as those of a [KeyExchange] whose messages are signed.
 //
 // All methods are safe for concurrent use. A zero KeyedChallenge is unusable,
-// like a burned one. Make one with [NewKeyedChallenge].
+// like a burned one. Make one from a [Suite] or with [NewKeyedChallenge].
 type KeyedChallenge struct {
 	// These never change once the challenge is made.
 	challengeType ChallengeType

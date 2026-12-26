@@ -54,7 +54,7 @@ import (
 func main() {
 	msg := []byte("release v1.2.3")
 
-	signer, err := crop.NewKeyPair(crop.SolidV1.KeyPairType())
+	signer, err := crop.SolidV1.NewKeyPair()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -108,6 +108,10 @@ A `Suite` names the algorithms that a protocol uses together. A suite never chan
 algorithms come as a new suite. If you are unsure, use `SolidV1`, and `LiteV1` on CPUs without
 AES instructions. If you switch suites later, you need new keys, and stored data has to be
 sealed again.
+
+A suite also makes what uses its algorithms, such as a key pair with `crop.SolidV1.NewKeyPair()`.
+If you need a single algorithm, pass its type to the constructor instead:
+`crop.NewKeyPair(crop.KeyPairTypeMLDSA87ECDSAP521)`.
 
 - **`LiteV1`** is for light devices. Its cipher, ChaCha20-Poly1305, is fast and constant-time
   even without AES instructions, but not FIPS 140-approved.

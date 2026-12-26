@@ -98,11 +98,14 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		add(kxt, "NewKeyExchangeResponder", func() error { return ignoreValue(NewKeyExchangeResponder(kxt)) })
 		add(kxt, "KeyExchangeType.New", func() error { return ignoreValue(kxt.New()) })
 		add(kxt, "KeyExchangeType.NewResponder", func() error { return ignoreValue(kxt.NewResponder()) })
+		add(kxt, "Suite.NewKeyExchange", func() error { return ignoreValue(Suite{keyExchange: kxt}.NewKeyExchange()) })
+		add(kxt, "Suite.NewKeyExchangeResponder", func() error { return ignoreValue(Suite{keyExchange: kxt}.NewKeyExchangeResponder()) })
 	}
 
 	for _, km := range allKeyMakers {
 		add(km.kmt, "NewKeyMaker", func() error { return ignoreValue(NewKeyMaker(km.kmt, NewSecret(32))) })
 		add(km.kmt, "KeyMakerType.New", func() error { return ignoreValue(km.kmt.New(NewSecret(32))) })
+		add(km.kmt, "Suite.NewKeyMaker", func() error { return ignoreValue(Suite{keyMaker: km.kmt}.NewKeyMaker(NewSecret(32))) })
 		// MakeKeys makes a key maker of the type it is given. The key
 		// exchange is built directly, so that only the key maker's check
 		// is in play, and must stay unused when that check fails.
@@ -150,6 +153,7 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		}
 		add(kpt, "NewKeyPair", func() error { return ignoreValue(NewKeyPair(kpt)) })
 		add(kpt, "KeyPairType.New", func() error { return ignoreValue(kpt.New()) })
+		add(kpt, "Suite.NewKeyPair", func() error { return ignoreValue(Suite{keyPair: kpt}.NewKeyPair()) })
 		add(kpt, "LoadKeyPair private", func() error { return ignoreValue(LoadKeyPair(private)) })
 		add(kpt, "LoadKeyPair public", func() error { return ignoreValue(LoadKeyPair(public)) })
 		if kpt == KeyPairTypeEd25519 {
@@ -164,6 +168,9 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 	for _, ct := range allChallengeTypes {
 		add(ct, "NewKeyedChallenge", func() error { return ignoreValue(NewKeyedChallenge(ct, NewSecret(32), challengeContext)) })
 		add(ct, "ChallengeType.New", func() error { return ignoreValue(ct.New(NewSecret(32), challengeContext)) })
+		add(ct, "Suite.NewKeyedChallenge", func() error {
+			return ignoreValue(Suite{challenge: ct}.NewKeyedChallenge(NewSecret(32), challengeContext))
+		})
 	}
 
 	for _, act := range allAuthCodeTypes {
@@ -173,6 +180,9 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		add(act, "MsgAuthCodeType.New", func() error {
 			return ignoreValue(act.New(testSignKey, testVerifyKey, NewStrictSequenceChecker()))
 		})
+		add(act, "Suite.NewAuthCodeHandler", func() error {
+			return ignoreValue(Suite{msgAuthCode: act}.NewAuthCodeHandler(testSignKey, testVerifyKey, NewStrictSequenceChecker()))
+		})
 		// Each try gets a new key maker, made without the allow list check,
 		// as a key maker hands out a MAC key once.
 		add(act, "NewAuthCodeHandlerFromKeyMaker", func() error {
@@ -181,6 +191,13 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 				return err
 			}
 			return ignoreValue(NewAuthCodeHandlerFromKeyMaker(act, keyMaker, "test", "a", "b", NewStrictSequenceChecker()))
+		})
+		add(act, "Suite.NewAuthCodeHandlerFromKeyMaker", func() error {
+			keyMaker, err := newKeyMaker(KeyMakerTypeHKDFSHA512, NewSecret(32))
+			if err != nil {
+				return err
+			}
+			return ignoreValue(Suite{msgAuthCode: act}.NewAuthCodeHandlerFromKeyMaker(keyMaker, "test", "a", "b", NewStrictSequenceChecker()))
 		})
 	}
 
@@ -220,6 +237,20 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		addWith(ct, hkdf, "CipherType.NewSession", newSession(ct, KeyMakerTypeHKDFSHA512, true))
 		addWith(ct, hkdf, "NewStorageCipher", newStorage(ct, KeyMakerTypeHKDFSHA512, false))
 		addWith(ct, hkdf, "CipherType.NewStorage", newStorage(ct, KeyMakerTypeHKDFSHA512, true))
+		addWith(ct, hkdf, "Suite.NewSessionCipher", func() error {
+			km, err := newKeyMaker(KeyMakerTypeHKDFSHA512, NewSecret(32))
+			if err != nil {
+				return err
+			}
+			return ignoreValue(Suite{cipher: ct}.NewSessionCipher(km, "test", "a", "b", false))
+		})
+		addWith(ct, hkdf, "Suite.NewStorageCipher", func() error {
+			km, err := newKeyMaker(KeyMakerTypeHKDFSHA512, NewSecret(32))
+			if err != nil {
+				return err
+			}
+			return ignoreValue(Suite{cipher: ct}.NewStorageCipher(km, "test", 0))
+		})
 		for _, km := range allKeyMakers {
 			addWith(km.kmt, []Algorithm{ct}, "NewSessionCipher of "+string(ct), newSession(ct, km.kmt, false))
 			addWith(km.kmt, []Algorithm{ct}, "NewStorageCipher of "+string(ct), newStorage(ct, km.kmt, false))

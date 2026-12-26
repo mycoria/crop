@@ -24,7 +24,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 
 | File | What it holds |
 |---|---|
-| `suite.go` | `Suite`: the algorithms used together; `ClassicV1` (and `Default`, its deprecated alias), `LiteV1` and `SolidV1` |
+| `suite.go` | `Suite`: the algorithms used together, and a `New` method for each constructor; `ClassicV1` (and `Default`, its deprecated alias), `LiteV1` and `SolidV1` |
 | `hash.go` | `Hash` names, `Digest`/`Verify`, `ValueHasher` (field-separated hashing) |
 | `keymaker.go` | `KeyMaker`: key derivation (BLAKE3, HKDF-SHA512) |
 | `key_exchange.go` | `KeyExchange`: key agreement (X25519; ML-KEM hybrids through HPKE) |
@@ -190,7 +190,8 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 
 - Follow [Effective Go](https://go.dev/doc/effective_go) and the patterns in this package. Per
   algorithm family: a string type (`KeyPairType`, …) with one constant per algorithm, `IsValid`,
-  `String` and `New`; a package-level constructor (`NewKeyPair(type)`); one interface per
+  `String` and `New`; a package-level constructor (`NewKeyPair(type)`) and a method of `Suite`
+  with the same name, which passes the suite's type; one interface per
   primitive; one struct per implementation.
 - **Adding an algorithm:**
   - add its constant to the family's type, `IsValid` and `New` — for key pairs also to

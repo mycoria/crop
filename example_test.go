@@ -28,11 +28,11 @@ func Example() {
 	// exchange is open to a man in the middle. With signatures, each peer signs
 	// both exchange messages, the identity of the other peer and a context
 	// unique to the protocol with its KeyPair (see the package documentation).
-	alice, err := crop.NewKeyExchange(suite.KeyExchangeType())
+	alice, err := suite.NewKeyExchange()
 	if err != nil {
 		log.Fatal(err)
 	}
-	bob, err := crop.NewKeyExchangeResponder(suite.KeyExchangeType())
+	bob, err := suite.NewKeyExchangeResponder()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -59,11 +59,11 @@ func Example() {
 
 	// Each peer derives its MAC handler, passing its own name as the local
 	// party, so that the two directions use different keys.
-	aliceMAC, err := crop.NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), aliceKeys, "example chat", "alice", "bob", crop.NewStrictSequenceChecker())
+	aliceMAC, err := suite.NewAuthCodeHandlerFromKeyMaker(aliceKeys, "example chat", "alice", "bob", crop.NewStrictSequenceChecker())
 	if err != nil {
 		log.Fatal(err)
 	}
-	bobMAC, err := crop.NewAuthCodeHandlerFromKeyMaker(suite.MsgAuthCodeType(), bobKeys, "example chat", "bob", "alice", crop.NewStrictSequenceChecker())
+	bobMAC, err := suite.NewAuthCodeHandlerFromKeyMaker(bobKeys, "example chat", "bob", "alice", crop.NewStrictSequenceChecker())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -350,7 +350,7 @@ func ExampleNewKeyedChallenge() {
 
 	// Each node makes its side when the connection opens.
 	newSide := func(localID string, order crop.ProofOrder) *crop.KeyedChallenge {
-		side, err := crop.NewKeyedChallenge(crop.LiteV1.ChallengeType(), networkSecret, crop.ChallengeContext{
+		side, err := crop.LiteV1.NewKeyedChallenge(networkSecret, crop.ChallengeContext{
 			Purpose: "example.com network membership v1", // the same on both sides
 			LocalID: localID,                             // a name that no other node has
 			Order:   order,
@@ -403,7 +403,7 @@ func ExampleNewKeyedChallenge_oneWay() {
 	secrets := map[string][]byte{"device-17": crop.NewSecret(32), "device-18": crop.NewSecret(32)}
 
 	newSide := func(secret []byte, localID string, order crop.ProofOrder) *crop.KeyedChallenge {
-		side, err := crop.NewKeyedChallenge(crop.LiteV1.ChallengeType(), secret, crop.ChallengeContext{
+		side, err := crop.LiteV1.NewKeyedChallenge(secret, crop.ChallengeContext{
 			Purpose: "example.com device enrolment v1",
 			LocalID: localID,
 			Order:   order,
