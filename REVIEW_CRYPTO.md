@@ -186,11 +186,12 @@ The labels below are wire format: changing one changes every key or signature ma
 | `sessionPeriodContext` (`cipher.go`) | `github.com/mycoria/crop 2026-12-04 session cipher key period`, parties `<cipher type>`, `<cipher type> next` and `<cipher type> fixed field` | a period's key, the next chain key and the GCM fixed field |
 | Storage key (`cipher.go`) | party `<cipher type> storage` | storage from sessions and MACs on the same key maker |
 | Storage stream keys | context: the stream's header, followed by the 4-byte period after period 0; party: the additional data | streams, periods and items |
-| Challenge (`challenge.go`) | first field `hashed context challenge`, then the purpose and both contexts in role order | challenges from other hashes, and requester from responder |
+| Challenge key (`challenge.go`) | context: the purpose; party `crop keyed challenge <challenge type>` | the purposes of a secret, the challenge types, and challenges from MACs, sessions and storage with the same key material |
+| Challenge responses (`challenge.go`) | context `github.com/mycoria/crop 2026-12-26 keyed challenge`; party: the `ValueHasher` hash (BLAKE3 for the type `BLAKE3`, SHA-512 for `HKDF-SHA512`) of the order, the ID of the side that proves, the ID of the side that checks and the challenge | the two sides, first from second and one-way proofs, and challenges |
 | Composite signatures | prefix `CompositeAlgorithmSignatures2025` and label `COMPSIG-MLDSA65-Ed25519-SHA512` or `COMPSIG-MLDSA87-ECDSA-P521-SHA512`, which is also the ML-DSA context | composite from plain ML-DSA signatures, and the two composite types |
 
-A MAC or cipher type name contains no space. So a typed party can never equal a party of
-another type.
+A MAC or cipher type name contains no space, and none is `crop`. So a typed party can never
+equal a party of another type, nor the party of a challenge key.
 
 ### Key lifecycle and `Burn`
 
@@ -351,7 +352,7 @@ not checked yet:
 
 | Function | Calls | Purpose | Input | Checked |
 |---|---|---|---|---|
-| `(*HashedContextChallenge).CheckResponse` | `subtle.ConstantTimeCompare` | compares the response with the expected hash | peer | constant time for equal lengths; another length reveals only itself |
+| `(*KeyedChallenge).CheckResponse` | `subtle.ConstantTimeCompare` | compares the response with the expected one | peer | constant time for equal lengths; another length reveals only itself |
 
 ### `cipher.go`
 

@@ -50,7 +50,7 @@ func TestAllowList_Default(t *testing.T) {
 		KeyExchangeTypeMLKEM768X25519, KeyExchangeTypeMLKEM1024P384,
 		KeyMakerTypeHKDFSHA512,
 		KeyPairTypeMLDSA65Ed25519, KeyPairTypeMLDSA87ECDSAP521,
-		ChallengeTypeContextHashSHA512,
+		ChallengeTypeHKDFSHA512,
 		MsgAuthCodeTypeHMACSHA512,
 		CipherTypeChaCha20Poly1305, CipherTypeAES256GCM,
 	)
@@ -158,9 +158,12 @@ func allowListEntryPoints(t *testing.T) []allowListEntryPoint {
 		}
 	}
 
-	for _, ch := range allChallengeTypes {
-		add(ch.ct, "NewChallenge", func() error { return ignoreValue(NewChallenge(ch.ct, "test", "a", "b")) })
-		add(ch.ct, "ChallengeType.New", func() error { return ignoreValue(ch.ct.New("test", "a", "b")) })
+	// A challenge derives with a key maker of its own, which its type stands
+	// for, so it works also where the key maker type is not allowed.
+	challengeContext := ChallengeContext{Purpose: "test", LocalID: "a", Order: ProveFirst}
+	for _, ct := range allChallengeTypes {
+		add(ct, "NewKeyedChallenge", func() error { return ignoreValue(NewKeyedChallenge(ct, NewSecret(32), challengeContext)) })
+		add(ct, "ChallengeType.New", func() error { return ignoreValue(ct.New(NewSecret(32), challengeContext)) })
 	}
 
 	for _, act := range allAuthCodeTypes {
@@ -262,7 +265,7 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 		"KeyMakerType":    ignoreValue(KeyMakerType("unknown").New(NewSecret(32))),
 		"KeyPairType":     ignoreValue(KeyPairType("unknown").New()),
 		"LoadKeyPair":     ignoreValue(LoadKeyPair(NewStoredKey("unknown", false, NewSecret(32)))),
-		"ChallengeType":   ignoreValue(ChallengeType("unknown").New("test", "a", "b")),
+		"ChallengeType":   ignoreValue(ChallengeType("unknown").New(NewSecret(32), ChallengeContext{Purpose: "test", LocalID: "a", Order: ProveFirst})),
 		"MsgAuthCodeType": ignoreValue(MsgAuthCodeType("unknown").New(testSignKey, testVerifyKey, NewStrictSequenceChecker())),
 		"CipherType":      ignoreValue(CipherType("unknown").NewSession(nil, "test", "a", "b", false)),
 		"storage":         ignoreValue(CipherType("unknown").NewStorage(nil, "test", 0)),
@@ -273,12 +276,7 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 	}
 
 	// One algorithm allowed, with what an entry point also needs: its entry
-	// points work, all others fail. The two names of the BLAKE3 challenge are
-	// one algorithm, so allowing either allows both.
-	blake3Challenge := []Algorithm{ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3}
-	sameAlgorithm := func(a, b Algorithm) bool {
-		return a == b || slices.Contains(blake3Challenge, a) && slices.Contains(blake3Challenge, b)
-	}
+	// points work, all others fail.
 	for _, alg := range everyAlgorithm() {
 		for _, entry := range entries {
 			if err := SetAllowedAlgorithms(append([]Algorithm{alg}, entry.also...)...); err != nil {
@@ -286,9 +284,9 @@ func TestAllowList_EntryPoints(t *testing.T) { //nolint:paralleltest // Changes 
 			}
 			err := entry.try()
 			switch {
-			case sameAlgorithm(entry.alg, alg) && err != nil:
+			case entry.alg == alg && err != nil:
 				t.Errorf("%s with only %s %s allowed: %v", entry.name, alg.algorithmFamily(), alg, err)
-			case !sameAlgorithm(entry.alg, alg) && !errors.Is(err, ErrNotAllowed):
+			case entry.alg != alg && !errors.Is(err, ErrNotAllowed):
 				t.Errorf("%s with only %s %s allowed: got %v, want ErrNotAllowed", entry.name, alg.algorithmFamily(), alg, err)
 			}
 		}
@@ -320,11 +318,6 @@ func TestAllowList_BeforeOtherChecks(t *testing.T) { //nolint:paralleltest // Ch
 			}
 		}
 	}
-	for _, ch := range allChallengeTypes {
-		if _, err := ch.ct.New("test", "a", "a"); !errors.Is(err, ErrNotAllowed) {
-			t.Errorf("%s with equal contexts: got %v, want ErrNotAllowed", ch.ct, err)
-		}
-	}
 	for _, act := range allAuthCodeTypes {
 		if _, err := act.New(nil, nil, nil); !errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s without keys and sequence checker: got %v, want ErrNotAllowed", act, err)
@@ -339,6 +332,11 @@ func TestAllowList_BeforeOtherChecks(t *testing.T) { //nolint:paralleltest // Ch
 		}
 		if _, err := ct.NewStorage(nil, "test", 0); !errors.Is(err, ErrNotAllowed) {
 			t.Errorf("%s storage without key maker: got %v, want ErrNotAllowed", ct, err)
+		}
+	}
+	for _, ct := range allChallengeTypes {
+		if _, err := ct.New(nil, ChallengeContext{}); !errors.Is(err, ErrNotAllowed) {
+			t.Errorf("%s challenge without a secret and a context: got %v, want ErrNotAllowed", ct, err)
 		}
 	}
 	for _, km := range allKeyMakers {

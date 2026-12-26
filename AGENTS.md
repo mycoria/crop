@@ -31,7 +31,7 @@ One flat package, `crop`, with one file per primitive and a matching `_test.go`:
 | `keypair.go` | `KeyPair`: signatures (Ed25519), signature options and public key validation |
 | `keypair_composite.go` | `CompositeKeyPair`: RFC 10073 composite signatures (ML-DSA with Ed25519 or ECDSA P-521) |
 | `mac.go` | `MsgAuthCodeHandler`: MACs (HMAC-BLAKE3, keyed BLAKE3, HMAC-SHA512) with replay protection |
-| `challenge.go` | `Challenge`: context-bound challenge-response (BLAKE3, SHA-512) |
+| `challenge.go` | `KeyedChallenge`: peers prove that they know a shared secret, in a set order, with responses derived from the secret (HKDF-SHA512, BLAKE3) |
 | `cipher.go` | `CipherType`: authenticated encryption (AES-256-GCM, ChaCha20-Poly1305); `SessionCipher` (numbered messages, key periods) and `StorageCipher` (data at rest: streams of chunks with metadata) |
 | `compression.go` | `CompressionType`: how a `StorageCipher` compresses the data of a stream on request (DEFLATE, LZ4), in frames of parts that keep random access |
 | `sequence.go` | `SequenceChecker`: strict and windowed replay checks |
@@ -195,8 +195,9 @@ These rules are binding. A change that breaks one is wrong even if its tests pas
 - **Adding an algorithm:**
   - add its constant to the family's type, `IsValid` and `New` — for key pairs also to
     `AllKeyPairTypes` and `LoadKeyPair`, for hybrid KEMs also to `NewResponder` and
-    `newHybridKEMKeyExchange`, for ciphers to `newAEAD`, `nonceInMessage` and
-    `sessionPeriodBits` instead of `New`, for compression types to `inStream`, `isAuto`,
+    `newHybridKEMKeyExchange`, for challenge types to `primitives` instead of `New`, for
+    ciphers to `newAEAD`, `nonceInMessage` and `sessionPeriodBits` instead of `New`, for
+    compression types to `inStream`, `isAuto`,
     `newStorageCompressor` and `storageDecompressor.open`; implement the interface, including
     `Burn`, and `Format` through `formatSecretHolder`;
   - add it to the lists that drive the shared tests and fuzz targets, or it silently skips

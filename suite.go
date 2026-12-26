@@ -5,8 +5,7 @@ package crop
 //   - key exchange: X25519;
 //   - key maker: BLAKE3;
 //   - key pair: Ed25519;
-//   - challenge: context-hash-bl3, the BLAKE3 challenge under the name it had
-//     before v0.4.0;
+//   - challenge: BLAKE3;
 //   - MAC: HMAC-BLAKE3;
 //   - cipher: ChaCha20-Poly1305.
 //
@@ -19,9 +18,7 @@ var ClassicV1 = Suite{
 	keyExchange: KeyExchangeTypeX25519,
 	keyMaker:    KeyMakerTypeBLAKE3,
 	keyPair:     KeyPairTypeEd25519,
-	// The deprecated name: a suite's algorithm names never change, and peers
-	// may compare them.
-	challenge:   ChallengeTypeContextHashBl3,
+	challenge:   ChallengeTypeBLAKE3,
 	msgAuthCode: MsgAuthCodeTypeHMACBLAKE3,
 	cipher:      CipherTypeChaCha20Poly1305,
 }
@@ -41,7 +38,7 @@ var Default = ClassicV1
 //   - key exchange: MLKEM768-X25519 (X-Wing, through crypto/hpke);
 //   - key maker: HKDF-SHA512;
 //   - key pair: MLDSA65-Ed25519-SHA512 (RFC 10073);
-//   - challenge: context-hash-sha512;
+//   - challenge: HKDF-SHA512;
 //   - MAC: HMAC-SHA512;
 //   - cipher: ChaCha20-Poly1305, which is fast and constant-time in software
 //     on devices without AES instructions, but not FIPS 140-approved.
@@ -55,7 +52,7 @@ var LiteV1 = Suite{
 	keyExchange: KeyExchangeTypeMLKEM768X25519,
 	keyMaker:    KeyMakerTypeHKDFSHA512,
 	keyPair:     KeyPairTypeMLDSA65Ed25519,
-	challenge:   ChallengeTypeContextHashSHA512,
+	challenge:   ChallengeTypeHKDFSHA512,
 	msgAuthCode: MsgAuthCodeTypeHMACSHA512,
 	cipher:      CipherTypeChaCha20Poly1305,
 }
@@ -68,7 +65,7 @@ var LiteV1 = Suite{
 //   - key exchange: MLKEM1024-P384 (through crypto/hpke);
 //   - key maker: HKDF-SHA512;
 //   - key pair: MLDSA87-ECDSA-P521-SHA512 (RFC 10073);
-//   - challenge: context-hash-sha512;
+//   - challenge: HKDF-SHA512;
 //   - MAC: HMAC-SHA512;
 //   - cipher: AES-256-GCM.
 //
@@ -82,7 +79,7 @@ var SolidV1 = Suite{
 	keyExchange: KeyExchangeTypeMLKEM1024P384,
 	keyMaker:    KeyMakerTypeHKDFSHA512,
 	keyPair:     KeyPairTypeMLDSA87ECDSAP521,
-	challenge:   ChallengeTypeContextHashSHA512,
+	challenge:   ChallengeTypeHKDFSHA512,
 	msgAuthCode: MsgAuthCodeTypeHMACSHA512,
 	cipher:      CipherTypeAES256GCM,
 }

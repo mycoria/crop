@@ -932,7 +932,9 @@ func TestNewAuthCodeHandlerFromKeyMaker_Concurrent(t *testing.T) {
 
 // TestTypeNamesHaveNoSpace pins the invariant the typed derivation parties of
 // MACs and ciphers rest on: a type name with a space could make two different
-// (type, party) pairs derive the same key.
+// (type, party) pairs derive the same key. A type named like the first word of
+// challengeKeyParty could derive the key of a keyed challenge. A challenge type
+// ends the party of its key, so its name needs no such rule.
 func TestTypeNamesHaveNoSpace(t *testing.T) {
 	t.Parallel()
 
@@ -940,10 +942,16 @@ func TestTypeNamesHaveNoSpace(t *testing.T) {
 		if strings.Contains(act.String(), " ") {
 			t.Fatalf("MAC type name %q contains a space", act)
 		}
+		if strings.HasPrefix(challengeKeyParty, act.String()+" ") {
+			t.Fatalf("the party of a challenge key starts with the MAC type name %q", act)
+		}
 	}
 	for _, ct := range allCipherTypes {
 		if strings.Contains(ct.String(), " ") {
 			t.Fatalf("cipher type name %q contains a space", ct)
+		}
+		if strings.HasPrefix(challengeKeyParty, ct.String()+" ") {
+			t.Fatalf("the party of a challenge key starts with the cipher type name %q", ct)
 		}
 	}
 }

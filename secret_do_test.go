@@ -76,6 +76,13 @@ func TestSecretDoErases(t *testing.T) { //nolint:paralleltest // Reads freed mem
 			return mustDeriveKey(t, newTestKeyMaker(t, km.kmt))
 		}})
 	}
+	for _, ct := range allChallengeTypes {
+		tests = append(tests, erasable{"NewKeyedChallenge " + string(ct), func(t *testing.T) any {
+			t.Helper()
+
+			return newChallengeSide(t, ct, NewSecret(32), "a", ProveFirst)
+		}})
+	}
 	for _, act := range allAuthCodeTypes {
 		tests = append(tests, erasable{"MsgAuthCodeType.New " + string(act), func(t *testing.T) any {
 			t.Helper()

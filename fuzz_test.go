@@ -65,6 +65,38 @@ func FuzzMACRoundTrip(f *testing.F) {
 	})
 }
 
+// FuzzKeyedChallenge checks that no remote ID, challenge or response of a peer
+// makes a keyed challenge panic, that it answers only challenges of the right
+// size, and that it accepts only the genuine response of the peer that it is
+// told, whatever was refused before.
+func FuzzKeyedChallenge(f *testing.F) {
+	secret := NewSecret(32)
+	f.Add("a", make([]byte, 32), make([]byte, 32))
+	f.Add("b", []byte(nil), []byte(nil))
+	f.Add("", make([]byte, 33), make([]byte, 31))
+
+	f.Fuzz(func(t *testing.T, remoteID string, challenge, response []byte) {
+		for _, ct := range allChallengeTypes {
+			b := newChallengeSide(t, ct, secret, "b", ProveSecond)
+			if err := b.CheckResponse(remoteID, response); err == nil {
+				t.Fatalf("%s: accepted a made-up response of %q", ct, remoteID)
+			}
+			if got, err := b.MakeResponse(remoteID, challenge); err == nil {
+				t.Fatalf("%s: proved to %q, which proved nothing: %x", ct, remoteID, got)
+			}
+			if remoteID == "" || remoteID == "b" {
+				continue
+			}
+			peer := newChallengeSide(t, ct, secret, remoteID, ProveFirst)
+			mustAccept(t, b, remoteID, mustRespond(t, peer, "b", b.GetChallenge()))
+			got, err := b.MakeResponse(remoteID, challenge)
+			if (err == nil) != (len(challenge) == challengeSize) || (err == nil) != (len(got) == challengeSize) {
+				t.Fatalf("%s: challenge of %d bytes: got %x, %v", ct, len(challenge), got, err)
+			}
+		}
+	})
+}
+
 // FuzzLoadKeyFromText checks that the text loader never panics and that every
 // accepted key re-exports and reloads.
 func FuzzLoadKeyFromText(f *testing.F) {

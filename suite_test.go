@@ -20,11 +20,11 @@ func TestSuites(t *testing.T) {
 		mac   MsgAuthCodeType
 		ct    CipherType
 	}{
-		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3, CipherTypeChaCha20Poly1305},
+		{"ClassicV1", ClassicV1, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeBLAKE3, MsgAuthCodeTypeHMACBLAKE3, CipherTypeChaCha20Poly1305},
 		// Default stays ClassicV1, for the callers that still use it.
-		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeContextHashBl3, MsgAuthCodeTypeHMACBLAKE3, CipherTypeChaCha20Poly1305},
-		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512, CipherTypeChaCha20Poly1305},
-		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeContextHashSHA512, MsgAuthCodeTypeHMACSHA512, CipherTypeAES256GCM},
+		{"Default", Default, KeyExchangeTypeX25519, KeyMakerTypeBLAKE3, KeyPairTypeEd25519, ChallengeTypeBLAKE3, MsgAuthCodeTypeHMACBLAKE3, CipherTypeChaCha20Poly1305},
+		{"LiteV1", LiteV1, KeyExchangeTypeMLKEM768X25519, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA65Ed25519, ChallengeTypeHKDFSHA512, MsgAuthCodeTypeHMACSHA512, CipherTypeChaCha20Poly1305},
+		{"SolidV1", SolidV1, KeyExchangeTypeMLKEM1024P384, KeyMakerTypeHKDFSHA512, KeyPairTypeMLDSA87ECDSAP521, ChallengeTypeHKDFSHA512, MsgAuthCodeTypeHMACSHA512, CipherTypeAES256GCM},
 	} {
 		s := tc.suite
 		if got := s.KeyExchangeType(); got != tc.kx || !got.IsValid() {
@@ -50,8 +50,8 @@ func TestSuites(t *testing.T) {
 
 // TestSuites_WorkTogether checks that the algorithms of each suite work
 // together in a protocol: a key exchange in both roles whose key maker feeds
-// the MAC handlers and the session ciphers, a signature over the exchange
-// messages, and a challenge-response.
+// the MAC handlers and the session ciphers, a challenge-response, and a
+// signature over the exchange messages.
 func TestSuites_WorkTogether(t *testing.T) {
 	t.Parallel()
 
@@ -80,8 +80,8 @@ func TestSuites_WorkUnderDefaultAllowList(t *testing.T) { //nolint:paralleltest 
 }
 
 // checkSuiteWorks runs the algorithms of the suite together, as a protocol
-// does: a key exchange, MACs and session ciphers from its keys, a signature
-// over the exchange messages, and a challenge-response.
+// does: a key exchange, MACs and session ciphers from its keys, a
+// challenge-response, and a signature over the exchange messages.
 func checkSuiteWorks(t *testing.T, suite Suite) {
 	t.Helper()
 
@@ -126,6 +126,11 @@ func checkSuiteWorks(t *testing.T, suite Suite) {
 		t.Fatalf("session cipher from the shared keys: opened %q, %v", opened, err)
 	}
 
+	secret := NewSecret(32)
+	aliceChallenge := newChallengeSide(t, suite.ChallengeType(), secret, "alice", CheckOnly)
+	bobChallenge := newChallengeSide(t, suite.ChallengeType(), secret, "bob", ProveOnly)
+	mustAccept(t, aliceChallenge, "bob", mustRespond(t, bobChallenge, "alice", aliceChallenge.GetChallenge()))
+
 	signer := mustNewKeyPair(t, suite.KeyPairType())
 	// Sign a context, both exchange messages and the peer, hashed field by
 	// field, as doc.go tells protocols to.
@@ -137,15 +142,6 @@ func checkSuiteWorks(t *testing.T, suite Suite) {
 	transcript := vh.Sum(nil)
 	if err := signer.ToPublic().Verify(transcript, mustSignWith(t, signer, transcript)); err != nil {
 		t.Fatalf("signature over the exchange messages does not verify: %v", err)
-	}
-
-	requester, responder := newChallengePair(t, suite.ChallengeType())
-	response, err := responder.MakeResponse(requester.GetChallenge())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := requester.CheckResponse(response); err != nil {
-		t.Fatalf("challenge response rejected: %v", err)
 	}
 }
 
@@ -182,8 +178,8 @@ func TestTypeStrings(t *testing.T) {
 		{KeyPairTypeEd25519.String(), "Ed25519"},
 		{KeyPairTypeMLDSA65Ed25519.String(), "MLDSA65-Ed25519-SHA512"},
 		{KeyPairTypeMLDSA87ECDSAP521.String(), "MLDSA87-ECDSA-P521-SHA512"},
-		{ChallengeTypeContextHashBLAKE3.String(), "context-hash-blake3"},
-		{ChallengeTypeContextHashSHA512.String(), "context-hash-sha512"},
+		{ChallengeTypeBLAKE3.String(), "BLAKE3"},
+		{ChallengeTypeHKDFSHA512.String(), "HKDF-SHA512"},
 		{MsgAuthCodeTypeHMACBLAKE3.String(), "HMAC-BLAKE3"},
 		{MsgAuthCodeTypeBLAKE3.String(), "BLAKE3"},
 		{MsgAuthCodeTypeHMACSHA512.String(), "HMAC-SHA512"},
@@ -204,7 +200,6 @@ func TestTypeStrings(t *testing.T) {
 		{SHA2_512_224.String(), "SHA-512/224"},
 		{SHA2_512_256.String(), "SHA-512/256"},
 		{KeyMakerTypeBlake3.String(), "BLAKE3"},
-		{ChallengeTypeContextHashBl3.String(), "context-hash-bl3"},
 		{MsgAuthCodeTypeHMACBlake3.String(), "HMAC-BLAKE3"},
 		{MsgAuthCodeTypeBlake3.String(), "BLAKE3"},
 	} {

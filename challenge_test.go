@@ -1,7 +1,5 @@
 package crop
 
-// Note: LLM-Generated.
-
 import (
 	"bytes"
 	"errors"
@@ -10,481 +8,449 @@ import (
 	"testing"
 )
 
-func TestChallengeType_IsValid(t *testing.T) {
+// TestKeyedChallenge_Mutual checks the exchange in which both sides prove, in
+// the order that protects the second side: a peer that has not proved itself
+// gets no response from it.
+func TestKeyedChallenge_Mutual(t *testing.T) {
 	t.Parallel()
 
-	if !ChallengeTypeContextHashBLAKE3.IsValid() {
-		t.Fatalf("expected ChallengeTypeContextHashBLAKE3 to be valid")
-	}
-	if !ChallengeTypeContextHashBl3.IsValid() {
-		t.Fatalf("expected the deprecated ChallengeTypeContextHashBl3 to be valid")
-	}
-	if ChallengeType("nope").IsValid() {
-		t.Fatalf("expected unknown challenge type to be invalid")
+	for _, ct := range allChallengeTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			secret := NewSecret(32)
+			a := newChallengeSide(t, ct, secret, "a", ProveFirst)
+			b := newChallengeSide(t, ct, secret, "b", ProveSecond)
+			challengeA, challengeB := a.GetChallenge(), b.GetChallenge()
+			if len(challengeA) != 32 || len(challengeB) != 32 || bytes.Equal(challengeA, challengeB) {
+				t.Fatalf("got challenges %x and %x, want two different ones of 32 bytes", challengeA, challengeB)
+			}
+
+			if response, err := b.MakeResponse("a", challengeA); !errors.Is(err, errChallengePeerFirst) || response != nil {
+				t.Fatalf("second side before its peer proved: got %x, %v, want errChallengePeerFirst", response, err)
+			}
+			responseA := mustRespond(t, a, "b", challengeB)
+			mustAccept(t, b, "a", responseA)
+			responseB := mustRespond(t, b, "a", challengeA)
+			mustAccept(t, a, "b", responseB)
+			if len(responseA) != 32 || len(responseB) != 32 || bytes.Equal(responseA, responseB) {
+				t.Fatalf("got responses %x and %x, want two different ones of 32 bytes", responseA, responseB)
+			}
+		})
 	}
 }
 
-// TestHashedContextChallenge_OldBLAKE3NameInteroperates checks that the
-// deprecated name of the BLAKE3 challenge, which ClassicV1 keeps, and its
-// current name are one algorithm: a challenge under either name accepts the
-// responses made under the other, so that peers can switch names one at a
-// time. Type returns the name a challenge was made with.
-func TestHashedContextChallenge_OldBLAKE3NameInteroperates(t *testing.T) {
+// TestKeyedChallenge_OneWay checks the exchange in which one side proves and
+// the other only checks, and that neither does the other's part.
+func TestKeyedChallenge_OneWay(t *testing.T) {
 	t.Parallel()
 
-	for _, names := range [][2]ChallengeType{
-		{ChallengeTypeContextHashBl3, ChallengeTypeContextHashBLAKE3},
-		{ChallengeTypeContextHashBLAKE3, ChallengeTypeContextHashBl3},
+	for _, ct := range allChallengeTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			secret := NewSecret(32)
+			prover := newChallengeSide(t, ct, secret, "prover", ProveOnly)
+			checker := newChallengeSide(t, ct, secret, "checker", CheckOnly)
+
+			if challenge := prover.GetChallenge(); challenge != nil {
+				t.Errorf("a side that only proves has the challenge %x, want none", challenge)
+			}
+			response := mustRespond(t, prover, "checker", checker.GetChallenge())
+			if err := prover.CheckResponse("checker", response); !errors.Is(err, errChallengeProveOnly) {
+				t.Errorf("CheckResponse of a side that only proves: got %v, want errChallengeProveOnly", err)
+			}
+			// The checker never proves: neither to a peer that has proved nothing,
+			// which could test guesses of the secret, nor to one that has.
+			refusesToProve := func(state string) {
+				if got, err := checker.MakeResponse("prover", NewSecret(32)); !errors.Is(err, errChallengeCheckOnly) || got != nil {
+					t.Errorf("MakeResponse of a side that only checks, %s its peer proved: got %x, %v, want errChallengeCheckOnly", state, got, err)
+				}
+			}
+			refusesToProve("before")
+			mustAccept(t, checker, "prover", response)
+			refusesToProve("after")
+		})
+	}
+}
+
+// TestKeyedChallenge_RefusesForgedResponses feeds a side the responses that an
+// attacker, or a peer that is set up wrongly, can get or make, and checks that
+// it accepts none of them, but still accepts its genuine peer afterwards.
+func TestKeyedChallenge_RefusesForgedResponses(t *testing.T) {
+	t.Parallel()
+
+	const ct = ChallengeTypeHKDFSHA512
+	secret := NewSecret(32)
+	genuine := ChallengeContext{Purpose: testPurpose, LocalID: "a", Order: ProveFirst}
+	otherPurpose := ChallengeContext{Purpose: "other", LocalID: "a", Order: ProveFirst}
+	// b also runs an exchange with m in the other order, in which m sends b
+	// its own challenge back.
+	reflected := ChallengeContext{Purpose: testPurpose, LocalID: "b", Order: ProveFirst}
+	earlier := mustRespond(t, newChallengeSideFor(t, ct, secret, genuine), "b", NewSecret(32))
+
+	for _, tc := range []struct {
+		name string
+		// ct, secret and ctx are those of the side that makes the response,
+		// madeFor is the remote ID that it is given.
+		ct      ChallengeType
+		secret  []byte
+		ctx     ChallengeContext
+		madeFor string
+		// claimed is whom the response is said to come from.
+		claimed string
+		// forge, if set, makes the attacker's response of the genuine one.
+		forge func(response, challenge []byte) []byte
+	}{
+		{"another secret", ct, NewSecret(32), genuine, "b", "a", nil},
+		{"another purpose", ct, secret, otherPurpose, "b", "a", nil},
+		{"another challenge type", ChallengeTypeBLAKE3, secret, genuine, "b", "a", nil},
+		// a proved itself to m, which passes the response on as its own, or as
+		// a's.
+		{"passed on as the attacker's", ct, secret, genuine, "m", "m", nil},
+		{"passed on as the peer's", ct, secret, genuine, "m", "a", nil},
+		{"made for this side, claimed by another", ct, secret, genuine, "b", "m", nil},
+		{"reflected", ct, secret, reflected, "m", "m", nil},
+		{"reflected, claimed by this side", ct, secret, reflected, "m", "b", nil},
+
+		{"to another challenge", ct, secret, genuine, "b", "a", func(_, _ []byte) []byte { return earlier }},
+		{"one bit flipped", ct, secret, genuine, "b", "a", func(response, _ []byte) []byte { return flipped(response, 31) }},
+		{"cut short", ct, secret, genuine, "b", "a", func(response, _ []byte) []byte { return response[:31] }},
+		{"one byte more", ct, secret, genuine, "b", "a", func(response, _ []byte) []byte { return append(response, 0) }},
+		{"none", ct, secret, genuine, "b", "a", func(_, _ []byte) []byte { return nil }},
+		{"zeros", ct, secret, genuine, "b", "a", func(_, _ []byte) []byte { return make([]byte, 32) }},
+		{"huge", ct, secret, genuine, "b", "a", func(_, _ []byte) []byte { return make([]byte, 1000) }},
+		{"the challenge itself", ct, secret, genuine, "b", "a", func(_, challenge []byte) []byte { return challenge }},
 	} {
-		requester, err := NewChallenge(names[0], "auth", "alice", "bob")
-		if err != nil {
-			t.Fatal(err)
-		}
-		responder, err := NewChallenge(names[1], "auth", "bob", "alice")
-		if err != nil {
-			t.Fatal(err)
-		}
-		response, err := responder.MakeResponse(requester.GetChallenge())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := requester.CheckResponse(response); err != nil {
-			t.Fatalf("%s rejects a response made under %s: %v", names[0], names[1], err)
-		}
-		if requester.Type() != names[0] || responder.Type() != names[1] {
-			t.Fatalf("Type() = %s and %s, want %s and %s", requester.Type(), responder.Type(), names[0], names[1])
-		}
-	}
-}
-
-func TestNewChallenge_InvalidType(t *testing.T) {
-	t.Parallel()
-
-	ch, err := NewChallenge(ChallengeType("invalid"), "p", "req", "res")
-	if err == nil {
-		t.Fatalf("expected error for invalid challenge type")
-	}
-	if ch != nil {
-		t.Fatalf("expected nil Challenge on invalid type")
-	}
-}
-
-func TestHashedContextChallenge_BasicFlow_Succeeds(t *testing.T) {
-	t.Parallel()
-
-	const (
-		purpose = "auth"
-		reqCtx  = "alice"
-		resCtx  = "bob"
-	)
-
-	// Requester constructs challenge
-	reqCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
-	if err != nil {
-		t.Fatalf("NewChallenge requester: %v", err)
-	}
-	hReq, ok := reqCh.(*HashedContextChallenge)
-	if !ok {
-		t.Fatalf("challenge is not *HashedContextChallenge")
-	}
-	if hReq.hash != BLAKE3 {
-		t.Fatalf("hash = %v, want BLAKE3", hReq.hash)
-	}
-	chal := hReq.GetChallenge()
-	if len(chal) != 32 {
-		t.Fatalf("GetChallenge len=%d, want 32", len(chal))
-	}
-
-	// Responder constructs with SWAPPED roles (this is required by the protocol)
-	resCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
-	if err != nil {
-		t.Fatalf("NewChallenge responder(swapped): %v", err)
-	}
-	hRes := resCh.(*HashedContextChallenge)
-
-	// Responder makes response to requester's challenge
-	resp, err := hRes.MakeResponse(chal)
-	if err != nil {
-		t.Fatalf("MakeResponse error: %v", err)
-	}
-	if len(resp) == 0 {
-		t.Fatalf("expected non-empty response")
-	}
-
-	// Requester checks the response
-	if err := hReq.CheckResponse(resp); err != nil {
-		t.Fatalf("CheckResponse failed: %v", err)
-	}
-}
-
-func TestHashedContextChallenge_BadResponse_Fails(t *testing.T) {
-	t.Parallel()
-
-	// Build proper requester/responder pair
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, "p", "req", "res")
-	hReq := reqCh.(*HashedContextChallenge)
-	resCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, "p", "res", "req")
-	hRes := resCh.(*HashedContextChallenge)
-
-	chal := hReq.GetChallenge()
-
-	// Make a valid response, then corrupt it.
-	resp, err := hRes.MakeResponse(chal)
-	if err != nil {
-		t.Fatalf("MakeResponse: %v", err)
-	}
-	respBad := append([]byte(nil), resp...)
-	respBad[0] ^= 0xFF
-
-	err = hReq.CheckResponse(respBad)
-	if err == nil {
-		t.Fatalf("expected error for corrupted response")
-	}
-	if !errors.Is(err, ErrChallengeFailed) {
-		t.Fatalf("expected ErrChallengeFailed, got %v", err)
-	}
-}
-
-func TestHashedContextChallenge_WrongChallengeBytes_Fails(t *testing.T) {
-	t.Parallel()
-
-	const (
-		purpose = "file-transfer"
-		reqCtx  = "carol"
-		resCtx  = "dave"
-	)
-
-	// Proper requester/responder pair (responder has swapped roles)
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
-	hReq := reqCh.(*HashedContextChallenge)
-	resCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
-	hRes := resCh.(*HashedContextChallenge)
-
-	chal := hReq.GetChallenge()
-
-	// Use a wrong challenge (one bit flipped)
-	wrong := append([]byte(nil), chal...)
-	wrong[len(wrong)-1] ^= 0x80
-
-	respWrong, err := hRes.MakeResponse(wrong)
-	if err != nil {
-		t.Fatalf("MakeResponse wrong: %v", err)
-	}
-
-	if err := hReq.CheckResponse(respWrong); err == nil {
-		t.Fatalf("expected CheckResponse to fail with wrong challenge bytes")
-	} else if !errors.Is(err, ErrChallengeFailed) {
-		t.Fatalf("expected ErrChallengeFailed, got %v", err)
-	}
-}
-
-func TestHashedContextChallenge_RolesMustBeSwappedForSuccess(t *testing.T) {
-	t.Parallel()
-
-	const (
-		purpose = "session"
-		reqCtx  = "initiator"
-		resCtx  = "responder"
-	)
-
-	// Requester's challenge object
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
-	hReq := reqCh.(*HashedContextChallenge)
-
-	// Responder mistakenly uses the SAME roles (not swapped) -> should FAIL
-	resChBad, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
-	hResBad := resChBad.(*HashedContextChallenge)
-
-	respBad, _ := hResBad.MakeResponse(hReq.GetChallenge())
-	if err := hReq.CheckResponse(respBad); err == nil {
-		t.Fatalf("expected CheckResponse to fail when responder does not swap roles")
-	}
-
-	// Responder uses swapped roles -> should SUCCEED
-	resChGood, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
-	hResGood := resChGood.(*HashedContextChallenge)
-
-	respGood, _ := hResGood.MakeResponse(hReq.GetChallenge())
-	if err := hReq.CheckResponse(respGood); err != nil {
-		t.Fatalf("expected CheckResponse to succeed when roles are swapped: %v", err)
-	}
-}
-
-func TestHashedContextChallenge_ResponseVariesWithInputs(t *testing.T) {
-	t.Parallel()
-
-	basePurpose := "purpose"
-	baseReq := "req"
-	baseRes := "res"
-
-	// Base pair
-	reqBase, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseReq, baseRes)
-	hReq := reqBase.(*HashedContextChallenge)
-	resBase, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseRes, baseReq)
-	hRes := resBase.(*HashedContextChallenge)
-
-	baseChal := hReq.GetChallenge()
-	baseResp, _ := hRes.MakeResponse(baseChal)
-
-	// Change purpose
-	resP, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose+"-x", baseRes, baseReq)
-	rP, _ := resP.(*HashedContextChallenge).MakeResponse(baseChal)
-
-	// Change requester (and thus responder in the swapped pair)
-	resR, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseRes, baseReq+"-x")
-	rR, _ := resR.(*HashedContextChallenge).MakeResponse(baseChal)
-
-	// Change responder (and thus requester in the swapped pair)
-	resS, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, basePurpose, baseRes+"-x", baseReq)
-	rS, _ := resS.(*HashedContextChallenge).MakeResponse(baseChal)
-
-	// Change challenge input
-	diffChal := append([]byte(nil), baseChal...)
-	diffChal[0] ^= 1
-	rC, _ := hRes.MakeResponse(diffChal)
-
-	if bytes.Equal(baseResp, rP) {
-		t.Fatalf("expected response to differ when purpose changes")
-	}
-	if bytes.Equal(baseResp, rR) {
-		t.Fatalf("expected response to differ when requester context changes")
-	}
-	if bytes.Equal(baseResp, rS) {
-		t.Fatalf("expected response to differ when responder context changes")
-	}
-	if bytes.Equal(baseResp, rC) {
-		t.Fatalf("expected response to differ when challenge input changes")
-	}
-}
-
-func TestHashedContextChallenge_ResponseMatchesIndependentComputation(t *testing.T) {
-	t.Parallel()
-
-	const (
-		purpose = "independent-check"
-		reqCtx  = "left"
-		resCtx  = "right"
-	)
-
-	// Requester and swapped responder
-	reqCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, reqCtx, resCtx)
-	hReq := reqCh.(*HashedContextChallenge)
-	resCh, _ := NewChallenge(ChallengeTypeContextHashBLAKE3, purpose, resCtx, reqCtx)
-	hRes := resCh.(*HashedContextChallenge)
-
-	chal := hReq.GetChallenge()
-
-	// Response produced by responder
-	resp1, err := hRes.MakeResponse(chal)
-	if err != nil {
-		t.Fatalf("MakeResponse: %v", err)
-	}
-
-	// Independent recomputation matching the requester's expected order:
-	// fixed string, purpose, requester, responder, challenge.
-	vh := NewValueHasher(BLAKE3.New())
-	vh.AddString("hashed context challenge")
-	vh.AddString(purpose)
-	vh.AddString(reqCtx)
-	vh.AddString(resCtx)
-	vh.Add(chal)
-	resp2 := vh.Sum(nil)
-
-	if !bytes.Equal(resp1, resp2) {
-		t.Fatalf("independent computation mismatch\n got: %x\nwant: %x", resp1, resp2)
-	}
-
-	// Ensure CheckResponse accepts the response.
-	if err := hReq.CheckResponse(resp1); err != nil {
-		t.Fatalf("CheckResponse failed for valid response: %v", err)
-	}
-}
-
-func TestHashedContextChallenge_TypeAndChallengeSize(t *testing.T) {
-	t.Parallel()
-
-	c, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "purpose", "a", "b")
-	if err != nil {
-		t.Fatalf("NewChallenge error: %v", err)
-	}
-	if c.Type() != ChallengeTypeContextHashBLAKE3 {
-		t.Fatalf("Type() = %q, want %q", c.Type(), ChallengeTypeContextHashBLAKE3)
-	}
-	if got := len(c.GetChallenge()); got != 32 {
-		t.Fatalf("challenge size = %d, want 32", got)
-	}
-}
-
-// TestHashedContextChallenge_SingleUse checks that a challenge accepts only
-// one response, so that an eavesdropped response cannot be replayed, and that
-// mutating the slice returned by GetChallenge does not change the challenge.
-func TestHashedContextChallenge_SingleUse(t *testing.T) {
-	t.Parallel()
-
-	reqCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "auth", "alice", "bob")
-	if err != nil {
-		t.Fatalf("NewChallenge requester: %v", err)
-	}
-	resCh, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "auth", "bob", "alice")
-	if err != nil {
-		t.Fatalf("NewChallenge responder: %v", err)
-	}
-
-	// Mutating a returned challenge must not change the challenge itself.
-	chal := reqCh.GetChallenge()
-	clear(reqCh.GetChallenge())
-	if got := reqCh.GetChallenge(); !bytes.Equal(got, chal) {
-		t.Fatalf("mutating a returned challenge changed the challenge\nbefore: %x\n after: %x", chal, got)
-	}
-
-	resp, err := resCh.MakeResponse(chal)
-	if err != nil {
-		t.Fatalf("MakeResponse error: %v", err)
-	}
-
-	// A wrong response does not use up the challenge.
-	if err := reqCh.CheckResponse([]byte("wrong")); !errors.Is(err, ErrChallengeFailed) {
-		t.Fatalf("CheckResponse(wrong): expected ErrChallengeFailed, got %v", err)
-	}
-	if err := reqCh.CheckResponse(resp); err != nil {
-		t.Fatalf("CheckResponse failed: %v", err)
-	}
-	// A replay of the valid response is rejected.
-	if err := reqCh.CheckResponse(resp); !errors.Is(err, ErrCannotReuse) {
-		t.Fatalf("replayed response: expected ErrCannotReuse, got %v", err)
-	}
-}
-
-// TestHashedContextChallenge_ZeroValue checks that a zero
-// HashedContextChallenge returns errors instead of panicking, and accepts no
-// response: its challenge, purpose and contexts are empty, so anyone can make
-// the response that a hash of them gives. The responses are checked in order
-// on one challenge.
-func TestHashedContextChallenge_ZeroValue(t *testing.T) {
-	t.Parallel()
-
-	var hcc HashedContextChallenge
-	if hcc.Type() != "" {
-		t.Errorf("Type = %q, want none", hcc.Type())
-	}
-	if challenge := hcc.GetChallenge(); len(challenge) != 0 {
-		t.Errorf("GetChallenge = %x, want none", challenge)
-	}
-	if _, err := hcc.MakeResponse(make([]byte, 32)); !errors.Is(err, errChallengeNotMade) {
-		t.Errorf("MakeResponse = %v, want errChallengeNotMade", err)
-	}
-
-	// What an attacker would send: nothing, and for each hash zeros of its
-	// size and the response to an empty challenge with an empty purpose and
-	// empty contexts.
-	hashes := []Hash{BLAKE3, SHA512}
-	responses := make([][]byte, 0, 2+2*len(hashes))
-	responses = append(responses, nil, []byte{})
-	for _, h := range hashes {
-		vh := NewValueHasher(h.New())
-		vh.AddString("hashed context challenge")
-		vh.AddString("")
-		vh.AddString("")
-		vh.AddString("")
-		vh.Add(nil)
-		responses = append(responses, make([]byte, h.New().Size()), vh.Sum(nil))
-	}
-	for _, response := range responses {
-		if err := hcc.CheckResponse(response); !errors.Is(err, errChallengeNotMade) {
-			t.Errorf("CheckResponse(%x) = %v, want errChallengeNotMade", response, err)
-		}
-	}
-}
-
-// TestNewChallenge_RejectsEqualContexts checks that the contexts must differ, as
-// the response to a challenge with equal contexts is the one its creator
-// expects, so it can be answered by sending it back to its creator.
-func TestNewChallenge_RejectsEqualContexts(t *testing.T) {
-	t.Parallel()
-
-	for _, ctx := range []string{"", "alice"} {
-		if c, err := NewChallenge(ChallengeTypeContextHashBLAKE3, "secret purpose", ctx, ctx); err == nil || c != nil {
-			t.Fatalf("NewChallenge with equal contexts %q = %v, %v; want nil, error", ctx, c, err)
-		}
-	}
-}
-
-// TestHashedContextChallenge_AllTypes checks the flow of every challenge type:
-// the response has the size of the type's hash, a wrong response fails without
-// using up the challenge, and the right one is accepted once.
-func TestHashedContextChallenge_AllTypes(t *testing.T) {
-	t.Parallel()
-
-	for _, v := range allChallengeTypes {
-		t.Run(string(v.ct), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if !v.ct.IsValid() {
-				t.Fatalf("IsValid() = false")
+			b := newChallengeSide(t, ct, secret, "b", ProveSecond)
+			challenge := b.GetChallenge()
+			response := mustRespond(t, newChallengeSideFor(t, tc.ct, tc.secret, tc.ctx), tc.madeFor, challenge)
+			if tc.forge != nil {
+				response = tc.forge(response, challenge)
 			}
-			requester, responder := newChallengePair(t, v.ct)
-			if requester.Type() != v.ct {
-				t.Fatalf("Type() = %q", requester.Type())
+			wantErr := ErrChallengeFailed
+			if tc.claimed == "b" {
+				wantErr = errChallengeOwnID
 			}
-			if got := len(requester.GetChallenge()); got != 32 {
-				t.Fatalf("challenge is %d bytes, want 32", got)
+			if err := b.CheckResponse(tc.claimed, response); !errors.Is(err, wantErr) {
+				t.Fatalf("got %v, want %v", err, wantErr)
 			}
-
-			response, err := responder.MakeResponse(requester.GetChallenge())
-			if err != nil {
-				t.Fatalf("MakeResponse: %v", err)
+			if proof, err := b.MakeResponse(tc.claimed, NewSecret(32)); !errors.Is(err, errChallengePeerFirst) || proof != nil {
+				t.Fatalf("proof for a peer that proved nothing: got %x, %v, want errChallengePeerFirst", proof, err)
 			}
-			if len(response) != v.responseSize {
-				t.Fatalf("response is %d bytes, want %d", len(response), v.responseSize)
-			}
-
-			wrong := bytes.Clone(response)
-			wrong[len(wrong)-1] ^= 1
-			if err := requester.CheckResponse(wrong); !errors.Is(err, ErrChallengeFailed) {
-				t.Fatalf("CheckResponse(wrong) = %v, want ErrChallengeFailed", err)
-			}
-			if err := requester.CheckResponse(response); err != nil {
-				t.Fatalf("CheckResponse: %v", err)
-			}
-			if err := requester.CheckResponse(response); !errors.Is(err, ErrCannotReuse) {
-				t.Fatalf("replayed response: %v, want ErrCannotReuse", err)
-			}
+			mustAccept(t, b, "a", mustRespond(t, newChallengeSideFor(t, ct, secret, genuine), "b", challenge))
 		})
 	}
 }
 
-// TestHashedContextChallenge_ConcurrentResponses checks that a challenge
-// accepts exactly one of many concurrent copies of the right response, and
-// rejects the others with ErrCannotReuse. Run with -race.
-func TestHashedContextChallenge_ConcurrentResponses(t *testing.T) {
+// TestKeyedChallenge_SeparatesIDs checks that a response binds each ID as a
+// field of its own. Joined, the IDs "ab" and "c" would equal "a" and "bc", and
+// a response that ab made for c would prove to bc that it comes from a.
+func TestKeyedChallenge_SeparatesIDs(t *testing.T) {
 	t.Parallel()
 
-	for _, v := range allChallengeTypes {
-		t.Run(string(v.ct), func(t *testing.T) {
+	secret := NewSecret(32)
+	bc := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "bc", CheckOnly)
+	ab := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "ab", ProveOnly)
+	if err := bc.CheckResponse("a", mustRespond(t, ab, "c", bc.GetChallenge())); !errors.Is(err, ErrChallengeFailed) {
+		t.Fatalf("response of ab for c, as one of a for bc: got %v, want ErrChallengeFailed", err)
+	}
+}
+
+// TestKeyedChallenge_OrdersMustPair checks that a response is accepted only
+// where the orders of the two sides are a pair, so that two sides that are set
+// up differently notice at once.
+func TestKeyedChallenge_OrdersMustPair(t *testing.T) {
+	t.Parallel()
+
+	secret := NewSecret(32)
+	pairs := map[ProofOrder]ProofOrder{ProveFirst: ProveSecond, ProveSecond: ProveFirst, ProveOnly: CheckOnly}
+	for prover, pair := range pairs {
+		for _, checker := range []ProofOrder{ProveFirst, ProveSecond, CheckOnly} {
+			a := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "a", prover)
+			b := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "b", checker)
+			if prover == ProveSecond {
+				// Let a's peer prove first.
+				first := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "b", ProveFirst)
+				mustAccept(t, a, "b", mustRespond(t, first, "a", a.GetChallenge()))
+			}
+			err := b.CheckResponse("a", mustRespond(t, a, "b", b.GetChallenge()))
+			if checker == pair && err != nil || checker != pair && !errors.Is(err, ErrChallengeFailed) {
+				t.Errorf("response of order %d, checked in order %d: got %v", prover, checker, err)
+			}
+		}
+	}
+}
+
+// TestKeyedChallenge_OnePeer checks that an exchange stays with the peer of its
+// first successful call. Otherwise a side could prove itself to one peer and
+// accept another holder of the secret, while the first peer believes that it
+// finished the exchange with this side.
+func TestKeyedChallenge_OnePeer(t *testing.T) {
+	t.Parallel()
+
+	const ct = ChallengeTypeHKDFSHA512
+	secret := NewSecret(32)
+
+	t.Run("proved to b, then checks m", func(t *testing.T) {
+		t.Parallel()
+
+		a := newChallengeSide(t, ct, secret, "a", ProveFirst)
+		challengeA := a.GetChallenge()
+		// b and m both know the secret, and a proves itself to b.
+		answer := func(id string) []byte {
+			peer := newChallengeSide(t, ct, secret, id, ProveSecond)
+			first := newChallengeSide(t, ct, secret, "a", ProveFirst)
+			mustAccept(t, peer, "a", mustRespond(t, first, id, peer.GetChallenge()))
+			return mustRespond(t, peer, "a", challengeA)
+		}
+		mustRespond(t, a, "b", NewSecret(32))
+		if err := a.CheckResponse("m", answer("m")); !errors.Is(err, errChallengeOtherID) {
+			t.Fatalf("response of m, after proving to b: got %v, want errChallengeOtherID", err)
+		}
+		mustAccept(t, a, "b", answer("b"))
+	})
+
+	t.Run("accepted m, then proves to b", func(t *testing.T) {
+		t.Parallel()
+
+		for _, order := range []ProofOrder{ProveFirst, ProveSecond} {
+			a := newChallengeSide(t, ct, secret, "a", order)
+			m := newChallengeSide(t, ct, secret, "m", order.peer())
+			if order == ProveFirst {
+				first := newChallengeSide(t, ct, secret, "a", ProveFirst)
+				mustAccept(t, m, "a", mustRespond(t, first, "m", m.GetChallenge()))
+			}
+			mustAccept(t, a, "m", mustRespond(t, m, "a", a.GetChallenge()))
+			if response, err := a.MakeResponse("b", NewSecret(32)); !errors.Is(err, errChallengeOtherID) || response != nil {
+				t.Errorf("order %d: response for b, after accepting m: got %x, %v, want errChallengeOtherID", order, response, err)
+			}
+			mustRespond(t, a, "m", NewSecret(32))
+		}
+	})
+}
+
+// TestKeyedChallenge_SingleUse checks that a challenge accepts one response and
+// makes one. A second side that is kept after its peer proved the secret would
+// otherwise prove it to whoever claims the peer's ID next.
+func TestKeyedChallenge_SingleUse(t *testing.T) {
+	t.Parallel()
+
+	secret := NewSecret(32)
+	a := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "a", ProveFirst)
+	b := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "b", ProveSecond)
+
+	response := mustRespond(t, a, "b", b.GetChallenge())
+	mustAccept(t, b, "a", response)
+	if err := b.CheckResponse("a", response); !errors.Is(err, ErrCannotReuse) {
+		t.Errorf("replayed response: got %v, want ErrCannotReuse", err)
+	}
+
+	mustRespond(t, b, "a", a.GetChallenge())
+	// Someone who knows no secret connects later and claims to be a.
+	for name, kc := range map[string]*KeyedChallenge{"a": a, "b": b} {
+		for _, remoteID := range []string{"a", "b", "m"} {
+			if got, err := kc.MakeResponse(remoteID, NewSecret(32)); !errors.Is(err, ErrCannotReuse) || got != nil {
+				t.Errorf("second response of %s, for %s: got %x, %v, want ErrCannotReuse", name, remoteID, got, err)
+			}
+		}
+	}
+}
+
+// TestKeyedChallenge_RefusesInput checks the arguments that no peer that
+// follows the protocol gives, and that refusing them uses nothing up and fixes
+// no peer, or a stranger could lock out the genuine one.
+func TestKeyedChallenge_RefusesInput(t *testing.T) {
+	t.Parallel()
+
+	secret := NewSecret(32)
+	a := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "a", ProveFirst)
+	b := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "b", ProveSecond)
+	challenge := bytes.Clone(b.GetChallenge())
+
+	for _, size := range []int{0, 1, 31, 33, 1000} {
+		if got, err := a.MakeResponse("m", make([]byte, size)); !errors.Is(err, ErrInvalidFormat) || got != nil {
+			t.Errorf("challenge of %d bytes: got %x, %v, want ErrInvalidFormat", size, got, err)
+		}
+	}
+	for remoteID, wantErr := range map[string]error{"": errChallengeRemoteID, "a": errChallengeOwnID} {
+		if got, err := a.MakeResponse(remoteID, challenge); !errors.Is(err, wantErr) || got != nil {
+			t.Errorf("MakeResponse for %q: got %x, %v, want %v", remoteID, got, err, wantErr)
+		}
+		if err := a.CheckResponse(remoteID, NewSecret(32)); !errors.Is(err, wantErr) {
+			t.Errorf("CheckResponse of %q: got %v, want %v", remoteID, err, wantErr)
+		}
+	}
+
+	// The challenge that GetChallenge returns is a copy: changing it changes
+	// nothing.
+	clear(b.GetChallenge())
+	mustAccept(t, b, "a", mustRespond(t, a, "b", challenge))
+}
+
+// TestNewKeyedChallenge_RefusesInput checks that the constructor names what is
+// missing, and returns no challenge.
+func TestNewKeyedChallenge_RefusesInput(t *testing.T) {
+	t.Parallel()
+
+	good := ChallengeContext{Purpose: testPurpose, LocalID: "a", Order: ProveFirst}
+
+	for _, tc := range []struct {
+		name    string
+		secret  []byte
+		ctx     ChallengeContext
+		wantErr error
+	}{
+		{"no secret", nil, good, ErrInvalidKeySize},
+		{"short secret", NewSecret(32)[:31], good, ErrInvalidKeySize},
+		{"cleared secret", make([]byte, 32), good, ErrZeroKey},
+		{"no purpose", NewSecret(32), ChallengeContext{LocalID: "a", Order: ProveFirst}, errChallengePurpose},
+		{"no local ID", NewSecret(32), ChallengeContext{Purpose: testPurpose, Order: ProveFirst}, errChallengeLocalID},
+		{"no order", NewSecret(32), ChallengeContext{Purpose: testPurpose, LocalID: "a"}, errChallengeOrder},
+		{"unknown order", NewSecret(32), ChallengeContext{Purpose: testPurpose, LocalID: "a", Order: 5}, errChallengeOrder},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			requester, responder := newChallengePair(t, v.ct)
-			response, err := responder.MakeResponse(requester.GetChallenge())
-			if err != nil {
-				t.Fatalf("MakeResponse: %v", err)
-			}
-
-			var accepted atomic.Int32
-			var wg sync.WaitGroup
-			for range 32 {
-				wg.Go(func() {
-					switch err := requester.CheckResponse(response); {
-					case err == nil:
-						accepted.Add(1)
-					case !errors.Is(err, ErrCannotReuse):
-						t.Errorf("CheckResponse: %v, want nil or ErrCannotReuse", err)
-					}
-				})
-			}
-			wg.Wait()
-			if n := accepted.Load(); n != 1 {
-				t.Fatalf("%d responses accepted, want exactly 1", n)
+			if kc, err := NewKeyedChallenge(ChallengeTypeHKDFSHA512, tc.secret, tc.ctx); !errors.Is(err, tc.wantErr) || kc != nil {
+				t.Fatalf("got %v, %v, want %v", kc, err, tc.wantErr)
 			}
 		})
 	}
+
+	if kc, err := NewKeyedChallenge("none", NewSecret(32), good); err == nil || kc != nil {
+		t.Errorf("unknown challenge type: got %v, %v, want an error", kc, err)
+	}
+}
+
+// TestChallengeType_UnknownHasNoPrimitives checks that a challenge type without
+// a case in primitives gets no algorithm and so no key maker. Otherwise a new
+// type that misses its case would derive with the algorithm of another, and its
+// vectors would pin that.
+func TestChallengeType_UnknownHasNoPrimitives(t *testing.T) {
+	t.Parallel()
+
+	kmt, h := ChallengeType("unknown").primitives()
+	if kmt != "" || h != "" {
+		t.Errorf("an unknown type uses %q and %q, want none", kmt, h)
+	}
+	if _, err := newKeyMaker(kmt, NewSecret(64)); err == nil {
+		t.Error("an unknown type gets a key maker")
+	}
+}
+
+// TestNewKeyedChallenge_CopiesSecret checks that a challenge neither changes
+// nor shares the caller's secret: a node makes a challenge for each connection
+// from the secret of its network, and may clear it at any time.
+func TestNewKeyedChallenge_CopiesSecret(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allChallengeTypes {
+		secret := NewSecret(32)
+		before := bytes.Clone(secret)
+		a := newChallengeSide(t, ct, secret, "a", ProveOnly)
+		b := newChallengeSide(t, ct, secret, "b", CheckOnly)
+		newChallengeSide(t, ct, secret, "c", CheckOnly).Burn()
+		if !bytes.Equal(secret, before) {
+			t.Errorf("%s: making and burning challenges changed the secret", ct)
+		}
+		clear(secret)
+		mustAccept(t, b, "a", mustRespond(t, a, "b", b.GetChallenge()))
+	}
+}
+
+// TestKeyedChallenge_Burn checks that a burned challenge fails every call with
+// ErrBurned, whatever its state, and that its derived key is wiped. A zero
+// KeyedChallenge fails alike.
+func TestKeyedChallenge_Burn(t *testing.T) {
+	t.Parallel()
+
+	challenges := map[string]*KeyedChallenge{"zero": {}}
+	for name, order := range map[string]ProofOrder{"first": ProveFirst, "second": ProveSecond, "prove only": ProveOnly, "check only": CheckOnly} {
+		kc := newChallengeSide(t, ChallengeTypeHKDFSHA512, NewSecret(32), "a", order)
+		if order == ProveFirst {
+			mustRespond(t, kc, "b", NewSecret(32))
+		}
+		key := keyMakerMaterial(t, kc.keys)
+		kc.Burn()
+		kc.Burn() // A second Burn changes nothing.
+		if !allZero(key) {
+			t.Errorf("%s: the derived key is not cleared: %x", name, key)
+		}
+		challenges[name] = kc
+	}
+
+	for name, kc := range challenges {
+		if challenge := kc.GetChallenge(); challenge != nil {
+			t.Errorf("%s: GetChallenge returns %x, want nil", name, challenge)
+		}
+		if response, err := kc.MakeResponse("b", NewSecret(32)); !errors.Is(err, ErrBurned) || response != nil {
+			t.Errorf("%s: MakeResponse: got %x, %v, want ErrBurned", name, response, err)
+		}
+		if err := kc.CheckResponse("b", NewSecret(32)); !errors.Is(err, ErrBurned) {
+			t.Errorf("%s: CheckResponse: got %v, want ErrBurned", name, err)
+		}
+	}
+}
+
+// TestKeyedChallenge_ClearsExpectedResponse checks that CheckResponse wipes the
+// response that it waits for, whether it refuses or accepts: until the peer has
+// sent it, whoever reads it can claim to be the peer.
+func TestKeyedChallenge_ClearsExpectedResponse(t *testing.T) {
+	t.Parallel()
+
+	secret := NewSecret(32)
+	a := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "a", ProveOnly)
+	b := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "b", CheckOnly)
+	var expected [][]byte
+	b.keys = keyKeepingKeyMaker{KeyMaker: b.keys, keys: &expected}
+
+	if err := b.CheckResponse("a", NewSecret(32)); !errors.Is(err, ErrChallengeFailed) {
+		t.Fatalf("wrong response: got %v, want ErrChallengeFailed", err)
+	}
+	mustAccept(t, b, "a", mustRespond(t, a, "b", b.GetChallenge()))
+	if !allCleared(expected, 2) {
+		t.Errorf("the expected responses are not cleared: %x", expected)
+	}
+}
+
+// TestKeyedChallenge_Concurrent checks that of many concurrent calls, exactly
+// one makes a response and one accepts one, and that Burn races none of them.
+func TestKeyedChallenge_Concurrent(t *testing.T) {
+	t.Parallel()
+
+	secret := NewSecret(32)
+	a := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "a", ProveOnly)
+	b := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "b", CheckOnly)
+	challenge := b.GetChallenge()
+	genuine := mustRespond(t, newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "a", ProveOnly), "b", challenge)
+
+	var made, accepted atomic.Int32
+	var calls sync.WaitGroup
+	for range 16 {
+		calls.Go(func() {
+			if response, err := a.MakeResponse("b", challenge); err == nil && bytes.Equal(response, genuine) {
+				made.Add(1)
+			}
+		})
+		calls.Go(func() {
+			if err := b.CheckResponse("a", genuine); err == nil {
+				accepted.Add(1)
+			}
+		})
+	}
+	calls.Wait()
+	if made.Load() != 1 || accepted.Load() != 1 {
+		t.Errorf("made %d responses and accepted %d, want one each", made.Load(), accepted.Load())
+	}
+
+	c := newChallengeSide(t, ChallengeTypeHKDFSHA512, secret, "c", ProveFirst)
+	calls.Go(func() { _, _ = c.MakeResponse("b", challenge) })
+	calls.Go(func() { _ = c.CheckResponse("b", genuine) })
+	calls.Go(func() { _ = c.GetChallenge() })
+	calls.Go(c.Burn)
+	calls.Wait()
 }
