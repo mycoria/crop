@@ -47,9 +47,10 @@ var Default = ClassicV1
 //     on devices without AES instructions, but not FIPS 140-approved.
 //
 // Its post-quantum parts are NIST category 3. Its key exchange combines the
-// two secrets with Go's HPKE hybrid KEM, not with ETSI's CatKDF, its one
-// deviation from ETSI (see the README). The allow list allows it by default.
-// Its algorithms never change: a new set of algorithms is a new suite version.
+// two secrets with Go's HPKE hybrid KEM, not with a combiner of ETSI TS 103
+// 744, so it does not conform to that specification (see the README). The
+// allow list allows it by default. Its algorithms never change: a new set of
+// algorithms is a new suite version.
 var LiteV1 = Suite{
 	keyExchange: KeyExchangeTypeMLKEM768X25519,
 	keyMaker:    KeyMakerTypeHKDFSHA512,
@@ -74,9 +75,9 @@ var LiteV1 = Suite{
 // Its weakest part is the classical half of the key exchange: P-384 gives
 // about 192 bits, as Go's standard library pairs ML-KEM-1024 with no stronger
 // curve. Like LiteV1, it combines the key exchange's secrets with Go's HPKE
-// hybrid KEM, not with ETSI's CatKDF (see the README). The allow list allows
-// it by default. Its algorithms never change: a new set of algorithms is a new
-// suite version.
+// hybrid KEM, not with a combiner of ETSI TS 103 744 (see the README). The
+// allow list allows it by default. Its algorithms never change: a new set of
+// algorithms is a new suite version.
 var SolidV1 = Suite{
 	keyExchange: KeyExchangeTypeMLKEM1024P384,
 	keyMaker:    KeyMakerTypeHKDFSHA512,

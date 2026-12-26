@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 259 108" width="259" height="108" role="img" aria-label="crop">
+  <path fill="#eef1f6" d="M 55.21 55.21 A 30 30 0 1 1 55.21 12.79 L 48.5 19.5 A 20.5 20.5 0 1 0 48.5 48.5 Z"/>
+  <path fill="#eef1f6" d="M 70 4 h 9.5 v 60 h -9.5 ZM 70 34 A 30 30 0 0 1 111.24 6.18 L 107.68 14.99 A 20.5 20.5 0 0 0 79.5 34 Z"/>
+  <path fill="#eef1f6" d="M 121 4 h 18 v 6.65 h -11.35 v 11.35 h -6.65 ZM 181 4 v 18 h -6.65 v -11.35 h -11.35 v -6.65 ZM 181 64 h -18 v -6.65 h 11.35 v -11.35 h 6.65 ZM 121 64 v -18 h 6.65 v 11.35 h 11.35 v 6.65 Z"/>
+  <path fill="#eef1f6" d="M 195 4 h 9.5 v 60 h -9.5 ZM 195 34 a 30 30 0 1 1 60 0 a 30 30 0 1 1 -60 0 Z M 204.5 34 a 20.5 20.5 0 1 0 41 0 a 20.5 20.5 0 1 0 -41 0 Z"/>
+  <path fill="#e6be4a" d="M 139 22 h 24 v 24 h -24 Z"/>
+  <path fill="#e6be4a" d="M 195 67 h 9.5 V 94 L 195 104 Z"/>
+</svg>
