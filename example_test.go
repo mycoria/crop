@@ -127,7 +127,7 @@ func ExampleNewKeyPair() {
 // A private key is saved and loaded back. Burn each stored key once its key is
 // encoded or loaded, so that the private key does not stay in memory.
 func ExampleStoredKey_Burn() {
-	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	signer, err := crop.SolidV1.NewKeyPair()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func ExampleStoredKey_Burn() {
 // Key and NewStoredKey copy the key: clear each copy, and burn each stored
 // key, once the key is used.
 func ExampleNewStoredKey() {
-	signer, err := crop.NewKeyPair(crop.ClassicV1.KeyPairType())
+	signer, err := crop.SolidV1.NewKeyPair()
 	if err != nil {
 		log.Fatal(err)
 	}
