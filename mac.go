@@ -471,6 +471,9 @@ func (hbm *HashBasedMAC) Verify(context string, data []byte, mac []byte) error {
 	// Extract sequence number (validated after MAC verification). Uvarint
 	// returns 0 bytes read for a MAC that ends within the number, and fewer
 	// than 0 for a number above 64 bits; it accepts overlong encodings.
+	// Refuse such a size here, as it is no index into the MAC: the check for
+	// overlong encodings refuses it too, as PutUvarint writes a byte at
+	// least, but the slices below must not rest on that.
 	seqNum, seqSize := binary.Uvarint(mac)
 	if seqSize <= 0 {
 		return fmt.Errorf("%w: too short", ErrAuthCodeInvalid)

@@ -29,6 +29,48 @@ func TestStoredKey_IsTypeAndFindStoredKeyType(t *testing.T) {
 	}
 }
 
+// TestStoredKey_TypeNameOtherLetters checks that a type name matches in
+// either case of the letters A to Z and with no other letter in the place of
+// one: Unicode folds the long s (U+017F) to s and the Kelvin sign (U+212A) to
+// k, with which a stored key would load as a key of a type under a name that
+// a program comparing bytes does not find the type in.
+func TestStoredKey_TypeNameOtherLetters(t *testing.T) {
+	t.Parallel()
+
+	folding := strings.NewReplacer("S", "\u017f", "s", "\u017f", "K", "\u212a", "k", "\u212a")
+	for _, kpt := range AllKeyPairTypes() {
+		exported, err := mustNewKeyPair(t, kpt).ToPublic().Export()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{strings.ToLower(string(kpt)), strings.ToUpper(string(kpt))} {
+			if kp, err := LoadKeyPair(NewStoredKey(name, false, exported.Key())); err != nil || kp.Type() != kpt {
+				t.Errorf("%q: LoadKeyPair = %v, want a key pair of type %s", name, err, kpt)
+			}
+		}
+		other := folding.Replace(string(kpt))
+		if other == string(kpt) {
+			continue // A name without s or k.
+		}
+		stored := NewStoredKey(other, false, exported.Key())
+		if stored.IsType(string(kpt)) {
+			t.Errorf("%q is taken for the type %s", other, kpt)
+		}
+		if found, ok := FindStoredKeyType(stored, AllKeyPairTypes()); ok {
+			t.Errorf("%q is found as the type %s", other, found)
+		}
+		if kp, err := LoadKeyPair(stored); !errors.Is(err, ErrInvalidKeyPairType) || kp != nil {
+			t.Errorf("%q: LoadKeyPair = %v, %v; want nil, ErrInvalidKeyPairType", other, kp, err)
+		}
+	}
+
+	for _, names := range [][2]string{{"key", "\u212aey"}, {"sign", "\u017fign"}, {"\u00e9", "\u00c9"}, {"ab", "a"}, {"a", "ab"}} {
+		if NewStoredKey(names[1], false, nil).IsType(names[0]) {
+			t.Errorf("%q is taken for the type %q", names[1], names[0])
+		}
+	}
+}
+
 func TestStoredKey_JSONRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -262,6 +304,41 @@ func TestStoredKey_EncodedInValue(t *testing.T) {
 				t.Errorf("a burned stored key encodes as %x, %v; want ErrBurned", data, err)
 			}
 		})
+	}
+}
+
+// TestStoredKey_DecodeKeepsPreviousKey checks that decoding into a stored key
+// leaves the key that it replaces as it is, in memory and for a copy made
+// before, and that Burn of that copy clears it and leaves the decoded key: a
+// program that decodes private keys into one stored key clears the earlier
+// ones only this way.
+func TestStoredKey_DecodeKeepsPreviousKey(t *testing.T) {
+	t.Parallel()
+
+	previous, next := []byte("the previous key"), []byte("the next key")
+	for name, tc := range map[string]struct {
+		encode func(*StoredKey) ([]byte, error)
+		decode func(*StoredKey, []byte) error
+	}{
+		"cbor": {(*StoredKey).Bytes, (*StoredKey).UnmarshalCBOR},
+		"json": {(*StoredKey).JSON, (*StoredKey).UnmarshalJSON},
+	} {
+		data, err := tc.encode(NewStoredKey("Ed25519", true, next))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := NewStoredKey("Ed25519", true, previous)
+		held, before := *stored.secret.key, *stored
+		if err := tc.decode(stored, data); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(held, previous) || !bytes.Equal(before.Key(), previous) {
+			t.Errorf("%s: decoding cleared the previous key, which a copy still holds", name)
+		}
+		before.Burn()
+		if !allZero(held) || !bytes.Equal(stored.Key(), next) {
+			t.Errorf("%s: after Burn of the copy, previous key cleared: %t, decoded key %q", name, allZero(held), stored.Key())
+		}
 	}
 }
 

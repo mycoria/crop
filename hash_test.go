@@ -448,6 +448,34 @@ func TestNewValueHasher_WithInvalidAlgo_PanicsOnUse(t *testing.T) {
 	vh.Add([]byte("data"))
 }
 
+// TestValueHasher_ZeroValuePanics checks that a zero ValueHasher, which has
+// no hash, panics in every method that hashes, as its doc comment says, so
+// that none returns a hash of nothing.
+func TestValueHasher_ZeroValuePanics(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		use  func(vh *ValueHasher)
+	}{
+		{"Add", func(vh *ValueHasher) { vh.Add([]byte("data")) }},
+		{"AddString", func(vh *ValueHasher) { vh.AddString("data") }},
+		{"AddUint", func(vh *ValueHasher) { vh.AddUint(1) }},
+		{"Sum", func(vh *ValueHasher) { vh.Sum(nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected a zero ValueHasher to panic")
+				}
+			}()
+			tc.use(&ValueHasher{})
+		})
+	}
+}
+
 // flakyHash is a hash.Hash whose writes fail once okWrites writes succeeded.
 type flakyHash struct {
 	hash.Hash

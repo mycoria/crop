@@ -11,6 +11,7 @@ import (
 	"errors"
 	"math/big"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -270,6 +271,29 @@ func TestCompositeKeyPair_LoadRejectsInvalidKeys(t *testing.T) {
 	} {
 		if _, err := LoadKeyPair(stored); err != nil {
 			t.Errorf("%s: valid key does not load: %v", stored.Type, err)
+		}
+	}
+}
+
+// TestCompositeKeyPair_P521Template checks that LoadKeyPair refuses a P-521
+// private key with any byte of its ECPrivateKey template changed, and as not
+// that encoding, so that each key has one encoding by the template's own
+// check, not only because the scalar that such a key leaves has the wrong
+// size.
+func TestCompositeKeyPair_P521Template(t *testing.T) {
+	t.Parallel()
+
+	priv := compositeKeysOf(t, mustNewKeyPair(t, KeyPairTypeMLDSA87ECDSAP521)).secrets.privKey
+	prefix, suffix := len(ecPrivateKeyPrefix), len(ecPrivateKeySuffix)
+	for i := mldsa.PrivateKeySize; i < len(priv); i++ {
+		if i >= mldsa.PrivateKeySize+prefix && i < len(priv)-suffix {
+			continue // The scalar.
+		}
+		key := bytes.Clone(priv)
+		key[i] ^= 1
+		kp, err := LoadKeyPair(NewStoredKey(string(KeyPairTypeMLDSA87ECDSAP521), true, key))
+		if !errors.Is(err, ErrInvalidFormat) || kp != nil || !strings.Contains(err.Error(), "ECPrivateKey") {
+			t.Errorf("template byte %d changed: LoadKeyPair = %v, %v; want nil and the template's error", i-mldsa.PrivateKeySize, kp, err)
 		}
 	}
 }

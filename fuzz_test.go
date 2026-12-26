@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fxamacker/cbor/v2"
 )
@@ -167,6 +168,33 @@ func FuzzLoadKeyFromJSON(f *testing.F) {
 		err = json.Unmarshal(data, &plain)
 		if err != nil || plain.Type != loaded.Type || plain.IsPrivate != loaded.IsPrivate || !bytes.Equal(plain.Key, loaded.Key()) {
 			t.Fatalf("encoding/json decodes %q as %q, %v; want the loader's %q", data, newStoredKey(plain.Type, plain.IsPrivate, plain.Key).Text(), err, loaded.Text())
+		}
+	})
+}
+
+// FuzzStoredKeyType checks that a stored key's type name, which comes from
+// storage, is taken for a type exactly if it is that type's name in either
+// case of the letters A to Z: a name with any other byte, such as a letter
+// that Unicode folds to one of them, is no type.
+func FuzzStoredKeyType(f *testing.F) {
+	for _, kpt := range AllKeyPairTypes() {
+		f.Add(string(kpt))
+		f.Add(strings.ToLower(string(kpt)))
+		f.Add(strings.ReplaceAll(string(kpt), "S", "\u017f"))
+	}
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, name string) {
+		// Unicode's case folding is that of A to Z for two ASCII names.
+		ascii := !slices.ContainsFunc([]byte(name), func(c byte) bool { return c >= utf8.RuneSelf })
+		stored := NewStoredKey(name, false, nil)
+		for _, kpt := range AllKeyPairTypes() {
+			want := ascii && strings.EqualFold(name, string(kpt))
+			found, ok := FindStoredKeyType(stored, []KeyPairType{kpt})
+			if stored.IsType(string(kpt)) != want || ok != want || ok && found != kpt {
+				t.Fatalf("type name %q: IsType(%s) = %t, FindStoredKeyType = %q, %t; want %t",
+					name, kpt, stored.IsType(string(kpt)), found, ok, want)
+			}
 		}
 	})
 }

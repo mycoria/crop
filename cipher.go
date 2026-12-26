@@ -835,6 +835,10 @@ func (s *sessionCipher) Open(dst, sealed, additionalData []byte) ([]byte, uint64
 	// The check above leaves at least Overhead bytes, more than the 4 that
 	// Uint32 reads.
 	seq := restoreSeq(s.openHighest, binary.BigEndian.Uint32(sealed))
+	// No message has the sequence number 0: Seal counts from 1. Its key
+	// period would be the last one, as 0 − 1 wraps, which openKeyOf refuses
+	// for as long as restoreSeq can return 0, below 2³¹ messages. Refuse it
+	// by name, so that this does not rest on how the key periods are numbered.
 	if seq == 0 {
 		return nil, 0, errOpenSeqZero
 	}

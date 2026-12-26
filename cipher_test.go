@@ -533,6 +533,88 @@ func TestSessionCipher_KeyPeriods(t *testing.T) {
 	}
 }
 
+// TestSessionCipher_SequenceNumberZero checks that Open refuses a message
+// with the sequence number 0, which Seal gives to no message, for that
+// reason and before it looks for a key: the key period of 0 is the last one,
+// as the number before 0 wraps.
+func TestSessionCipher_SequenceNumberZero(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		for _, strict := range []bool{false, true} {
+			t.Run(cipherTestCase(ct, strict), func(t *testing.T) {
+				t.Parallel()
+
+				a, b := newSessionPair(t, ct, strict)
+				for name, pair := range map[string][2]SessionCipher{"a to b": {a, b}, "b to a": {b, a}} {
+					sealed, _, err := pair[0].Seal(nil, []byte("m"), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					clear(sealed[:SessionSeqSize])
+					if _, _, err := pair[1].Open(nil, sealed, nil); !errors.Is(err, errOpenSeqZero) {
+						t.Errorf("%s: got %v, want %v", name, err, errOpenSeqZero)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestSessionCipher_ReplacedKeysBurned checks that a session burns a key once
+// a change of key periods replaces it, so that a later compromise does not
+// reveal the messages under it: Seal the key that it sealed with, and Open the
+// previous key that a loose session still holds for late messages, when the
+// next change comes before the replay window has passed that key.
+func TestSessionCipher_ReplacedKeysBurned(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		t.Run(ct.String(), func(t *testing.T) {
+			t.Parallel()
+
+			a, b := newSessionPair(t, ct, false)
+			sa, sb := a.(*sessionCipher), b.(*sessionCipher)
+			seal := func(seq uint64) []byte {
+				setNextSealSeq(t, a, seq)
+				sealed, _, err := a.Seal(nil, []byte("m"), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return sealed
+			}
+			open := func(sealed []byte) {
+				if _, _, err := b.Open(nil, sealed, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			burned := func(key *sessionKey) bool {
+				return key.aead == nil && allZero(key.iv[:])
+			}
+
+			// The last message of key period 0, and the first ones of the
+			// key periods 1 and 2.
+			sealKey := sa.sealKey
+			last0, first1 := seal(sa.periodStart(1)-1), seal(sa.periodStart(1))
+			if sa.sealKey.period != 1 || !burned(sealKey) {
+				t.Fatalf("sealing in key period %d, key of period 0 burned: %t", sa.sealKey.period, burned(sealKey))
+			}
+			first2 := seal(sa.periodStart(2))
+
+			openKey := sb.openKey
+			open(last0)
+			open(first1)
+			if sb.openPrev != openKey || burned(openKey) {
+				t.Fatal("test setup: the receiver must still hold the key of key period 0")
+			}
+			open(first2)
+			if sb.openKey.period != 2 || !burned(openKey) {
+				t.Fatalf("opening in key period %d, key of period 0 burned: %t", sb.openKey.period, burned(openKey))
+			}
+		})
+	}
+}
+
 // TestSessionCipher_PreviousKeyBurned checks that the receiver keeps the
 // previous key period's key only while its replay check can still accept a
 // message under it, and then burns it, so that a later compromise does not
@@ -880,6 +962,38 @@ func TestCipher_DerivationFailures(t *testing.T) {
 	}
 }
 
+// TestSessionCipher_ClearsChainKeys checks that the chain keys derived for a
+// session are cleared in the slices that the key maker returned: once the
+// cipher has derived its first keys from them, and when no cipher is made, as
+// the other chain key cannot be derived or holds only zeros.
+func TestSessionCipher_ClearsChainKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, ct := range allCipherTypes {
+		for name, tc := range map[string]struct {
+			failParty, zeroParty string
+			keys                 int
+			want                 error
+		}{
+			"cipher made":            {"", "", 2, nil},
+			"failing open chain key": {ct.String() + " session b", "", 1, ErrBurned},
+			"zero seal chain key":    {"", ct.String() + " session a", 2, ErrZeroKey},
+		} {
+			var keys [][]byte
+			km := keyKeepingKeyMaker{
+				KeyMaker: partyFailingKeyMaker{KeyMaker: newTestKeyMaker(t, KeyMakerTypeHKDFSHA512), failParty: tc.failParty, zeroParty: tc.zeroParty},
+				keys:     &keys,
+			}
+			if _, err := NewSessionCipher(ct, km, "ctx", "a", "b", false); !errors.Is(err, tc.want) {
+				t.Fatalf("%s, %s: got %v, want %v", ct, name, err, tc.want)
+			}
+			if !allCleared(keys, tc.keys) {
+				t.Errorf("%s, %s: %d chain keys derived, want %d, all cleared", ct, name, len(keys), tc.keys)
+			}
+		}
+	}
+}
+
 // TestSessionCipher_AllowListChange checks that a session made while its key
 // maker type was allowed keeps changing key periods after the allow list drops
 // that type, as every object made before a change keeps working, while a new
@@ -1075,6 +1189,63 @@ func TestRestoreSeq(t *testing.T) {
 		if got := restoreSeq(tc.highest, tc.low); got != tc.want {
 			t.Errorf("restoreSeq(%#x, %#x) = %#x, want %#x", tc.highest, tc.low, got, tc.want)
 		}
+	}
+}
+
+// TestRestoreSeq_Closest checks restoreSeq against what it promises, around
+// every edge of its range: the number it returns has the given low 32 bits,
+// and no other number with these bits is closer to the one after highest; of
+// two that are half a window away, it is the higher one, as in RFC 9000, A.3.
+// A number that is 2³² off opens no genuine message.
+func TestRestoreSeq_Closest(t *testing.T) {
+	t.Parallel()
+
+	const window, halfWindow = 1 << 32, 1 << 31
+	distance := func(a, b uint64) uint64 {
+		return max(a, b) - min(a, b)
+	}
+	// near returns the numbers up to 3 from n that the range holds.
+	near := func(n uint64) []uint64 {
+		var numbers []uint64
+		for d := range uint64(4) {
+			if n >= d {
+				numbers = append(numbers, n-d)
+			}
+			if d > 0 && n <= math.MaxUint64-d {
+				numbers = append(numbers, n+d)
+			}
+		}
+		return numbers
+	}
+
+	var checked int
+	for _, edge := range []uint64{0, halfWindow, window, window + halfWindow, 2 * window, 1 << 40, 1 << 63, math.MaxUint64 - window, math.MaxUint64 - halfWindow, math.MaxUint64} {
+		for _, highest := range near(edge) {
+			next := highest
+			if next < math.MaxUint64 {
+				next++
+			}
+			// Low bits around those of the next number, around half a
+			// window from them, and around both ends of the 32 bits.
+			for _, anchor := range []uint64{next, next + halfWindow, 0, window - 1} {
+				for _, n := range near(anchor & (window - 1)) {
+					low := uint32(n & (window - 1))
+					got := restoreSeq(highest, low)
+					d := distance(got, next)
+					switch {
+					case got&(window-1) != uint64(low):
+						t.Fatalf("restoreSeq(%#x, %#x) = %#x, with other low bits", highest, low, got)
+					case got >= window && distance(got-window, next) < d,
+						got <= math.MaxUint64-window && distance(got+window, next) <= d:
+						t.Fatalf("restoreSeq(%#x, %#x) = %#x, which is not the closest to %#x, or the lower of two", highest, low, got, next)
+					}
+					checked++
+				}
+			}
+		}
+	}
+	if checked < 1000 {
+		t.Fatalf("checked %d inputs only", checked)
 	}
 }
 
@@ -2023,6 +2194,44 @@ func TestStorageCipher_ReaderClears(t *testing.T) {
 		}
 		if !allZero(r.(*storageReader).secrets.plaintext[:storageChunkSize]) {
 			t.Errorf("%s: the reader kept plaintext", name)
+		}
+	}
+}
+
+// TestStorageCipher_ReadAtClears checks that ReadAt of a stream that is not
+// compressed clears the buffer that it opens chunks in, of which the caller
+// gets only what it asked for, when it returns the data and when a chunk does
+// not open.
+func TestStorageCipher_ReadAtClears(t *testing.T) {
+	t.Parallel()
+
+	sc := newStorageCipher(t, CipherTypeChaCha20Poly1305)
+	data := storagePlaintext(2*storageChunkSize + 1)
+	sealed, err := sc.Seal(data, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		sealed []byte
+		want   error
+	}{
+		"to the end": {sealed, nil},
+		// NewReaderAt opens the first and the last chunk: change the one
+		// between them.
+		"to a changed chunk": {flipped(sealed, storageBlockSize+storageBlockSize/2), ErrDecryptionFailed},
+	} {
+		ra, err := sc.NewReaderAt(bytes.NewReader(tc.sealed), int64(len(tc.sealed)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := ra.(*storageReaderAt).stream
+		opened := &recordingAEAD{AEAD: stream.aead}
+		stream.aead = opened
+		if _, err := ra.ReadAt(make([]byte, len(data)), 0); !errors.Is(err, tc.want) {
+			t.Fatalf("%s: ReadAt: %v, want %v", name, err, tc.want)
+		}
+		if !opened.cleared(t) {
+			t.Errorf("%s: ReadAt keeps the plaintext of a chunk", name)
 		}
 	}
 }

@@ -350,6 +350,54 @@ func (km partyFailingKeyMaker) takeSessionChains(chains ...sessionChain) error {
 
 func (partyFailingKeyMaker) isTestKeyMaker() {}
 
+// keyKeepingKeyMaker is a KeyMaker that keeps every key that the embedded
+// KeyMaker derived through it, as a key maker of a caller's can, so that a
+// test can check that whoever asked for the keys cleared them.
+type keyKeepingKeyMaker struct {
+	KeyMaker
+
+	keys *[][]byte
+}
+
+func (km keyKeepingKeyMaker) DeriveKey(keyContext, keyParty string, keyLength int) ([]byte, error) {
+	key, err := km.KeyMaker.DeriveKey(keyContext, keyParty, keyLength)
+	if err == nil {
+		*km.keys = append(*km.keys, key)
+	}
+	return key, err
+}
+
+// takeSessionChains takes the chains from the embedded key maker, which must
+// be crop's or wrap one, so that session ciphers accept the wrapper.
+func (km keyKeepingKeyMaker) takeSessionChains(chains ...sessionChain) error {
+	return km.KeyMaker.(sessionRegistry).takeSessionChains(chains...)
+}
+
+func (keyKeepingKeyMaker) isTestKeyMaker() {}
+
+// allCleared returns whether there are want keys and each holds only zeros.
+func allCleared(keys [][]byte, want int) bool {
+	return len(keys) == want && !slices.ContainsFunc(keys, func(key []byte) bool { return !allZero(key) })
+}
+
+// x25519LowOrderPoints returns the encodings below 2²⁵⁵ of the points of low
+// order on Curve25519 and its twist, for each of which X25519 gives a shared
+// secret of all zeros with every private key: 0, 1, the two of order 8,
+// p − 1, and p and p + 1, which are 0 and 1 again.
+func x25519LowOrderPoints(tb testing.TB) map[string][]byte {
+	tb.Helper()
+
+	return map[string][]byte{
+		"0":              make([]byte, 32),
+		"1":              mustHex(tb, "0100000000000000000000000000000000000000000000000000000000000000"),
+		"first order 8":  mustHex(tb, "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+		"second order 8": mustHex(tb, "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+		"p-1":            mustHex(tb, "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+		"p":              mustHex(tb, "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+		"p+1":            mustHex(tb, "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+	}
+}
+
 // flipped returns a copy of b with the lowest bit of b[i] flipped.
 func flipped(b []byte, i int) []byte {
 	b = slices.Clone(b)

@@ -13,6 +13,7 @@ import (
 	mathRand "math/rand"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,6 +498,33 @@ func TestAuthCode_RejectsNonCanonicalSequence(t *testing.T) {
 	}
 }
 
+// TestAuthCode_RejectsUnreadableSequence checks that Verify refuses a MAC
+// whose sequence number cannot be read, as too short and before the number's
+// size is used: no MAC, a MAC that ends within the number, and one whose
+// number is above 64 bits, for which the size read is no index into the MAC.
+func TestAuthCode_RejectsUnreadableSequence(t *testing.T) {
+	t.Parallel()
+
+	// More bytes than a nonce and the longest checksum take, so that only the
+	// number is wrong.
+	rest := make([]byte, 128)
+	for _, act := range allAuthCodeTypes {
+		_, verifier := newMACPair(t, act, NewLooseSequenceChecker(), NewLooseSequenceChecker())
+		for name, mac := range map[string][]byte{
+			"no MAC":                 nil,
+			"one byte of a number":   {0x80},
+			"nine bytes of a number": bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64-1),
+			"number above 64 bits":   slices.Concat(bytes.Repeat([]byte{0xFF}, binary.MaxVarintLen64), rest),
+			"number of 11 bytes":     slices.Concat(bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64), []byte{0x01}, rest),
+		} {
+			err := verifier.Verify("ctx", []byte("data"), mac)
+			if !errors.Is(err, ErrAuthCodeInvalid) || !strings.Contains(err.Error(), "too short") {
+				t.Errorf("%s, %s: got %v, want ErrAuthCodeInvalid as too short", act, name, err)
+			}
+		}
+	}
+}
+
 // fixedSequenceChecker always uses the same sequence number and accepts everything.
 type fixedSequenceChecker uint64
 
@@ -689,6 +717,37 @@ func TestNewAuthCodeHandlerFromKeyMaker_DeriveErrors(t *testing.T) {
 			failing := partyFailingKeyMaker{KeyMaker: km, failParty: failParty}
 			if handler, err := NewAuthCodeHandlerFromKeyMaker(act, failing, "ctx", "alice", "bob", NewLooseSequenceChecker()); !errors.Is(err, ErrBurned) || handler != nil {
 				t.Fatalf("%s: failed key for %q: expected ErrBurned and no handler, got %v, %v", act, failParty, handler, err)
+			}
+		}
+	}
+}
+
+// TestNewAuthCodeHandlerFromKeyMaker_ClearsKeys checks that the keys derived
+// for a handler are cleared in the slices that the key maker returned: once
+// the handler is keyed, which copies them, and when the second key cannot be
+// derived.
+func TestNewAuthCodeHandlerFromKeyMaker_ClearsKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, act := range allAuthCodeTypes {
+		for name, tc := range map[string]struct {
+			failParty string
+			keys      int
+			want      error
+		}{
+			"handler made":       {"", 2, nil},
+			"failing verify key": {typedParties[act][1], 1, ErrBurned},
+		} {
+			var keys [][]byte
+			km := keyKeepingKeyMaker{
+				KeyMaker: partyFailingKeyMaker{KeyMaker: newTestKeyMaker(t, KeyMakerTypeBLAKE3), failParty: tc.failParty},
+				keys:     &keys,
+			}
+			if _, err := NewAuthCodeHandlerFromKeyMaker(act, km, "ctx", "alice", "bob", NewLooseSequenceChecker()); !errors.Is(err, tc.want) {
+				t.Fatalf("%s, %s: got %v, want %v", act, name, err, tc.want)
+			}
+			if !allCleared(keys, tc.keys) {
+				t.Errorf("%s, %s: %d keys derived, want %d, all cleared", act, name, len(keys), tc.keys)
 			}
 		}
 	}

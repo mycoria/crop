@@ -170,21 +170,49 @@ func (sk *StoredKey) kind() string {
 }
 
 // IsType checks whether the stored key is of the expected type, using case
-// insensitive matching.
+// insensitive matching for the letters A to Z only: every other byte of the
+// two names must be the same.
 func (sk *StoredKey) IsType(expected string) bool {
-	return strings.EqualFold(sk.Type, expected)
+	return equalTypeName(sk.Type, expected)
 }
 
 // FindStoredKeyType finds the type of the given stored key using the given
-// acceptable types, using case insensitive matching.
+// acceptable types, using case insensitive matching as IsType does.
 func FindStoredKeyType[T ~string](sk *StoredKey, acceptable []T) (found T, ok bool) {
 	for _, entry := range acceptable {
-		if strings.EqualFold(sk.Type, string(entry)) {
+		if equalTypeName(sk.Type, string(entry)) {
 			return entry, true
 		}
 	}
 	var zero T
 	return zero, false
+}
+
+// equalTypeName returns whether two type names are the same but for the case
+// of the letters A to Z. It folds no other letter, as Unicode's case folding
+// in strings.EqualFold does: that takes the long s (U+017F) for an s and the
+// Kelvin sign (U+212A) for a k, so that a stored key named
+// "MLDſA65-Ed25519-SHA512" would load as a key of that type, under a name in
+// which a program that compares bytes does not find the type.
+func equalTypeName(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if lowerASCII(a[i]) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// lowerASCII returns the lower case letter of an upper case letter from A to
+// Z, and every other byte as it is.
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
 }
 
 // Text returns the stored key formatted in text format. After Burn, it
@@ -312,9 +340,10 @@ var errMalformedCBOR = fmt.Errorf("%w: CBOR data is not one well-formed item wit
 // LoadKeyFromBytes loads a stored key from the binary format: a CBOR map with
 // the fields "t", "p" and "k", each at most once and no other. It fails with
 // ErrInvalidFormat for no input, for more than 16 KiB of it, which it does not
-// decode, and for a type name of more than 256 bytes or a key of more than
-// 8 KiB. Its error for input that is not well-formed CBOR tells no more than
-// that, as the decoder's would quote the input.
+// decode, for a stored key without a type name or without a key, which Bytes
+// encodes all the same, and for a type name of more than 256 bytes or a key of
+// more than 8 KiB. Its error for input that is not well-formed CBOR tells no
+// more than that, as the decoder's would quote the input.
 func LoadKeyFromBytes(data []byte) (*StoredKey, error) {
 	if err := checkKeyEncodingSize("CBOR", data); err != nil {
 		return nil, err
@@ -382,7 +411,9 @@ func (sk *StoredKey) JSON() ([]byte, error) {
 // LoadKeyFromJSON loads a stored key from json: an object with the members
 // "t", "p" and "k", each at most once and no other. It fails with
 // ErrInvalidFormat for more than 16 KiB of input, which it does not decode,
-// and for a type name of more than 256 bytes or a key of more than 8 KiB.
+// for a stored key without a type name or without a key, which JSON encodes
+// all the same, and for a type name of more than 256 bytes or a key of more
+// than 8 KiB.
 func LoadKeyFromJSON(data []byte) (*StoredKey, error) {
 	if err := checkKeyEncodingSize("JSON", data); err != nil {
 		return nil, err
@@ -547,10 +578,11 @@ func (sk StoredKey) MarshalCBOR() (data []byte, err error) {
 
 // UnmarshalCBOR decodes a stored key that MarshalCBOR encoded into the stored
 // key, which it replaces as a whole, so that copies made before keep the
-// previous key. It leaves the stored key as it is for CBOR null and
-// undefined, as CBOR does for a struct. It checks neither the type nor the
-// key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil stored
-// key, such as the nil pointer that a caller's struct embeds, and with
+// previous key. It does not clear that key, which stays in memory: to clear
+// it, burn a copy made before. It leaves the stored key as it is for CBOR
+// null and undefined, as CBOR does for a struct. It checks neither the type
+// nor the key: LoadKeyPair does. It fails with ErrBurned after Burn, for a nil
+// stored key, such as the nil pointer that a caller's struct embeds, and with
 // ErrInvalidFormat for no input, for more than 16 KiB of it, which it does
 // not decode, for input that is not well-formed CBOR, and for a type name of
 // more than 256 bytes or a key of more than 8 KiB. As LoadKeyFromBytes does,
@@ -607,13 +639,14 @@ func (sk StoredKey) MarshalJSON() (data []byte, err error) {
 
 // UnmarshalJSON decodes a stored key that MarshalJSON encoded into the stored
 // key, which it replaces as a whole, so that copies made before keep the
-// previous key. It leaves the stored key as it is for null, as encoding/json
-// expects. It checks neither the type nor the key: LoadKeyPair does. It fails
-// with ErrBurned after Burn, for a nil stored key, such as the nil pointer
-// that a caller's struct embeds, and with ErrInvalidFormat for more than
-// 16 KiB of input, which it does not decode, and for a type name of more than
-// 256 bytes or a key of more than 8 KiB. As LoadKeyFromJSON does, it fails for
-// a member that is repeated or unknown.
+// previous key. It does not clear that key, which stays in memory: to clear
+// it, burn a copy made before. It leaves the stored key as it is for null, as
+// encoding/json expects. It checks neither the type nor the key: LoadKeyPair
+// does. It fails with ErrBurned after Burn, for a nil stored key, such as the
+// nil pointer that a caller's struct embeds, and with ErrInvalidFormat for
+// more than 16 KiB of input, which it does not decode, and for a type name of
+// more than 256 bytes or a key of more than 8 KiB. As LoadKeyFromJSON does, it
+// fails for a member that is repeated or unknown.
 func (sk *StoredKey) UnmarshalJSON(data []byte) error {
 	if err := sk.checkDecodeInto(); err != nil {
 		return err
